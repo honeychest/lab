@@ -38,8 +38,7 @@
             multiplier: '2.0',
             anchorPrice: '',
         },
-        mode: 'PAPER',
-        tab: 'scale',
+        tab: 'auto',
         plan: null,
         planId: null,
         digest: null,
@@ -74,6 +73,24 @@
         watchResumePreview: null,
         conditionForm: null,
         settingsOpen: false,
+        autoSnapshot: null,
+        autoLoading: false,
+        autoPositionMode: null,
+        autoSelectedKey: 'BTCUSDC:ANY',
+        autoRules: {},
+        lastAutoValues: {},
+        candleSymbol: 'BTCUSDC',
+        candleCustomSymbol: '',
+        candleInterval: '1m',
+        candleData: null,
+        candleLoading: false,
+        candleSelectedTime: null,
+        candleHoverTime: null,
+        candleSvgSignature: '',
+        candleOffset: '0',
+        candleQty: '0.1',
+        candleChaseStatus: null,
+        transientErrorMessage: null,
     };
 
     const host = document.createElement('div');
@@ -90,7 +107,6 @@
         header: document.createElement('div'),
         banner: document.createElement('div'),
         tabs: document.createElement('div'),
-        mode: document.createElement('div'),
         message: document.createElement('div'),
         body: document.createElement('div'),
         controls: document.createElement('div'),
@@ -99,7 +115,7 @@
     };
     boxes.body.className = 'panel-body';
     boxes.body.append(boxes.controls, boxes.table);
-    root.append(boxes.header, boxes.banner, boxes.tabs, boxes.mode, boxes.message, boxes.body, boxes.footer);
+    root.append(boxes.header, boxes.banner, boxes.tabs, boxes.message, boxes.body, boxes.footer);
     shadow.append(style, root);
     document.documentElement.append(host);
 
@@ -206,6 +222,7 @@
     }
 
     function scheduleExpectedPnl() {
+        if (state.collapsed || state.tab === 'auto' || state.tab === 'candle') return;
         clearTimeout(expectedPnlTimer);
         if (expectedPnlRateTimer !== null) return;
         expectedPnlTimer = setTimeout(updateExpectedPnl, 300);
@@ -219,6 +236,13 @@
 
     async function updateExpectedPnl() {
         expectedPnlTimer = null;
+        if (state.collapsed || state.tab === 'auto' || state.tab === 'candle') return;
+        const orders = expectedPnlOrders();
+        if (!orders.length) {
+            expectedPnlSignature = '[]';
+            applyExpectedPnl({ orders: [] });
+            return;
+        }
         const delay = expectedPnlRateDelay();
         if (delay > 0) {
             expectedPnlRateTimer = setTimeout(() => {
@@ -227,7 +251,6 @@
             }, delay);
             return;
         }
-        const orders = expectedPnlOrders();
         if (orders.length > 30) orders.length = 30;
         const signature = JSON.stringify(orders);
         if (signature === expectedPnlSignature) return;
@@ -241,10 +264,28 @@
         if (response?.kind === 'EXPECTED_PNL') applyExpectedPnl(response);
     }
 
+    let expectedPnlObserver = null;
+
+    function syncExpectedPnlObserver() {
+        const shouldWatch = !state.collapsed && (state.tab === 'scale' || state.tab === 'chase');
+        if (!shouldWatch) {
+            clearTimeout(expectedPnlTimer);
+            expectedPnlTimer = null;
+            if (expectedPnlObserver) {
+                expectedPnlObserver.disconnect();
+                expectedPnlObserver = null;
+            }
+            return;
+        }
+        if (!expectedPnlObserver) {
+            expectedPnlObserver = new MutationObserver(scheduleExpectedPnl);
+            expectedPnlObserver.observe(document.documentElement, { childList: true, subtree: true });
+            scheduleExpectedPnl();
+        }
+    }
+
     function watchExpectedPnlTable() {
-        const observer = new MutationObserver(scheduleExpectedPnl);
-        observer.observe(document.documentElement, { childList: true, subtree: true });
-        scheduleExpectedPnl();
+        syncExpectedPnlObserver();
     }
 
     function symbolFromUrl() {
@@ -260,11 +301,18 @@
         const prefs = stored[PREFS_KEY];
         if (!prefs) return;
         Object.assign(state.input, prefs.input ?? {});
-        if (prefs.mode) state.mode = prefs.mode;
-        if (prefs.tab === 'scale' || prefs.tab === 'chase') state.tab = prefs.tab;
+        if (['auto', 'candle', 'scale', 'chase'].includes(prefs.tab)) state.tab = prefs.tab;
         if (typeof prefs.collapsed === 'boolean') state.collapsed = prefs.collapsed;
         if (prefs.position) state.position = prefs.position;
         if (typeof prefs.pickFromBook === 'boolean') state.pickFromBook = prefs.pickFromBook;
+        if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
+        if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') state.lastAutoValues = prefs.lastAutoValues;
+        if (typeof prefs.autoSelectedKey === 'string') state.autoSelectedKey = prefs.autoSelectedKey;
+        if (typeof prefs.candleSymbol === 'string') state.candleSymbol = prefs.candleSymbol;
+        if (typeof prefs.candleCustomSymbol === 'string') state.candleCustomSymbol = prefs.candleCustomSymbol;
+        if (['1m', '5m', '15m'].includes(prefs.candleInterval)) state.candleInterval = prefs.candleInterval;
+        if (typeof prefs.candleOffset === 'string') state.candleOffset = prefs.candleOffset;
+        if (typeof prefs.candleQty === 'string') state.candleQty = prefs.candleQty;
     }
 
     function savePrefs() {
@@ -272,11 +320,18 @@
         chrome.storage.local.set({
             [PREFS_KEY]: {
                 input: rest,
-                mode: state.mode,
                 tab: state.tab,
                 collapsed: state.collapsed,
                 position: state.position,
                 pickFromBook: state.pickFromBook,
+                autoRules: state.autoRules,
+                lastAutoValues: state.lastAutoValues,
+                autoSelectedKey: state.autoSelectedKey,
+                candleSymbol: state.candleSymbol,
+                candleCustomSymbol: state.candleCustomSymbol,
+                candleInterval: state.candleInterval,
+                candleOffset: state.candleOffset,
+                candleQty: state.candleQty,
             },
         });
     }
@@ -357,7 +412,12 @@
 
     let chaseRequestGeneration = 0;
     let watchPollTimer = null;
+    let panelPort = null;
+    let lastCandleWatchSig = '';
+    let candleChaseConfirm = null;
     let chaseView = null;
+    let autoView = null;
+    let candleView = null;
     let lastConditionPriceInput = null;
     let conditionFormSequence = 0;
 
@@ -365,7 +425,73 @@
         return state.tab === 'chase' && !state.collapsed && Boolean(state.symbol);
     }
 
+    function activeAutoView() {
+        return state.tab === 'auto' && !state.collapsed && Boolean(state.symbol);
+    }
+
+    function activeCandleView() {
+        return state.tab === 'candle' && !state.collapsed && Boolean(state.symbol);
+    }
+
+    function clearCandleChaseConfirm({ rerender = false } = {}) {
+        if (!candleChaseConfirm) return;
+        clearTimeout(candleChaseConfirm.timer);
+        candleChaseConfirm = null;
+        if (rerender && activeCandleView()) syncCandleView();
+    }
+
+    function syncCandleStreamSubscription() {
+        const nextWatch = activeCandleView()
+            ? { symbol: candleTargetSymbol(), interval: state.candleInterval }
+            : { symbol: null, interval: null };
+        const sig = `${nextWatch.symbol || ''}:${nextWatch.interval || ''}`;
+        if (!panelPort) {
+            lastCandleWatchSig = '';
+            return;
+        }
+        if (sig === lastCandleWatchSig) return;
+        lastCandleWatchSig = sig;
+        try {
+            panelPort.postMessage({ kind: 'CANDLE_WATCH_SET', ...nextWatch });
+        } catch {
+            lastCandleWatchSig = '';
+        }
+    }
+
+    function applyClosedCandleUpdate(msg) {
+        const sym = candleTargetSymbol();
+        if (!msg?.candle || msg.symbol !== sym || msg.interval !== state.candleInterval) return;
+        if (!state.candleData || state.candleData.symbol !== sym || state.candleData.interval !== state.candleInterval) {
+            return;
+        }
+        const prevList = state.candleData.candles || [];
+        const wasLatestSelected = !prevList.length
+            || !state.candleSelectedTime
+            || state.candleSelectedTime === prevList[prevList.length - 1].openTime;
+        const merged = [...prevList.filter((c) => c.openTime !== msg.candle.openTime), msg.candle]
+            .sort((a, b) => a.openTime - b.openTime)
+            .slice(-20);
+        state.candleData = {
+            ...state.candleData,
+            candles: merged,
+            fetchedAt: Date.now(),
+        };
+        if (wasLatestSelected && merged.length) {
+            state.candleSelectedTime = merged[merged.length - 1].openTime;
+        }
+        if (activeCandleView()) syncCandleView();
+    }
+
+    async function refreshCandleChaseStatus() {
+        const res = await send({ kind: 'CANDLE_CHASE_STATUS' });
+        if (res?.kind === 'CANDLE_CHASE_STATUS') {
+            state.candleChaseStatus = res.status || null;
+            if (activeCandleView()) syncCandleView();
+        }
+    }
+
     function updateWatchPolling() {
+        syncExpectedPnlObserver();
         if (activeChaseView()) {
             if (!watchPollTimer) {
                 refreshWatchList();
@@ -374,6 +500,36 @@
         } else if (watchPollTimer) {
             clearInterval(watchPollTimer);
             watchPollTimer = null;
+        }
+
+        if (activeAutoView() || activeCandleView()) {
+            if (!panelPort) {
+                try {
+                    panelPort = chrome.runtime.connect({ name: 'chs-panel' });
+                    lastCandleWatchSig = '';
+                    panelPort.onMessage.addListener((msg) => {
+                        if (msg?.kind === 'AUTO_DIRTY' && activeAutoView()) {
+                            refreshAutoSnapshot({ silent: true, keepMessage: true });
+                        } else if (msg?.kind === 'CANDLE_CLOSED') {
+                            applyClosedCandleUpdate(msg);
+                        } else if (msg?.kind === 'CANDLE_CHASE_DIRTY' && activeCandleView()) {
+                            refreshCandleChaseStatus();
+                        }
+                    });
+                    panelPort.onDisconnect.addListener(() => {
+                        panelPort = null;
+                        lastCandleWatchSig = '';
+                    });
+                } catch {
+                    panelPort = null;
+                    lastCandleWatchSig = '';
+                }
+            }
+            syncCandleStreamSubscription();
+        } else if (panelPort) {
+            lastCandleWatchSig = '';
+            try { panelPort.disconnect(); } catch {}
+            panelPort = null;
         }
     }
 
@@ -538,10 +694,17 @@
         state.message = '';
         clearConfirm();
         render();
-        if (symbol) {
-            await fillAnchorPrice();
-            if (state.tab === 'chase') refreshChase();
-            else refreshAccount();
+        if (symbol && !state.collapsed) {
+            if (state.tab === 'scale') {
+                await fillAnchorPrice();
+                refreshAccount();
+            } else if (state.tab === 'chase') {
+                refreshChase();
+            } else if (state.tab === 'auto' && !state.autoSnapshot) {
+                refreshAutoSnapshot();
+            } else if (state.tab === 'candle' && !state.candleData) {
+                refreshCandles();
+            }
         }
     }
 
@@ -559,7 +722,6 @@
             kind: 'PLACE',
             planId: state.planId,
             digest: state.digest,
-            mode: state.mode,
         });
         state.busy = false;
         handleExecutionResponse(response);
@@ -594,7 +756,6 @@
             symbol: order.symbol,
             orderId: order.orderId,
             expected: order,
-            mode: state.mode,
         }).then(async (response) => {
             state.busy = false;
             handleChaseResponse(response, order.priceDecimals);
@@ -713,7 +874,6 @@
         const open = !state.collapsed && Boolean(state.symbol);
         boxes.banner.hidden = state.collapsed;
         boxes.tabs.hidden = !open;
-        boxes.mode.hidden = !open;
         boxes.message.hidden = !open;
         boxes.body.hidden = state.collapsed;
         boxes.controls.hidden = !open || state.tab !== 'scale';
@@ -722,19 +882,18 @@
 
         if (open) {
             fill(boxes.tabs, tabBar());
-            fill(boxes.mode, modeBar());
             if (state.tab === 'scale') fill(boxes.controls, controls());
             else fill(boxes.controls);
+            autoView = null;
+            candleView = null;
             renderData();
         } else if (!state.collapsed) {
             boxes.tabs.hidden = true;
-            boxes.mode.hidden = true;
             boxes.message.hidden = true;
             boxes.body.hidden = false;
             boxes.controls.hidden = true;
             boxes.table.hidden = false;
             fill(boxes.tabs);
-            fill(boxes.mode);
             fill(boxes.controls);
             fill(boxes.table, note('선물 거래 화면에서 열어 주세요'));
             fill(boxes.footer);
@@ -760,6 +919,20 @@
             fill(boxes.table, table());
             fill(boxes.footer, footer());
             boxes.footer.hidden = false;
+        } else if (state.tab === 'auto') {
+            if (!autoView || !boxes.table.contains(autoView.root)) {
+                fill(boxes.table, buildAutoView());
+            }
+            syncAutoView();
+            fill(boxes.footer);
+            boxes.footer.hidden = true;
+        } else if (state.tab === 'candle') {
+            if (!candleView || !boxes.table.contains(candleView.root)) {
+                fill(boxes.table, buildCandleView());
+            }
+            syncCandleView();
+            fill(boxes.footer);
+            boxes.footer.hidden = true;
         } else {
             fill(boxes.table, chaseTable());
             fill(boxes.footer);
@@ -860,11 +1033,25 @@
             state.collapsed = !state.collapsed;
             savePrefs();
             render();
+            if (!state.collapsed && state.symbol) {
+                if (state.tab === 'auto' && !state.autoSnapshot) refreshAutoSnapshot();
+                else if (state.tab === 'candle' && !state.candleData) refreshCandles();
+            }
         });
         if (!state.collapsed && state.symbol && state.tab === 'chase') {
             const refresh = el('button', 'resume', state.chaseLoading ? '읽는 중' : '새로고침');
             refresh.disabled = state.busy || state.chaseLoading;
             refresh.addEventListener('click', () => refreshChase({ reset: true }));
+            bar.append(refresh);
+        } else if (!state.collapsed && state.symbol && state.tab === 'auto') {
+            const refresh = el('button', 'resume', state.autoLoading ? '읽는 중' : '새로고침');
+            refresh.disabled = state.autoLoading;
+            refresh.addEventListener('click', () => refreshAutoSnapshot());
+            bar.append(refresh);
+        } else if (!state.collapsed && state.symbol && state.tab === 'candle') {
+            const refresh = el('button', 'resume', state.candleLoading ? '읽는 중' : '새로고침');
+            refresh.disabled = state.candleLoading;
+            refresh.addEventListener('click', () => refreshCandles());
             bar.append(refresh);
         }
         bar.append(toggle);
@@ -873,7 +1060,12 @@
 
     function tabBar() {
         const bar = el('div', 'tabs');
-        for (const [tab, label] of [['scale', '분할주문'], ['chase', 'Chase']]) {
+        for (const [tab, label] of [
+            ['auto', '자동관리'],
+            ['candle', '캔들주문'],
+            ['scale', '기존:분할'],
+            ['chase', '기존:Chase'],
+        ]) {
             const button = el('button', `tab ${state.tab === tab ? 'on' : ''}`, label);
             button.addEventListener('click', () => {
                 if (state.tab === tab) return;
@@ -884,35 +1076,25 @@
                 state.watchResumePreview = null;
                 lastConditionPriceInput = null;
                 clearConfirm();
+                clearCandleChaseConfirm();
                 state.message = '';
                 savePrefs();
                 render();
                 if (tab === 'chase') refreshChase();
-                else refreshAccount();
+                else if (tab === 'auto') {
+                    if (!state.autoSnapshot) refreshAutoSnapshot();
+                } else if (tab === 'candle') {
+                    if (!state.candleData || Date.now() - (state.candleData.fetchedAt || 0) > 15_000) {
+                        refreshCandles({ silent: Boolean(state.candleData) });
+                    }
+                } else if (tab === 'scale') {
+                    if (!state.input.anchorPrice) fillAnchorPrice();
+                    refreshAccount();
+                }
             });
             bar.append(button);
         }
         return bar;
-    }
-
-    function modeBar() {
-        const row = el('div', 'mode-row');
-        row.append(el('label', null, '모드'));
-        const select = el('select', 'mode');
-        for (const mode of ['PAPER', 'TEST', 'LIVE']) {
-            const option = el('option', null, mode);
-            option.value = mode;
-            if (state.mode === mode) option.selected = true;
-            select.append(option);
-        }
-        select.addEventListener('change', () => {
-            state.mode = select.value;
-            savePrefs();
-            render();
-        });
-        row.append(select);
-        row.append(el('span', 'hint', state.tab === 'chase' ? 'Chase는 LIVE에서만 전송' : ''));
-        return row;
     }
 
     function controls() {
@@ -1323,7 +1505,6 @@
             orderId: String(order.orderId),
             expected: snapshot,
             triggers: conditionTriggers(form),
-            mode: state.mode,
         });
         state.busy = false;
         if (response.kind === 'ARMED') {
@@ -1371,6 +1552,84 @@
         const text = rounded.toString().padStart(decimals + 1, '0');
         if (decimals === 0) return `${sign}${text}`;
         return `${sign}${trimFractionZeros(`${text.slice(0, -decimals)}.${text.slice(-decimals)}`)}`;
+    }
+
+    function parseScaled18(value) {
+        const str = String(value ?? '').trim();
+        if (!/^\d+(\.\d+)?$/.test(str)) return null;
+        const [intPart, frac = ''] = str.split('.');
+        return BigInt(`${intPart}${frac.slice(0, 18).padEnd(18, '0')}`);
+    }
+
+    function formatScaled18(value, decimals) {
+        const dec = Number.isInteger(decimals) && decimals >= 0 ? decimals : 0;
+        const scale = 10n ** BigInt(Math.max(0, 18 - dec));
+        const units = value / scale;
+        if (dec === 0) return units.toString();
+        const text = units.toString().padStart(dec + 1, '0');
+        return `${text.slice(0, -dec)}.${text.slice(-dec)}`;
+    }
+
+    /** 실제 computeSliceQuantity(minQty·stepSize 보정 포함)와 동일 규칙으로 1회 손절 미리보기를 계산한다. */
+    function previewStopLossSlice({ currentSize, baselineQty, pct, stepSize, minQty, stepDecimals }) {
+        const dec = Number.isInteger(stepDecimals) && stepDecimals >= 0 ? Math.min(18, stepDecimals) : 3;
+        const fallbackStep = dec === 0 ? '1' : `0.${'0'.repeat(dec - 1)}1`;
+        const cur = parseScaled18(currentSize);
+        const base = parseScaled18(baselineQty || currentSize) ?? cur;
+        const step = parseScaled18(stepSize || fallbackStep);
+        const minQ = parseScaled18(minQty) ?? step;
+        if (!cur || cur <= 0n || !step || step <= 0n || !minQ) return null;
+
+        const curAligned = (cur / step) * step;
+        if (curAligned <= 0n) return null;
+        const baseAligned = ((base ?? cur) / step) * step;
+        const pctBp = BigInt(Math.round(pct * 100));
+        let slice = (((baseAligned * pctBp) / 10000n) / step) * step;
+        const clampedToMin = slice < minQ;
+        if (clampedToMin) slice = minQ;
+        if (slice >= curAligned) slice = curAligned;
+        const remainder = curAligned - slice;
+        if (remainder > 0n && remainder < minQ) slice = curAligned;
+
+        const isFull = slice === curAligned;
+        return {
+            quantity: formatScaled18(slice, dec),
+            clampedToMin: clampedToMin && !isFull,
+            isFull,
+        };
+    }
+
+    /** 텍스트 내 LONG/SHORT/BUY/SELL/TP/SL/PnL 토큰을 초록/빨강 span으로 강조한다. */
+    function setRichText(node, text) {
+        const str = String(text ?? '');
+        node.textContent = '';
+        if (!str) return node;
+        const pattern = /(PnL\s*[+-]?\d+(?:\.\d+)?\$?|\b(?:LONG|BUY|TP|LIVE|SHORT|SELL|SL|DOWN)\b|(?<=^|[\s([≤≥:])[+-]\d+(?:\.\d+)?\$)/g;
+        let lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(str)) !== null) {
+            if (match.index > lastIndex) {
+                node.append(document.createTextNode(str.slice(lastIndex, match.index)));
+            }
+            const token = match[0];
+            let cls = null;
+            if (token.startsWith('PnL')) {
+                const num = Number(token.replace(/[^0-9.+-]/g, ''));
+                cls = Number.isFinite(num) && num < 0 ? 'tok-neg' : 'tok-pos';
+            } else if (/^[+-]/.test(token)) {
+                cls = token.startsWith('-') ? 'tok-neg' : 'tok-pos';
+            } else if (token === 'LONG' || token === 'BUY' || token === 'TP' || token === 'LIVE') {
+                cls = 'tok-pos';
+            } else if (token === 'SHORT' || token === 'SELL' || token === 'SL' || token === 'DOWN') {
+                cls = 'tok-neg';
+            }
+            node.append(cls ? el('span', cls, token) : document.createTextNode(token));
+            lastIndex = pattern.lastIndex;
+        }
+        if (lastIndex < str.length) {
+            node.append(document.createTextNode(str.slice(lastIndex)));
+        }
+        return node;
     }
 
     function formatQuantity(qty) {
@@ -1829,7 +2088,7 @@
 
     function messageArea() {
         const box = el('div', 'message-area');
-        if (state.message) box.append(el('div', 'message', state.message));
+        if (state.message) box.append(setRichText(el('div', 'message'), state.message));
         const confirming = state.confirming?.action === 'chase' ? state.confirming.order : null;
         if (confirming) {
             const direction = chaseDirection(confirming) ?? 'Unknown';
@@ -1879,9 +2138,9 @@
 
         const runLabel =
             state.confirming === 'place'
-                ? `정말 실행 — ${state.mode} · ${state.symbol} ${state.input.side} ${sendCount}건`
+                ? `정말 실행 — ${state.symbol} ${state.input.side} ${sendCount}건`
                 : `${sendCount}건 주문 실행`;
-        const button = el('button', `run ${state.mode === 'LIVE' ? 'live' : ''} ${state.confirming === 'place' ? 'armed' : ''}`, runLabel);
+        const button = el('button', `run live ${state.confirming === 'place' ? 'armed' : ''}`, runLabel);
         const unknown = state.lastExecution?.summary?.unknown ?? 0;
         const shortMargin = state.plan?.margin?.kind === 'INSUFFICIENT';
         button.disabled =
@@ -1920,6 +2179,1257 @@
         return box;
     }
 
+    const DEFAULT_AUTO_RULE = {
+        tpDelta: '200',
+        tpUnit: 'USD',
+        autoTp: false,
+        slEnabled: false,
+        slLoss: '400',
+        slPct: '10',
+        slBasis: 'MARK',
+        slCooldown: '10',
+    };
+
+    const AUTO_VALUE_KEYS = ['tpDelta', 'tpUnit', 'slLoss', 'slPct', 'slBasis', 'slCooldown'];
+
+    function ruleForKey(key) {
+        const base = { ...DEFAULT_AUTO_RULE, ...(state.lastAutoValues || {}) };
+        if (state.autoRules[key]) return { ...base, ...state.autoRules[key] };
+        const [sym] = String(key || '').split(':');
+        if (sym && state.autoRules[`${sym}:ANY`]) {
+            return { ...base, ...state.autoRules[`${sym}:ANY`] };
+        }
+        return base;
+    }
+
+    function standbyEntryKeys() {
+        const keys = ['BTCUSDC:ANY'];
+        if (state.symbol && state.symbol !== 'BTCUSDC') keys.push(`${state.symbol}:ANY`);
+        return keys;
+    }
+
+    function updateRule(key, patch) {
+        const next = { ...ruleForKey(key), ...patch };
+        state.autoRules[key] = next;
+
+        const valuePatch = {};
+        for (const field of AUTO_VALUE_KEYS) {
+            if (patch[field] !== undefined) valuePatch[field] = patch[field];
+        }
+        if (Object.keys(valuePatch).length > 0) {
+            state.lastAutoValues = { ...(state.lastAutoValues || {}), ...valuePatch };
+            const [sym] = String(key || '').split(':');
+            if (sym) {
+                const anyKey = `${sym}:ANY`;
+                if (anyKey !== key) {
+                    state.autoRules[anyKey] = { ...ruleForKey(anyKey), ...valuePatch };
+                }
+                for (const existingKey of Object.keys(state.autoRules)) {
+                    if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
+                        state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...valuePatch };
+                    }
+                }
+            }
+        }
+        savePrefs();
+    }
+
+    function autoKeyCandidates() {
+        const livePositions = state.autoSnapshot?.positions || [];
+        const byKey = new Map();
+        for (const pos of livePositions) byKey.set(pos.key, pos);
+        return byKey;
+    }
+
+    let tpConfigSyncTimer = null;
+    let slConfigSyncTimer = null;
+
+    function syncAutoTpConfig() {
+        clearTimeout(tpConfigSyncTimer);
+        return send({
+            kind: 'AUTO_TP_CONFIG_SET',
+            rules: state.autoRules,
+        });
+    }
+
+    function scheduleAutoTpConfigSync() {
+        clearTimeout(tpConfigSyncTimer);
+        tpConfigSyncTimer = setTimeout(syncAutoTpConfig, 250);
+    }
+
+    function syncAutoSlConfig() {
+        clearTimeout(slConfigSyncTimer);
+        return send({
+            kind: 'AUTO_SL_CONFIG_SET',
+            rules: state.autoRules,
+        });
+    }
+
+    function scheduleAutoSlConfigSync() {
+        clearTimeout(slConfigSyncTimer);
+        slConfigSyncTimer = setTimeout(syncAutoSlConfig, 250);
+    }
+
+    async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {}) {
+        if (!activeAutoView()) return;
+        if (!silent) {
+            state.autoLoading = true;
+            renderData();
+        }
+        const response = await send({ kind: 'AUTO_SNAPSHOT' });
+        if (!activeAutoView()) return;
+        state.autoLoading = false;
+        if (response.kind === 'NEED_KEY') {
+            state.needKey = true;
+        } else if (response.kind === 'AUTO_SNAPSHOT') {
+            state.needKey = false;
+            state.autoPositionMode = response.positionMode;
+            state.autoSnapshot = response;
+            if (!keepMessage && state.transientErrorMessage && state.message === state.transientErrorMessage) {
+                state.message = '';
+                state.transientErrorMessage = null;
+            }
+            const livePositions = response.positions || [];
+            if (livePositions.length && !livePositions.some((p) => p.key === state.autoSelectedKey)) {
+                const selectedSym = String(state.autoSelectedKey || '').split(':')[0];
+                const preferred = livePositions.find((p) => p.symbol === selectedSym)
+                    || livePositions.find((p) => p.symbol === 'BTCUSDC')
+                    || livePositions[0];
+                state.autoSelectedKey = preferred.key;
+                savePrefs();
+                autoView = null;
+            } else if (!livePositions.length) {
+                const standby = standbyEntryKeys();
+                if (!standby.includes(state.autoSelectedKey)) {
+                    state.autoSelectedKey = standby[0];
+                    savePrefs();
+                }
+                autoView = null;
+            }
+        } else if (!keepMessage && response?.message && (!silent || !state.autoSnapshot)) {
+            state.transientErrorMessage = response.message;
+            state.message = response.message;
+        }
+        renderData();
+    }
+
+    function buildAutoView() {
+        const rootBox = el('div', 'auto-wrap');
+
+        // 1. 포지션 카드
+        const posCard = el('div', 'auto-card');
+        const posHead = el('div', 'auto-card-head');
+        const posSelect = el('select', 'auto-select wide');
+        const dirBadge = el('span', 'auto-badge', '-');
+        const activeCountBadge = el('span', 'auto-badge', '규칙 0건');
+        posHead.append(posSelect, dirBadge, activeCountBadge);
+
+        const metrics = el('div', 'auto-metrics');
+        const qtyBox = el('div');
+        const qtyVal = el('div', 'auto-metric-val', '-');
+        qtyBox.append(el('div', 'auto-metric-label', '수량'), qtyVal);
+
+        const entryBox = el('div');
+        const entryVal = el('div', 'auto-metric-val', '-');
+        entryBox.append(el('div', 'auto-metric-label', '진입가'), entryVal);
+
+        const pnlBox = el('div');
+        const pnlVal = el('div', 'auto-metric-val', '-');
+        pnlBox.append(el('div', 'auto-metric-label', '실시간 PnL'), pnlVal);
+
+        metrics.append(qtyBox, entryBox, pnlBox);
+        const ordersList = el('div', 'auto-orders-list');
+        posCard.append(posHead, metrics, ordersList);
+
+        // 2. 익절 카드
+        const tpCard = el('div', 'auto-card');
+        const tpHead = el('div', 'auto-card-head');
+        tpHead.append(el('span', 'auto-title', '1) 목표가 익절 Close (chs-tp)'));
+        const autoTpLabel = el('label', 'auto-check');
+        const autoTpCheck = document.createElement('input');
+        autoTpCheck.type = 'checkbox';
+        autoTpLabel.append(autoTpCheck, el('span', null, '진입/변동 시 자동주문'));
+        tpHead.append(autoTpLabel);
+
+        const tpRow = el('div', 'auto-inline');
+        const tpOpLabel = el('span', 'auto-hint', '진입가 ±');
+        const tpDeltaInput = el('input', 'auto-input num');
+        tpDeltaInput.type = 'number';
+        tpDeltaInput.step = 'any';
+        tpDeltaInput.min = '0';
+        const tpUnitSelect = el('select', 'auto-select');
+        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            tpUnitSelect.append(opt);
+        }
+        tpRow.append(tpOpLabel, tpDeltaInput, tpUnitSelect);
+        const presets = el('div', 'auto-presets');
+        for (const val of ['0.5', '1', '2', '5']) {
+            const btn = el('button', 'auto-preset', `${val}%`);
+            btn.type = 'button';
+            btn.addEventListener('click', () => {
+                tpUnitSelect.value = 'PCT';
+                tpDeltaInput.value = val;
+                updateRule(state.autoSelectedKey, { tpUnit: 'PCT', tpDelta: val });
+                syncAutoTpConfig();
+                syncAutoView();
+            });
+            presets.append(btn);
+        }
+        const tpTargetText = el('span', 'auto-hint', '목표가: -');
+        tpRow.append(presets, tpTargetText);
+
+        const tpFoot = el('div', 'auto-card-head');
+        const tpHint = el('span', 'auto-hint', '');
+        const tpBtn = el('button', 'auto-btn primary', '지금 익절 주문');
+        tpBtn.type = 'button';
+        tpBtn.addEventListener('click', async () => {
+            if (state.busy) return;
+            const rule = ruleForKey(state.autoSelectedKey);
+            state.busy = true;
+            state.message = '익절 주문 처리 중입니다...';
+            renderData();
+            const response = await send({
+                kind: 'AUTO_TP_PLACE',
+                key: state.autoSelectedKey,
+                tpDelta: rule.tpDelta,
+                tpUnit: rule.tpUnit || 'USD',
+            });
+            state.busy = false;
+            if (response.kind === 'NEED_KEY') {
+                state.needKey = true;
+                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+            } else {
+                state.message = response.message || '익절 주문 처리에 실패했습니다';
+            }
+            if (response.kind === 'TP_PLACED' || response.kind === 'TP_KEPT') {
+                await refreshAutoSnapshot({ silent: true, keepMessage: true });
+            } else {
+                renderData();
+            }
+        });
+        tpFoot.append(tpHint, tpBtn);
+        tpCard.append(tpHead, tpRow, tpFoot);
+
+        // 3. 손절 카드
+        const slCard = el('div', 'auto-card');
+        const slHead = el('div', 'auto-card-head');
+        slHead.append(el('span', 'auto-title', '2) PnL 초과 손실 분할 손절 (GTX + Chase)'));
+        const slWatchLabel = el('label', 'auto-check');
+        const slWatchCheck = document.createElement('input');
+        slWatchCheck.type = 'checkbox';
+        slWatchLabel.append(slWatchCheck, el('span', null, '감시 ON (수면/실시간)'));
+        slHead.append(slWatchLabel);
+
+        const slGrid = el('div', 'auto-grid-2');
+        const mkField = (labelText, control, unitText = '') => {
+            const box = el('label', 'auto-field');
+            box.append(el('span', 'auto-field-label', labelText), control);
+            if (unitText) box.append(el('span', 'auto-field-unit', unitText));
+            return box;
+        };
+
+        const slLossInput = document.createElement('input');
+        slLossInput.type = 'number';
+        slLossInput.step = '50';
+        slLossInput.min = '0';
+
+        const slPctInput = document.createElement('input');
+        slPctInput.type = 'number';
+        slPctInput.step = '5';
+        slPctInput.min = '1';
+        slPctInput.max = '100';
+
+        const slBasisSelect = document.createElement('select');
+        for (const b of ['MARK', 'LAST']) {
+            const opt = el('option', null, b);
+            opt.value = b;
+            slBasisSelect.append(opt);
+        }
+
+        const slCooldownInput = document.createElement('input');
+        slCooldownInput.type = 'number';
+        slCooldownInput.step = '1';
+        slCooldownInput.min = '1';
+
+        slGrid.append(
+            mkField('손실 ≥', slLossInput, '$'),
+            mkField('1회 청산', slPctInput, '%'),
+            mkField('기준가격', slBasisSelect),
+            mkField('쿨다운', slCooldownInput, '초'),
+        );
+
+        const slFoot = el('div', 'auto-card-head');
+        const slStatusText = el('span', 'auto-hint', '');
+        const slBtn = el('button', 'auto-btn', '수동 1회 손절');
+        slBtn.type = 'button';
+        slBtn.addEventListener('click', async () => {
+            if (state.busy) return;
+            const rule = ruleForKey(state.autoSelectedKey);
+            state.busy = true;
+            state.message = 'GTX 손절 주문 처리 중입니다...';
+            renderData();
+            const response = await send({
+                kind: 'AUTO_SL_PLACE',
+                key: state.autoSelectedKey,
+                rule,
+            });
+            state.busy = false;
+            if (response.kind === 'NEED_KEY') {
+                state.needKey = true;
+                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+            } else {
+                state.message = response.message || '손절 주문 처리에 실패했습니다';
+            }
+            if (response.kind === 'SL_PLACED') {
+                await refreshAutoSnapshot({ silent: true, keepMessage: true });
+            } else {
+                renderData();
+            }
+        });
+        slFoot.append(slStatusText, slBtn);
+        slCard.append(slHead, slGrid, slFoot);
+
+        const footerNote = el('div', 'auto-hint', '');
+        rootBox.append(posCard, tpCard, slCard, footerNote);
+
+        const loadInputsForSelected = () => {
+            const rule = ruleForKey(state.autoSelectedKey);
+            autoTpCheck.checked = Boolean(rule.autoTp);
+            tpUnitSelect.value = rule.tpUnit || 'USD';
+            tpDeltaInput.value = rule.tpDelta;
+            slWatchCheck.checked = Boolean(rule.slEnabled);
+            slLossInput.value = rule.slLoss;
+            slPctInput.value = rule.slPct;
+            slBasisSelect.value = rule.slBasis;
+            slCooldownInput.value = rule.slCooldown;
+        };
+
+        posSelect.addEventListener('change', () => {
+            state.autoSelectedKey = posSelect.value;
+            savePrefs();
+            loadInputsForSelected();
+            syncAutoView();
+        });
+        autoTpCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { autoTp: autoTpCheck.checked });
+            syncAutoView();
+            await syncAutoTpConfig();
+            if (autoTpCheck.checked) {
+                state.message = '자동 익절 감시(웹소켓)를 켰습니다';
+                setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
+            }
+        });
+        tpDeltaInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { tpDelta: tpDeltaInput.value });
+            scheduleAutoTpConfigSync();
+            syncAutoView();
+        });
+        tpDeltaInput.addEventListener('change', () => {
+            syncAutoTpConfig();
+        });
+        tpUnitSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { tpUnit: tpUnitSelect.value });
+            syncAutoTpConfig();
+            syncAutoView();
+        });
+        slWatchCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { slEnabled: slWatchCheck.checked });
+            syncAutoView();
+            await syncAutoSlConfig();
+            if (slWatchCheck.checked) {
+                state.message = 'PnL 분할 손절 감시(웹소켓)를 켰습니다';
+                setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
+            }
+        });
+        slLossInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { slLoss: slLossInput.value });
+            scheduleAutoSlConfigSync();
+            syncAutoView();
+        });
+        slLossInput.addEventListener('change', () => syncAutoSlConfig());
+        slPctInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { slPct: slPctInput.value });
+            scheduleAutoSlConfigSync();
+            syncAutoView();
+        });
+        slPctInput.addEventListener('change', () => syncAutoSlConfig());
+        slBasisSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { slBasis: slBasisSelect.value });
+            syncAutoSlConfig();
+            syncAutoView();
+        });
+        slCooldownInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { slCooldown: slCooldownInput.value });
+            scheduleAutoSlConfigSync();
+            syncAutoView();
+        });
+        slCooldownInput.addEventListener('change', () => syncAutoSlConfig());
+
+        loadInputsForSelected();
+        autoView = {
+            root: rootBox,
+            posSelect,
+            dirBadge,
+            activeCountBadge,
+            qtyVal,
+            entryVal,
+            pnlVal,
+            ordersList,
+            tpOpLabel,
+            tpTargetText,
+            tpHint,
+            tpBtn,
+            slStatusText,
+            slBtn,
+            footerNote,
+        };
+        return rootBox;
+    }
+
+    function syncAutoView() {
+        if (!autoView) return;
+        const candidates = autoKeyCandidates();
+        const prevValue = state.autoSelectedKey;
+        autoView.posSelect.textContent = '';
+        let activeRuleCount = 0;
+        if (candidates.size === 0) {
+            const standby = standbyEntryKeys();
+            if (!standby.includes(state.autoSelectedKey)) state.autoSelectedKey = standby[0];
+            autoView.posSelect.disabled = false;
+            for (const key of standby) {
+                const rule = ruleForKey(key);
+                const flags = [];
+                if (rule.autoTp) flags.push('TP');
+                if (rule.slEnabled) flags.push('SL');
+                if (flags.length) activeRuleCount += 1;
+                const sym = key.split(':')[0];
+                const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
+                const opt = el('option', null, `신규진입 대기 · ${sym} (롱/숏)${flagLabel}`);
+                opt.value = key;
+                if (key === state.autoSelectedKey) opt.selected = true;
+                autoView.posSelect.append(opt);
+            }
+        } else {
+            autoView.posSelect.disabled = false;
+            for (const [key, pos] of candidates.entries()) {
+                const rule = ruleForKey(key);
+                const flags = [];
+                if (rule.autoTp) flags.push('TP');
+                if (rule.slEnabled) flags.push('SL');
+                if (flags.length) activeRuleCount += 1;
+                const [sym, pSide] = key.split(':');
+                const sideText = pSide === 'BOTH' ? '' : ` ${pSide}`;
+                const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
+                const opt = el('option', pos.direction === 'LONG' ? 'long' : 'short', `${sym}${sideText} · ${formatQuantity(pos.sizeAbs)}${flagLabel}`);
+                opt.value = key;
+                if (key === prevValue) opt.selected = true;
+                autoView.posSelect.append(opt);
+            }
+        }
+
+        const activePos = candidates.get(state.autoSelectedKey) || null;
+        const rule = ruleForKey(state.autoSelectedKey);
+        autoView.posSelect.className = activePos
+            ? `auto-select wide ${activePos.direction === 'LONG' ? 'long' : 'short'}`
+            : 'auto-select wide';
+
+        autoView.activeCountBadge.hidden = activeRuleCount === 0;
+        autoView.activeCountBadge.textContent = `자동 ${activeRuleCount}건`;
+        autoView.activeCountBadge.className = `auto-badge ${activeRuleCount > 0 ? 'on' : ''}`;
+
+        const slStatus = state.autoSnapshot?.autoSlStatus;
+        if (activePos) {
+            autoView.tpBtn.disabled = state.busy || state.needKey;
+            autoView.slBtn.disabled = state.busy || state.needKey;
+            autoView.dirBadge.textContent = activePos.direction;
+            autoView.dirBadge.className = `auto-badge ${activePos.direction === 'LONG' ? 'long' : 'short'}`;
+            const baseline = slStatus?.baselines?.[activePos.key]?.baselineQty;
+            autoView.qtyVal.textContent = baseline && baseline !== activePos.sizeAbs
+                ? `${formatQuantity(activePos.sizeAbs)} (기준 ${formatQuantity(baseline)})`
+                : formatQuantity(activePos.sizeAbs);
+            autoView.qtyVal.className = `auto-metric-val ${activePos.direction === 'LONG' ? 'long' : 'short'}`;
+            autoView.entryVal.textContent = formatPrice(activePos.entryPrice, activePos.priceDecimals);
+
+            const pnlRaw = rule.slBasis === 'LAST' ? activePos.unrealizedPnlLast : activePos.unrealizedPnlMark;
+            const pnlNum = Number(pnlRaw);
+            if (pnlRaw !== null && Number.isFinite(pnlNum)) {
+                autoView.pnlVal.textContent = `${pnlNum >= 0 ? '+' : ''}${pnlNum.toFixed(2)} $`;
+                autoView.pnlVal.className = `auto-metric-val ${pnlNum >= 0 ? 'long' : 'short'}`;
+            } else {
+                autoView.pnlVal.textContent = '-';
+                autoView.pnlVal.className = 'auto-metric-val';
+            }
+
+            const unit = rule.tpUnit || 'USD';
+            autoView.tpOpLabel.textContent = activePos.direction === 'LONG' ? '진입가 +' : '진입가 -';
+            const deltaNum = Number(rule.tpDelta);
+            const entryNum = Number(activePos.entryPrice);
+            if (Number.isFinite(entryNum) && Number.isFinite(deltaNum) && deltaNum >= 0) {
+                const diff = unit === 'PCT' ? (entryNum * deltaNum) / 100 : deltaNum;
+                const target = activePos.direction === 'LONG' ? entryNum + diff : entryNum - diff;
+                const dec = activePos.priceDecimals ?? 2;
+                autoView.tpTargetText.textContent = '';
+                autoView.tpTargetText.append(
+                    document.createTextNode('목표가: '),
+                    el('span', 'tok-pos', target.toFixed(dec)),
+                );
+            } else {
+                autoView.tpTargetText.textContent = '목표가: -';
+            }
+
+            const pctNum = Math.min(100, Math.max(1, Number(rule.slPct) || 10));
+            const preview = previewStopLossSlice({
+                currentSize: activePos.sizeAbs,
+                baselineQty: baseline || activePos.sizeAbs,
+                pct: pctNum,
+                stepSize: activePos.stepSize,
+                minQty: activePos.minQty,
+                stepDecimals: activePos.stepDecimals,
+            });
+            const sliceText = preview ? preview.quantity : '-';
+            const sliceNote = preview?.isFull && pctNum < 100
+                ? `${pctNum}%→전량`
+                : preview?.clampedToMin
+                    ? `${pctNum}%→최소`
+                    : `${pctNum}%`;
+            const activeSl = slStatus?.activeOrders?.[activePos.key];
+            const cooldownUntil = slStatus?.cooldowns?.[activePos.key];
+            if (activeSl) {
+                setRichText(autoView.slStatusText, `손절 Chase 중: ${activeSl.origQty} @ ${activeSl.price}`);
+            } else if (cooldownUntil && cooldownUntil > Date.now()) {
+                const remainSec = Math.ceil((cooldownUntil - Date.now()) / 1000);
+                setRichText(autoView.slStatusText, `체결 후 쿨다운 ${remainSec}초 대기중`);
+            } else {
+                setRichText(
+                    autoView.slStatusText,
+                    `1회 손절: ${sliceText} (${sliceNote}) · 기준: ${rule.slBasis} ≤ -${rule.slLoss || 0}$`,
+                );
+            }
+
+            autoView.ordersList.textContent = '';
+            if (activePos.managedOrders?.length) {
+                autoView.ordersList.hidden = false;
+                for (const o of activePos.managedOrders) {
+                    const tag = String(o.clientOrderId || '').startsWith('chs-tp-') ? 'TP' : 'SL';
+                    autoView.ordersList.append(
+                        setRichText(
+                            el('div'),
+                            `관리중[${tag}] ${o.side} ${formatQuantity(o.origQty)} @ ${formatPrice(o.price, activePos.priceDecimals)} (${o.timeInForce})`,
+                        ),
+                    );
+                }
+            } else {
+                autoView.ordersList.hidden = true;
+            }
+            autoView.tpHint.textContent = '';
+        } else {
+            autoView.tpOpLabel.textContent = '진입가 ±';
+            autoView.tpBtn.disabled = true;
+            autoView.slBtn.disabled = true;
+            autoView.dirBadge.textContent = '미보유';
+            autoView.dirBadge.className = 'auto-badge';
+            autoView.qtyVal.textContent = '-';
+            autoView.qtyVal.className = 'auto-metric-val';
+            autoView.entryVal.textContent = '-';
+            autoView.pnlVal.textContent = '-';
+            autoView.pnlVal.className = 'auto-metric-val';
+            autoView.tpTargetText.textContent = '목표가: 포지션 없음';
+            autoView.tpHint.textContent = '포지션 진입 시 자동 계산됩니다';
+            setRichText(autoView.slStatusText, `대기 규칙: 손실 ≥ ${rule.slLoss || 0}$ 시 ${rule.slPct}% (${rule.slBasis})`);
+            autoView.ordersList.textContent = '';
+            autoView.ordersList.hidden = true;
+        }
+
+        const modeText = state.autoPositionMode === 'HEDGE'
+            ? '양방향(Hedge)'
+            : state.autoPositionMode === 'ONE_WAY'
+                ? '단방향(One-Way)'
+                : '-';
+        const tpStatus = state.autoSnapshot?.autoTpStatus;
+        const slParts = [];
+        if (tpStatus?.activeCount > 0) {
+            slParts.push(`자동TP WS ${tpStatus.privateStream?.state || 'DOWN'}`);
+        }
+        if (slStatus?.activeCount > 0) {
+            slParts.push(`손절WS ${slStatus.streams?.market?.state || 'DOWN'}`);
+        }
+        const wsText = slParts.length ? ` · ${slParts.join(' / ')}` : '';
+        const lastSlMsg = slStatus?.lastStatus?.message ? ` · 최근: ${slStatus.lastStatus.message}` : '';
+        setRichText(
+            autoView.footerNote,
+            `계정 모드: ${modeText} · 보고 있는 탭: ${state.symbol ?? '-'}${wsText}${lastSlMsg}`,
+        );
+    }
+
+    function candleTargetSymbol() {
+        if (state.candleSymbol === '__CURRENT__') return state.symbol || 'BTCUSDC';
+        if (state.candleSymbol === '__CUSTOM__') {
+            const raw = state.candleCustomSymbol.trim().toUpperCase();
+            return /^[A-Z0-9]{4,20}$/.test(raw) ? raw : 'BTCUSDC';
+        }
+        return state.candleSymbol || 'BTCUSDC';
+    }
+
+    async function refreshCandles({ silent = false } = {}) {
+        if (!activeCandleView()) return;
+        const symbol = candleTargetSymbol();
+        if (!silent) {
+            state.candleLoading = true;
+            renderData();
+        }
+        const response = await send({ kind: 'CANDLES', symbol, interval: state.candleInterval });
+        if (!activeCandleView()) return;
+        state.candleLoading = false;
+        if (response.kind === 'CANDLES') {
+            state.candleData = response;
+            if (response.chaseStatus) state.candleChaseStatus = response.chaseStatus;
+            if (state.transientErrorMessage && state.message === state.transientErrorMessage) {
+                state.message = '';
+                state.transientErrorMessage = null;
+            }
+            const list = response.candles || [];
+            if (list.length && !list.some((c) => c.openTime === state.candleSelectedTime)) {
+                state.candleSelectedTime = list[list.length - 1].openTime;
+            }
+        } else if (response?.message) {
+            state.transientErrorMessage = response.message;
+            state.message = response.message;
+        }
+        renderData();
+    }
+
+    function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+        return node;
+    }
+
+    function formatCandleTime(ms) {
+        const d = new Date(ms);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return `${hh}:${mm}`;
+    }
+
+    function buildCandleView() {
+        state.candleSvgSignature = '';
+        const rootBox = el('div', 'candle-wrap');
+
+        // 상단 선택 바
+        const topCard = el('div', 'auto-card');
+        const topRow = el('div', 'auto-inline');
+
+        const symSelect = el('select', 'auto-select');
+        for (const [val, label] of [
+            ['BTCUSDC', 'BTCUSDC'],
+            ['BTCUSDT', 'BTCUSDT'],
+            ['__CURRENT__', '현재 화면 심볼'],
+            ['__CUSTOM__', '직접입력'],
+        ]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            symSelect.append(opt);
+        }
+        symSelect.value = state.candleSymbol;
+
+        const customInput = el('input', 'auto-input num');
+        customInput.type = 'text';
+        customInput.placeholder = '예: ETHUSDC';
+        customInput.value = state.candleCustomSymbol;
+        customInput.hidden = state.candleSymbol !== '__CUSTOM__';
+
+        const intSelect = el('select', 'auto-select');
+        for (const [val, label] of [['1m', '1m (20개)'], ['5m', '5m'], ['15m', '15m']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            intSelect.append(opt);
+        }
+        intSelect.value = state.candleInterval;
+
+        const stepPrevBtn = el('button', 'auto-btn', '◀');
+        stepPrevBtn.type = 'button';
+        stepPrevBtn.title = '이전 봉 선택';
+        const prevBtn = el('button', 'auto-btn', '최근 마감봉');
+        prevBtn.type = 'button';
+        const stepNextBtn = el('button', 'auto-btn', '▶');
+        stepNextBtn.type = 'button';
+        stepNextBtn.title = '다음 봉 선택';
+
+        topRow.append(symSelect, customInput, intSelect, stepPrevBtn, prevBtn, stepNextBtn);
+        topCard.append(topRow);
+
+        // 차트 카드
+        const chartCard = el('div', 'auto-card');
+        const chartHead = el('div', 'auto-card-head');
+        const chartTitle = el('span', 'auto-title', '최근 20개 캔들 (클릭해 기준 봉 선택)');
+        const pickedLabel = el('span', 'auto-hint', '선택: -');
+        chartHead.append(chartTitle, pickedLabel);
+
+        const svg = svgEl('svg', { viewBox: '0 0 460 168', class: 'candle-svg' });
+        const statsBar = el('div', 'candle-stats');
+        const highEl = el('span');
+        const lowEl = el('span');
+        const bookEl = el('span');
+        statsBar.append(highEl, lowEl, bookEl);
+        chartCard.append(chartHead, svg, statsBar);
+
+        // 입력 및 주문 카드
+        const orderCard = el('div', 'auto-card');
+        const inputGrid = el('div', 'auto-grid-2');
+
+        const offsetInput = document.createElement('input');
+        offsetInput.type = 'number';
+        offsetInput.step = 'any';
+        offsetInput.value = state.candleOffset;
+
+        const qtyInput = document.createElement('input');
+        qtyInput.type = 'number';
+        qtyInput.step = 'any';
+        qtyInput.min = '0';
+        qtyInput.value = state.candleQty;
+
+        const offsetBox = el('label', 'auto-field');
+        offsetBox.append(el('span', 'auto-field-label', '오프셋 (xx$)'), offsetInput, el('span', 'auto-field-unit', '$'));
+        const qtyBox = el('label', 'auto-field');
+        qtyBox.append(el('span', 'auto-field-label', '주문 수량'), qtyInput);
+        inputGrid.append(offsetBox, qtyBox);
+
+        const actions = el('div', 'candle-actions');
+        const longBtn = el('button', 'candle-order-btn long');
+        longBtn.type = 'button';
+        const longTitle = el('span', 'title', 'LONG GTX (저가 - xx$)');
+        const longPrice = el('span', 'price', '-');
+        const longWarn = el('span', 'warn-tag', '');
+        longBtn.append(longTitle, longPrice, longWarn);
+
+        const shortBtn = el('button', 'candle-order-btn short');
+        shortBtn.type = 'button';
+        const shortTitle = el('span', 'title', 'SHORT GTX (고가 + xx$)');
+        const shortPrice = el('span', 'price', '-');
+        const shortWarn = el('span', 'warn-tag', '');
+        shortBtn.append(shortTitle, shortPrice, shortWarn);
+
+        actions.append(longBtn, shortBtn);
+
+        const chaseActions = el('div', 'candle-actions');
+        const longChaseBtn = el('button', 'candle-order-btn long chase-long');
+        longChaseBtn.type = 'button';
+        const longChaseTitle = el('span', 'title', 'LONG 즉시 Chase (Maker)');
+        const longChaseSub = el('span', 'sub', '최우선 매수호가 진입 · 체결까지 추격');
+        longChaseBtn.append(longChaseTitle, longChaseSub);
+
+        const shortChaseBtn = el('button', 'candle-order-btn short chase-short');
+        shortChaseBtn.type = 'button';
+        const shortChaseTitle = el('span', 'title', 'SHORT 즉시 Chase (Maker)');
+        const shortChaseSub = el('span', 'sub', '최우선 매도호가 진입 · 체결까지 추격');
+        shortChaseBtn.append(shortChaseTitle, shortChaseSub);
+        chaseActions.append(longChaseBtn, shortChaseBtn);
+
+        const chaseList = el('div', 'candle-chase-list');
+        chaseList.hidden = true;
+
+        orderCard.append(inputGrid, actions, chaseActions, chaseList);
+
+        rootBox.append(topCard, chartCard, orderCard);
+
+        symSelect.addEventListener('change', () => {
+            state.candleSymbol = symSelect.value;
+            customInput.hidden = state.candleSymbol !== '__CUSTOM__';
+            state.candleSelectedTime = null;
+            clearCandleChaseConfirm();
+            savePrefs();
+            syncCandleStreamSubscription();
+            refreshCandles();
+        });
+        customInput.addEventListener('change', () => {
+            state.candleCustomSymbol = customInput.value.trim().toUpperCase();
+            state.candleSelectedTime = null;
+            clearCandleChaseConfirm();
+            savePrefs();
+            syncCandleStreamSubscription();
+            refreshCandles();
+        });
+        intSelect.addEventListener('change', () => {
+            state.candleInterval = intSelect.value;
+            state.candleSelectedTime = null;
+            clearCandleChaseConfirm();
+            savePrefs();
+            syncCandleStreamSubscription();
+            refreshCandles();
+        });
+        const stepCandle = (delta) => {
+            const list = state.candleData?.symbol === candleTargetSymbol() ? (state.candleData?.candles || []) : [];
+            if (!list.length) return;
+            const curIdx = list.findIndex((c) => c.openTime === state.candleSelectedTime);
+            const baseIdx = curIdx >= 0 ? curIdx : list.length - 1;
+            const nextIdx = Math.max(0, Math.min(list.length - 1, baseIdx + delta));
+            state.candleSelectedTime = list[nextIdx].openTime;
+            syncCandleView();
+        };
+        const candleAtPointer = (event) => {
+            const list = state.candleData?.symbol === candleTargetSymbol() ? (state.candleData?.candles || []) : [];
+            if (!list.length) return null;
+            const rect = svg.getBoundingClientRect();
+            if (!rect.width) return null;
+            const svgX = ((event.clientX - rect.left) / rect.width) * 460;
+            const padL = 8;
+            const plotW = 460 - 16;
+            const step = plotW / list.length;
+            const idx = Math.max(0, Math.min(list.length - 1, Math.floor((svgX - padL) / step)));
+            return list[idx] || null;
+        };
+        svg.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0) return;
+            const picked = candleAtPointer(event);
+            if (!picked) return;
+            state.candleSelectedTime = picked.openTime;
+            syncCandleView();
+        });
+        svg.addEventListener('pointermove', (event) => {
+            const hovered = candleAtPointer(event);
+            const nextHover = hovered ? hovered.openTime : null;
+            if (nextHover !== state.candleHoverTime) {
+                state.candleHoverTime = nextHover;
+                syncCandleView();
+            }
+        });
+        svg.addEventListener('pointerleave', () => {
+            if (state.candleHoverTime !== null) {
+                state.candleHoverTime = null;
+                syncCandleView();
+            }
+        });
+
+        stepPrevBtn.addEventListener('click', () => stepCandle(-1));
+        stepNextBtn.addEventListener('click', () => stepCandle(1));
+        prevBtn.addEventListener('click', () => {
+            const list = state.candleData?.candles || [];
+            if (list.length) {
+                state.candleSelectedTime = list[list.length - 1].openTime;
+                syncCandleView();
+            }
+        });
+        offsetInput.addEventListener('input', () => {
+            state.candleOffset = offsetInput.value;
+            savePrefs();
+            syncCandleView();
+        });
+        qtyInput.addEventListener('input', () => {
+            state.candleQty = qtyInput.value;
+            savePrefs();
+        });
+        const selectedCandle = () => {
+            const sym = candleTargetSymbol();
+            const list = state.candleData?.symbol === sym ? (state.candleData?.candles || []) : [];
+            if (!list.length) return null;
+            return list.find((c) => c.openTime === state.candleSelectedTime) || list[list.length - 1];
+        };
+
+        const submitCandleOrder = async ({ direction, chase }) => {
+            if (state.busy || state.needKey) return;
+            const sym = candleTargetSymbol();
+            const candle = selectedCandle();
+            if (!chase && !candle) {
+                state.message = '먼저 캔들 데이터를 불러와 기준 봉을 선택하세요';
+                renderData();
+                return;
+            }
+            if (!chase) {
+                const list = state.candleData?.symbol === sym ? (state.candleData?.candles || []) : [];
+                const maxP = list.length ? Math.max(...list.map((c) => Number(c.high))) : NaN;
+                const minP = list.length ? Math.min(...list.map((c) => Number(c.low))) : NaN;
+                const isH = Number(candle.high) >= maxP;
+                const isL = Number(candle.low) <= minP;
+                if (direction === 'LONG' && isH && !isL) return;
+                if (direction === 'SHORT' && isL && !isH) return;
+            }
+            state.busy = true;
+            state.message = chase
+                ? `${sym} ${direction} 즉시 Maker Chase 주문 전송 중...`
+                : `${sym} ${direction} GTX 대기 주문 전송 중...`;
+            renderData();
+            const response = await send({
+                kind: 'CANDLE_ORDER_PLACE',
+                symbol: sym,
+                direction,
+                quantity: state.candleQty,
+                candle,
+                offset: state.candleOffset || '0',
+                chase,
+            });
+            state.busy = false;
+            if (response?.kind === 'NEED_KEY') {
+                state.needKey = true;
+                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+            } else {
+                state.message = response?.message || '캔들 주문 처리에 실패했습니다';
+            }
+            if (response?.kind === 'CANDLE_ORDER_PLACED') {
+                await refreshCandleChaseStatus();
+            }
+            renderData();
+        };
+
+        const handleChaseButtonClick = (direction) => {
+            if (state.busy || state.needKey) return;
+            if (candleChaseConfirm?.direction === direction) {
+                clearCandleChaseConfirm();
+                submitCandleOrder({ direction, chase: true });
+                return;
+            }
+            clearCandleChaseConfirm();
+            candleChaseConfirm = {
+                direction,
+                timer: setTimeout(() => clearCandleChaseConfirm({ rerender: true }), 2000),
+            };
+            syncCandleView();
+        };
+
+        longBtn.addEventListener('click', () => submitCandleOrder({ direction: 'LONG', chase: false }));
+        shortBtn.addEventListener('click', () => submitCandleOrder({ direction: 'SHORT', chase: false }));
+        longChaseBtn.addEventListener('click', () => handleChaseButtonClick('LONG'));
+        shortChaseBtn.addEventListener('click', () => handleChaseButtonClick('SHORT'));
+
+        candleView = {
+            root: rootBox,
+            chartTitle,
+            pickedLabel,
+            svg,
+            highEl,
+            lowEl,
+            bookEl,
+            longBtn,
+            shortBtn,
+            longChaseBtn,
+            shortChaseBtn,
+            longChaseTitle,
+            longChaseSub,
+            shortChaseTitle,
+            shortChaseSub,
+            longPrice,
+            longWarn,
+            shortPrice,
+            shortWarn,
+            chaseList,
+        };
+        return rootBox;
+    }
+
+    function syncCandleView() {
+        if (!candleView) return;
+        const symbol = candleTargetSymbol();
+        candleView.chartTitle.textContent = `${symbol} 마감 ${state.candleInterval} 봉 20개 · 봉마감 자동갱신`;
+        const data = state.candleData;
+        const list = data?.symbol === symbol ? (data.candles || []) : [];
+        const disabled = state.busy || state.needKey;
+        candleView.longChaseBtn.disabled = disabled;
+        candleView.shortChaseBtn.disabled = disabled;
+
+        const longArmed = candleChaseConfirm?.direction === 'LONG';
+        candleView.longChaseBtn.className = `candle-order-btn long chase-long${longArmed ? ' armed' : ''}`;
+        candleView.longChaseTitle.textContent = longArmed ? '한 번 더 클릭하세요 (2초)' : 'LONG 즉시 Chase (Maker)';
+        candleView.longChaseSub.textContent = longArmed
+            ? '다시 누르면 LONG 즉시 Maker Chase 전송'
+            : '최우선 매수호가 진입 · 체결까지 추격';
+
+        const shortArmed = candleChaseConfirm?.direction === 'SHORT';
+        candleView.shortChaseBtn.className = `candle-order-btn short chase-short${shortArmed ? ' armed' : ''}`;
+        candleView.shortChaseTitle.textContent = shortArmed ? '한 번 더 클릭하세요 (2초)' : 'SHORT 즉시 Chase (Maker)';
+        candleView.shortChaseSub.textContent = shortArmed
+            ? '다시 누르면 SHORT 즉시 Maker Chase 전송'
+            : '최우선 매도호가 진입 · 체결까지 추격';
+
+        const chaseItems = state.candleChaseStatus?.activeChases || [];
+        candleView.chaseList.textContent = '';
+        if (chaseItems.length || state.candleChaseStatus?.lastStatus?.message) {
+            candleView.chaseList.hidden = false;
+            for (const item of chaseItems) {
+                const row = el('div', 'candle-chase-row');
+                const label = setRichText(
+                    el('span'),
+                    `추격중 ${item.symbol} ${item.direction} ${formatQuantity(item.origQty)} @ ${item.price}`,
+                );
+                const cancelBtn = el('button', 'auto-btn', '취소');
+                cancelBtn.type = 'button';
+                cancelBtn.disabled = state.busy;
+                cancelBtn.addEventListener('click', async () => {
+                    if (state.busy) return;
+                    state.busy = true;
+                    renderData();
+                    const res = await send({ kind: 'CANDLE_CHASE_CANCEL', orderId: item.orderId });
+                    state.busy = false;
+                    state.message = res?.message || '취소 처리 완료';
+                    await refreshCandleChaseStatus();
+                    renderData();
+                });
+                row.append(label, cancelBtn);
+                candleView.chaseList.append(row);
+            }
+            if (!chaseItems.length && state.candleChaseStatus?.lastStatus?.message) {
+                candleView.chaseList.append(
+                    setRichText(el('div'), `최근: ${state.candleChaseStatus.lastStatus.message}`),
+                );
+            }
+        } else {
+            candleView.chaseList.hidden = true;
+        }
+
+        if (!list.length) {
+            candleView.longBtn.disabled = true;
+            candleView.shortBtn.disabled = true;
+            state.candleSvgSignature = '';
+            candleView.svg.textContent = '';
+            candleView.pickedLabel.textContent = state.candleLoading ? '불러오는 중...' : '상단 [새로고침]을 눌러 봉을 불러오세요';
+            candleView.highEl.textContent = '고가: -';
+            candleView.lowEl.textContent = '저가: -';
+            candleView.bookEl.textContent = '시/종: -';
+            candleView.longPrice.textContent = '-';
+            candleView.shortPrice.textContent = '-';
+            candleView.longWarn.textContent = '';
+            candleView.shortWarn.textContent = '';
+            return;
+        }
+
+        const selectedIdxRaw = list.findIndex((c) => c.openTime === state.candleSelectedTime);
+        const selectedIdx = selectedIdxRaw >= 0 ? selectedIdxRaw : list.length - 1;
+        const selected = list[selectedIdx];
+        const hoverIdx = list.findIndex((c) => c.openTime === state.candleHoverTime);
+        const dec = data.priceDecimals ?? 2;
+        const signature = [
+            symbol,
+            state.candleInterval,
+            list.length,
+            selected.openTime,
+            state.candleHoverTime ?? '',
+            list[0]?.openTime,
+            list[list.length - 1]?.openTime,
+            list[list.length - 1]?.high,
+            list[list.length - 1]?.low,
+            list[list.length - 1]?.close,
+        ].join('|');
+
+        if (signature !== state.candleSvgSignature) {
+            state.candleSvgSignature = signature;
+            candleView.svg.textContent = '';
+
+            const lows = list.map((c) => Number(c.low));
+            const highs = list.map((c) => Number(c.high));
+            const minP = Math.min(...lows);
+            const maxP = Math.max(...highs);
+            let maxIdx = 0;
+            let minIdx = 0;
+            for (let i = 0; i < list.length; i += 1) {
+                if (highs[i] === maxP) maxIdx = i;
+                if (lows[i] === minP) minIdx = i;
+            }
+            const span = Math.max(maxP - minP, 1e-8);
+            const pad = span * 0.14;
+            const loBound = minP - pad;
+            const hiBound = maxP + pad;
+
+            const w = 460;
+            const h = 168;
+            const padL = 8;
+            const padR = 8;
+            const padT = 18;
+            const padB = 22;
+            const plotW = w - padL - padR;
+            const plotH = h - padT - padB;
+            const step = plotW / list.length;
+            const yOf = (p) => padT + ((hiBound - p) / (hiBound - loBound)) * plotH;
+
+            const yMax = yOf(maxP);
+            const yMin = yOf(minP);
+
+            // 조회된 20봉 최고가·최저가 수평 기준선 및 가격 라벨
+            candleView.svg.append(svgEl('line', {
+                x1: padL,
+                y1: yMax.toFixed(1),
+                x2: w - padR,
+                y2: yMax.toFixed(1),
+                stroke: 'rgba(14,203,129,0.55)',
+                'stroke-width': 1,
+                'stroke-dasharray': '3,3',
+            }));
+            candleView.svg.append(svgEl('line', {
+                x1: padL,
+                y1: yMin.toFixed(1),
+                x2: w - padR,
+                y2: yMin.toFixed(1),
+                stroke: 'rgba(246,70,93,0.55)',
+                'stroke-width': 1,
+                'stroke-dasharray': '3,3',
+            }));
+
+            list.forEach((c, idx) => {
+                const x = padL + idx * step + step / 2;
+                const o = Number(c.open);
+                const cl = Number(c.close);
+                const hi = Number(c.high);
+                const lo = Number(c.low);
+                const up = cl >= o;
+                const color = up ? '#0ecb81' : '#f6465d';
+                const isSel = idx === selectedIdx;
+                const isHover = idx === hoverIdx && !isSel;
+                const top = yOf(Math.max(o, cl));
+                const bot = yOf(Math.min(o, cl));
+                const bodyH = Math.max(2, bot - top);
+
+                if (isSel) {
+                    candleView.svg.append(svgEl('rect', {
+                        x: (padL + idx * step + 1).toFixed(1),
+                        y: 2,
+                        width: Math.max(4, step - 2).toFixed(1),
+                        height: h - 4,
+                        rx: 3,
+                        fill: 'rgba(240,185,11,0.16)',
+                        stroke: '#f0b90b',
+                        'stroke-width': 1,
+                    }));
+                } else if (isHover) {
+                    candleView.svg.append(svgEl('rect', {
+                        x: (padL + idx * step + 1).toFixed(1),
+                        y: 2,
+                        width: Math.max(4, step - 2).toFixed(1),
+                        height: h - 4,
+                        rx: 3,
+                        fill: 'rgba(234,236,239,0.08)',
+                        stroke: '#5e6673',
+                        'stroke-width': 1,
+                    }));
+                }
+                candleView.svg.append(svgEl('line', {
+                    x1: x.toFixed(1),
+                    y1: yOf(hi).toFixed(1),
+                    x2: x.toFixed(1),
+                    y2: yOf(lo).toFixed(1),
+                    stroke: color,
+                    'stroke-width': 1.5,
+                }));
+                candleView.svg.append(svgEl('rect', {
+                    x: (x - 5).toFixed(1),
+                    y: top.toFixed(1),
+                    width: 10,
+                    height: bodyH.toFixed(1),
+                    rx: 1,
+                    fill: color,
+                }));
+                if (isSel || (idx % 4 === 0 && Math.abs(idx - selectedIdx) > 1)) {
+                    const label = svgEl('text', {
+                        x: x.toFixed(1),
+                        y: h - 5,
+                        'text-anchor': 'middle',
+                        'font-size': 10,
+                        fill: isSel ? '#f0b90b' : '#848e9c',
+                    });
+                    label.textContent = formatCandleTime(c.openTime);
+                    candleView.svg.append(label);
+                }
+            });
+
+            // 고점/저점 봉 마커 점 + 선 끝 가격 라벨
+            const xMax = padL + maxIdx * step + step / 2;
+            const xMin = padL + minIdx * step + step / 2;
+            candleView.svg.append(svgEl('circle', {
+                cx: xMax.toFixed(1),
+                cy: yMax.toFixed(1),
+                r: 3.2,
+                fill: '#0ecb81',
+                stroke: '#0b0e11',
+                'stroke-width': 1,
+            }));
+            const maxCandleTag = svgEl('text', {
+                x: xMax.toFixed(1),
+                y: Math.max(10, yMax - 5).toFixed(1),
+                'text-anchor': 'middle',
+                'font-size': 9,
+                'font-weight': 700,
+                fill: '#0ecb81',
+            });
+            maxCandleTag.textContent = 'H';
+            candleView.svg.append(maxCandleTag);
+
+            candleView.svg.append(svgEl('circle', {
+                cx: xMin.toFixed(1),
+                cy: yMin.toFixed(1),
+                r: 3.2,
+                fill: '#f6465d',
+                stroke: '#0b0e11',
+                'stroke-width': 1,
+            }));
+            const minCandleTag = svgEl('text', {
+                x: xMin.toFixed(1),
+                y: Math.min(h - padB - 1, yMin + 11).toFixed(1),
+                'text-anchor': 'middle',
+                'font-size': 9,
+                'font-weight': 700,
+                fill: '#f6465d',
+            });
+            minCandleTag.textContent = 'L';
+            candleView.svg.append(minCandleTag);
+
+            const drawEdgePriceTag = (text, yPos, anchorRight, color) => {
+                const tagW = Math.max(64, text.length * 6.2 + 8);
+                const rx = anchorRight ? w - padR - tagW : padL;
+                const ty = Math.max(11, Math.min(h - padB - 2, yPos));
+                candleView.svg.append(svgEl('rect', {
+                    x: rx.toFixed(1),
+                    y: (ty - 10).toFixed(1),
+                    width: tagW.toFixed(1),
+                    height: 12,
+                    rx: 2,
+                    fill: 'rgba(11,14,17,0.88)',
+                }));
+                const t = svgEl('text', {
+                    x: (anchorRight ? w - padR - 4 : padL + 4).toFixed(1),
+                    y: ty.toFixed(1),
+                    'text-anchor': anchorRight ? 'end' : 'start',
+                    'font-size': 10,
+                    'font-weight': 700,
+                    fill: color,
+                });
+                t.textContent = text;
+                candleView.svg.append(t);
+            };
+            // 고점/저점 봉이 우측에 몰려 있으면 라벨이 겹치지 않도록 반대편(좌측)에 배치한다.
+            drawEdgePriceTag(`최고 ${formatPrice(list[maxIdx].high, dec)}`, yMax - 4, maxIdx < 14, '#0ecb81');
+            drawEdgePriceTag(`최저 ${formatPrice(list[minIdx].low, dec)}`, yMin + 11, minIdx < 14, '#f6465d');
+        }
+        const off = Number(state.candleOffset) || 0;
+        const selHigh = Number(selected.high);
+        const selLow = Number(selected.low);
+        const longP = selLow - off;
+        const shortP = selHigh + off;
+
+        const hoverCandle = hoverIdx >= 0 ? list[hoverIdx] : null;
+        candleView.pickedLabel.textContent = hoverCandle && hoverCandle.openTime !== selected.openTime
+            ? `선택: ${formatCandleTime(selected.openTime)} · 미리보기: ${formatCandleTime(hoverCandle.openTime)}`
+            : `선택: ${formatCandleTime(selected.openTime)} 봉`;
+        candleView.highEl.textContent = '';
+        candleView.highEl.append('고 ', el('strong', null, formatPrice(selected.high, dec)));
+        candleView.lowEl.textContent = '';
+        candleView.lowEl.append('저 ', el('strong', null, formatPrice(selected.low, dec)));
+        candleView.bookEl.textContent = '';
+        candleView.bookEl.append('시/종 ', el('strong', null, `${formatPrice(selected.open, dec)}/${formatPrice(selected.close, dec)}`));
+
+        candleView.longPrice.textContent = Number.isFinite(longP) ? longP.toFixed(dec) : '-';
+        candleView.shortPrice.textContent = Number.isFinite(shortP) ? shortP.toFixed(dec) : '-';
+
+        const maxHighAll = Math.max(...list.map((c) => Number(c.high)));
+        const minLowAll = Math.min(...list.map((c) => Number(c.low)));
+        const isHighCandle = selHigh >= maxHighAll;
+        const isLowCandle = selLow <= minLowAll;
+        const lockLong = isHighCandle && !isLowCandle;
+        const lockShort = isLowCandle && !isHighCandle;
+
+        candleView.longBtn.disabled = disabled || lockLong;
+        candleView.shortBtn.disabled = disabled || lockShort;
+        candleView.longWarn.textContent = lockLong ? '고점(H) 봉 — LONG 비활성' : '';
+        candleView.shortWarn.textContent = lockShort ? '저점(L) 봉 — SHORT 비활성' : '';
+    }
+
     // 바이낸스는 SPA 라 페이지 이동 없이 URL 만 바뀐다. 심볼이 바뀌면
     // 이전 미리보기와 전송 상태를 버려야 다른 심볼에 주문이 나가지 않는다.
     function watchUrl() {
@@ -1945,6 +3455,8 @@
 
     (async () => {
         await loadPrefs();
+        syncAutoTpConfig();
+        syncAutoSlConfig();
         const limits = await send({ kind: 'LIMITS' });
         if (limits.kind === 'LIMITS') state.limits = limits;
         const key = await send({ kind: 'KEY_STATUS' });

@@ -73,6 +73,7 @@ export function createStreamController(callbacks = {}) {
         if (name === 'market') {
             if (envelope.e === 'aggTrade') callbacks.onPrice?.(envelope.s, { LAST: envelope.p });
             if (envelope.e === 'markPriceUpdate') callbacks.onPrice?.(envelope.s, { MARK: envelope.p });
+            if (envelope.e === 'kline') callbacks.onKline?.(envelope.s, envelope.k);
         } else if (name === 'public' && envelope.e === 'bookTicker') {
             callbacks.onBook?.(envelope.s, { bid: envelope.b, ask: envelope.a });
         } else if (name === 'private') {

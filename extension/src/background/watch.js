@@ -49,6 +49,30 @@ let tickTimer = null;
 let alarmListenerInstalled = false;
 let readyPromise = null;
 let stopGeneration = 0;
+const streamConsumers = new Map();
+
+export function registerStreamConsumer(name, consumer) {
+    streamConsumers.set(name, consumer);
+}
+
+export async function syncStreams() {
+    await ensureReady();
+    return enqueue(refreshStreams);
+}
+
+export const syncPrivateStream = syncStreams;
+
+export function privateStreamState() {
+    return meta?.connection?.private ? { ...meta.connection.private } : { state: 'DOWN' };
+}
+
+export function streamStates() {
+    return {
+        market: meta?.connection?.market ? { ...meta.connection.market } : { state: 'DOWN' },
+        public: meta?.connection?.public ? { ...meta.connection.public } : { state: 'DOWN' },
+        private: meta?.connection?.private ? { ...meta.connection.private } : { state: 'DOWN' },
+    };
+}
 
 function workerId() {
     if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
@@ -272,6 +296,7 @@ function priceEvent(symbol, update) {
             if (changed?.state === 'TRIGGERED') scheduleTriggered(changed.id);
         });
     }
+    for (const consumer of streamConsumers.values()) consumer?.onPrice?.(symbol, update, next);
     }).catch(() => {});
 }
 
@@ -283,6 +308,7 @@ function bookEvent(symbol, book) {
         const best = watch.side === 'BUY' ? book.bid : book.ask;
         enqueue(() => sendChaseModification(watch.id, best));
     }
+    for (const consumer of streamConsumers.values()) consumer?.onBook?.(symbol, book);
     }).catch(() => {});
 }
 
@@ -293,6 +319,7 @@ function orderEvent(order) {
         if (String(watch.orderId) !== String(order?.i)) continue;
         enqueue(() => applyEvent(watch.id, { type: 'ORDER_EVENT', o: order }));
     }
+    for (const consumer of streamConsumers.values()) consumer?.onOrder?.(order);
     }).catch(() => {});
 }
 
@@ -305,6 +332,14 @@ function accountEvent(positions) {
         if (!result.present) continue;
         enqueue(() => applyEvent(watch.id, { type: 'ACCOUNT_POSITION', position: result.position }));
     }
+    for (const consumer of streamConsumers.values()) consumer?.onAccount?.(positions);
+    }).catch(() => {});
+}
+
+function klineEvent(symbol, kline) {
+    return ensureReady().then(() => {
+        meta.lastMarketEventAt = Date.now();
+        for (const consumer of streamConsumers.values()) consumer?.onKline?.(symbol, kline);
     }).catch(() => {});
 }
 
@@ -313,6 +348,7 @@ const stream = createStreamController({
     onBook: bookEvent,
     onOrder: orderEvent,
     onAccount: accountEvent,
+    onKline: klineEvent,
     onState: (name, state) => {
         ensureReady().then(() => enqueue(() => {
             if (meta) meta.connection[name] = state;
@@ -326,12 +362,22 @@ async function refreshStreams() {
     const list = [...watches.values()].filter((watch) => activeStates.has(watch.state));
     const market = new Set();
     const publicStreams = new Set();
+    let wantsPrivate = list.length > 0;
     for (const watch of list) {
         if (watch.triggers?.price?.ref === 'LAST' || watch.triggers?.pnl) market.add(`${watch.symbol}@aggTrade`);
         if (watch.triggers?.price?.ref === 'MARK') market.add(`${watch.symbol}@markPrice@1s`);
         if (['TRIGGERED', 'CHASING'].includes(watch.state)) publicStreams.add(`${watch.symbol}@bookTicker`);
     }
-    await stream.update({ market: [...market], public: [...publicStreams], private: list.length > 0 });
+    for (const consumer of streamConsumers.values()) {
+        if (consumer?.wantsPrivate?.()) wantsPrivate = true;
+        for (const s of consumer?.marketStreams?.() || []) market.add(s);
+        for (const s of consumer?.publicStreams?.() || []) publicStreams.add(s);
+    }
+    await stream.update({
+        market: [...market],
+        public: [...publicStreams],
+        private: wantsPrivate,
+    });
 }
 
 function normalizeTicker(list, key) {
@@ -419,8 +465,9 @@ async function pollRest({ force = false, full = false } = {}) {
     }
 }
 
-async function reconcileAfterReconnect() {
+async function reconcileAfterReconnect(name) {
     await ensureReady();
+    for (const consumer of streamConsumers.values()) consumer?.onReconnect?.(name);
     return enqueue(() => pollRest({ force: true, full: true }));
 }
 

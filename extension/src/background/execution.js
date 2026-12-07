@@ -41,7 +41,7 @@ async function writeState(state) {
 
 // 이미 만들어진 계획이면 그 상태를 그대로 돌려준다. 새로 만들면 안 된다 —
 // 덮어쓰면 ACCEPTED 기록이 사라져서 이미 접수된 회차를 다시 보내게 된다.
-export async function ensureState({ planId, plan, meta, mode }) {
+export async function ensureState({ planId, plan, meta, mode = 'LIVE' }) {
     const existing = await readState(planId);
     if (existing) return existing;
 
@@ -102,25 +102,16 @@ export async function sendPending(planId) {
     for (const level of state.levels) {
         if (level.status !== 'PENDING') continue;
 
-        if (state.mode === 'PAPER') {
-            level.status = 'ACCEPTED';
-            level.message = 'PAPER — 전송하지 않았습니다';
-            await writeState(state);
-            continue;
-        }
-
         level.status = 'SENDING';
         await writeState(state);
 
         try {
-            const response = await api.placeOrder(orderParams(state, level), {
-                test: state.mode === 'TEST',
-            });
+            const response = await api.placeOrder(orderParams(state, level));
             level.status = 'ACCEPTED';
             level.orderId = response.orderId === null || response.orderId === undefined
                 ? null
                 : String(response.orderId);
-            level.message = state.mode === 'TEST' ? 'TEST — 필터와 서명 검증 통과' : '접수됨';
+            level.message = '접수됨';
         } catch (error) {
             if (error.kind === 'REJECTED') {
                 level.status = 'REJECTED';

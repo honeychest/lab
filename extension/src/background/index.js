@@ -30,13 +30,137 @@ import { checkMargin } from '../core/margin.js';
 import { validateExpectedPnlOrders } from '../core/expected-pnl-validation.js';
 import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
 import * as watchService from './watch.js';
+import * as autoTp from './auto-tp.js';
+import * as autoSl from './auto-sl.js';
+import * as candleChase from './candle-chase.js';
 
 const PLAN_PREFIX = 'plan:';
 const PLAN_TTL_MS = 5 * 60 * 1000;
 const modifyIdGenerator = createModifyIdGenerator();
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
+const SNAPSHOT_CACHE_TTL_MS = 3_000;
 let positionDisplayCache = { at: 0, value: null };
 let positionDisplayPending = null;
+let autoSnapshotCache = { at: 0, value: null };
+let autoSnapshotPending = null;
+const candlesCache = new Map();
+const candlesPending = new Map();
+const panelPorts = new Set();
+const portCandleWatch = new Map();
+let notifyDirtyTimer = null;
+let notifyCandleChaseTimer = null;
+
+function setPortCandleWatch(port, symbol, interval) {
+    const cleanSymbol = typeof symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
+    const cleanInterval = ['1m', '5m', '15m'].includes(interval) ? interval : '1m';
+    const prev = portCandleWatch.get(port);
+    if (!cleanSymbol) {
+        if (!prev) return;
+        portCandleWatch.delete(port);
+        watchService.syncStreams().catch(() => {});
+        return;
+    }
+    if (prev && prev.symbol === cleanSymbol && prev.interval === cleanInterval) return;
+    portCandleWatch.set(port, { symbol: cleanSymbol, interval: cleanInterval });
+    watchService.syncStreams().catch(() => {});
+}
+
+watchService.registerStreamConsumer('candle-chart', {
+    marketStreams: () => {
+        const streams = new Set();
+        for (const watch of portCandleWatch.values()) {
+            if (watch?.symbol && watch?.interval) {
+                streams.add(`${watch.symbol.toLowerCase()}@kline_${watch.interval}`);
+            }
+        }
+        return [...streams];
+    },
+    onKline: (symbol, kline) => {
+        if (!kline?.x) return;
+        const sym = String(symbol || kline.s || '').toUpperCase();
+        const interval = String(kline.i || '');
+        const candle = {
+            openTime: Number(kline.t),
+            open: String(kline.o),
+            high: String(kline.h),
+            low: String(kline.l),
+            close: String(kline.c),
+            closeTime: Number(kline.T),
+        };
+        const key = `${sym}:${interval}`;
+        const cached = candlesCache.get(key);
+        if (cached?.value?.candles) {
+            const merged = [...cached.value.candles.filter((c) => c.openTime !== candle.openTime), candle]
+                .sort((a, b) => a.openTime - b.openTime)
+                .slice(-20);
+            candlesCache.set(key, {
+                at: Date.now(),
+                value: { ...cached.value, candles: merged, fetchedAt: Date.now() },
+            });
+        }
+        for (const [port, watch] of portCandleWatch.entries()) {
+            if (watch?.symbol === sym && watch?.interval === interval) {
+                try { port.postMessage({ kind: 'CANDLE_CLOSED', symbol: sym, interval, candle }); } catch {}
+            }
+        }
+    },
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+    if (port?.name !== 'chs-panel') return;
+    panelPorts.add(port);
+    port.onMessage.addListener((msg) => {
+        if (msg?.kind === 'CANDLE_WATCH_SET') {
+            setPortCandleWatch(port, msg.symbol, msg.interval);
+        }
+    });
+    port.onDisconnect.addListener(() => {
+        panelPorts.delete(port);
+        if (portCandleWatch.delete(port)) {
+            watchService.syncStreams().catch(() => {});
+        }
+    });
+});
+
+function notifyPanelsDirty() {
+    if (notifyDirtyTimer !== null) return;
+    notifyDirtyTimer = setTimeout(() => {
+        notifyDirtyTimer = null;
+        for (const port of panelPorts) {
+            try { port.postMessage({ kind: 'AUTO_DIRTY' }); } catch {}
+        }
+    }, 150);
+}
+
+const invalidateSnapshots = () => {
+    positionDisplayCache = { at: 0, value: null };
+    autoSnapshotCache = { at: 0, value: null };
+    notifyPanelsDirty();
+};
+
+function notifyCandleChaseDirty() {
+    if (notifyCandleChaseTimer !== null) return;
+    notifyCandleChaseTimer = setTimeout(() => {
+        notifyCandleChaseTimer = null;
+        for (const port of panelPorts) {
+            try { port.postMessage({ kind: 'CANDLE_CHASE_DIRTY' }); } catch {}
+        }
+    }, 150);
+}
+
+autoTp.setOnMutated(invalidateSnapshots);
+autoSl.setOnMutated(invalidateSnapshots);
+candleChase.setOnMutated(() => {
+    notifyCandleChaseDirty();
+    invalidateSnapshots();
+});
+
+Promise.all([autoTp.ensureReady(), autoSl.ensureReady()])
+    .then(() => {
+        candleChase.ensureReady();
+        return watchService.syncStreams();
+    })
+    .catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handle(message, sender)
@@ -48,6 +172,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handle(message, sender) {
     try {
         await watchService.ensureReady();
+        await autoTp.ensureReady();
+        await autoSl.ensureReady();
+        candleChase.ensureReady();
     } catch (error) {
         return { kind: 'FAILED', message: `확장 초기화 실패: ${error?.message || '알 수 없는 오류'}` };
     }
@@ -81,7 +208,7 @@ async function handle(message, sender) {
         case 'PREVIEW':
             return preview(message.input);
         case 'PLACE':
-            return runLocked('place', () => place(message.planId, message.digest, message.mode));
+            return runLocked('place', () => place(message.planId, message.digest));
         case 'RESUME':
             return runLocked('resume', () => resume(message.planId));
         case 'ACCOUNT':
@@ -112,6 +239,24 @@ async function handle(message, sender) {
             return { kind: 'WATCH_SETTINGS', settings: await watchService.getSettings() };
         case 'WATCH_SETTINGS_SET':
             return { kind: 'WATCH_SETTINGS', settings: await watchService.setSettings(message.settings || {}) };
+        case 'AUTO_SNAPSHOT':
+            return autoSnapshot();
+        case 'AUTO_TP_CONFIG_SET':
+            return { kind: 'AUTO_TP_STATUS', status: await autoTp.setConfig(message) };
+        case 'AUTO_TP_PLACE':
+            return autoTp.placeTakeProfitNow(message);
+        case 'AUTO_SL_CONFIG_SET':
+            return { kind: 'AUTO_SL_STATUS', status: await autoSl.setConfig(message) };
+        case 'AUTO_SL_PLACE':
+            return autoSl.executeStopLossNow(message);
+        case 'CANDLES':
+            return candles(message.symbol, message.interval);
+        case 'CANDLE_ORDER_PLACE':
+            return candleChase.placeCandleOrder(message);
+        case 'CANDLE_CHASE_CANCEL':
+            return candleChase.cancelCandleChase(message.orderId);
+        case 'CANDLE_CHASE_STATUS':
+            return { kind: 'CANDLE_CHASE_STATUS', status: candleChase.status() };
         default:
             return { kind: 'FAILED', message: `알 수 없는 요청입니다: ${message?.kind}` };
     }
@@ -126,7 +271,6 @@ async function watchArm(message, sender) {
         ) {
             return { kind: 'REJECTED', reason: '이 심볼 화면에서만 감시를 켤 수 있습니다' };
         }
-        if (message.mode !== 'LIVE') return { kind: 'REJECTED', reason: '실전 모드에서만 감시를 켤 수 있습니다' };
         if (!(await hasCredentials())) return { kind: 'REJECTED', reason: 'API 키가 없습니다' };
 
         const actual = await api.orderById(message.symbol, String(message.orderId));
@@ -298,7 +442,7 @@ async function preview(input) {
     };
 }
 
-async function place(planId, digest, mode) {
+async function place(planId, digest) {
     const stored = await chrome.storage.session.get(PLAN_PREFIX + planId);
     const saved = stored[PLAN_PREFIX + planId];
     if (!saved) return { kind: 'STALE', message: '미리보기가 만료됐습니다. 다시 계산해 주세요' };
@@ -345,7 +489,7 @@ async function place(planId, digest, mode) {
 
     // 이미 전송을 시작한 계획이면 상태를 새로 만들지 않는다.
     // 덮어쓰면 접수된 회차가 PENDING 으로 되돌아가 중복 주문이 된다.
-    await exec.ensureState({ planId, plan, meta, mode });
+    await exec.ensureState({ planId, plan, meta });
     try {
         return await exec.sendPending(planId);
     } finally {
@@ -484,6 +628,162 @@ function expectedPnlForOrder(order, positions) {
     }
 }
 
+async function autoSnapshot() {
+    if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
+    if (autoSnapshotCache.value && Date.now() - autoSnapshotCache.at < SNAPSHOT_CACHE_TTL_MS) {
+        return autoSnapshotCache.value;
+    }
+    if (autoSnapshotPending) return autoSnapshotPending;
+    autoSnapshotPending = buildAutoSnapshot()
+        .then((value) => {
+            autoSnapshotCache = { at: Date.now(), value };
+            return value;
+        })
+        .finally(() => {
+            autoSnapshotPending = null;
+        });
+    return autoSnapshotPending;
+}
+
+async function buildAutoSnapshot() {
+    const [mode, positions] = await Promise.all([
+        api.positionMode(),
+        displayPositions(),
+    ]);
+    const list = positions?.items ?? [];
+    const symbols = [...new Set(list.map((item) => item.symbol))];
+    const marketEntries = await Promise.all(symbols.map(async (symbol) => {
+        const [last, mark, info, orders] = await Promise.all([
+            api.tickerPrice(symbol).catch(() => null),
+            api.premiumIndex(symbol).catch(() => null),
+            api.symbolInfo(symbol).catch(() => null),
+            api.openOrders(symbol).catch(() => []),
+        ]);
+        const lotFilter = info?.filters?.find((f) => f.filterType === 'LOT_SIZE');
+        const tickSize = info?.filters?.find((f) => f.filterType === 'PRICE_FILTER')?.tickSize;
+        const stepSize = lotFilter?.stepSize;
+        const minQty = lotFilter?.minQty;
+        return [symbol, {
+            lastPrice: last?.price ?? null,
+            markPrice: mark?.markPrice ?? null,
+            priceDecimals: typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null,
+            stepDecimals: typeof stepSize === 'string' && /^\d+(\.\d+)?$/.test(stepSize) ? decimalsOf(stepSize) : null,
+            tickSize: tickSize ?? null,
+            stepSize: stepSize ?? null,
+            minQty: minQty ?? null,
+            orders: Array.isArray(orders) ? orders : [],
+        }];
+    }));
+    const bySymbol = new Map(marketEntries);
+    const enriched = list.map((pos) => {
+        const meta = bySymbol.get(pos.symbol) || {};
+        let pnlLast = null;
+        let pnlMark = null;
+        try {
+            if (meta.lastPrice) pnlLast = decimalText(pnlAt(pos, meta.lastPrice));
+        } catch { pnlLast = null; }
+        try {
+            if (meta.markPrice) pnlMark = decimalText(pnlAt(pos, meta.markPrice));
+        } catch { pnlMark = null; }
+        const managedOrders = (meta.orders || [])
+            .filter((order) => {
+                if (pos.positionSide !== 'BOTH' && order.positionSide !== pos.positionSide) return false;
+                const cid = String(order.clientOrderId || '');
+                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-');
+            })
+            .map((order) => ({
+                orderId: order.orderId,
+                clientOrderId: order.clientOrderId,
+                side: order.side,
+                positionSide: order.positionSide,
+                price: order.price,
+                origQty: order.origQty,
+                executedQty: order.executedQty,
+                timeInForce: order.timeInForce,
+                status: order.status,
+            }));
+        return {
+            key: `${pos.symbol}:${pos.positionSide}`,
+            symbol: pos.symbol,
+            positionSide: pos.positionSide,
+            direction: pos.direction,
+            sizeAbs: pos.sizeAbs,
+            entryPrice: pos.entryPrice,
+            lastPrice: meta.lastPrice ?? null,
+            markPrice: meta.markPrice ?? null,
+            priceDecimals: meta.priceDecimals ?? null,
+            stepDecimals: meta.stepDecimals ?? null,
+            tickSize: meta.tickSize ?? null,
+            stepSize: meta.stepSize ?? null,
+            minQty: meta.minQty ?? null,
+            unrealizedPnlLast: pnlLast,
+            unrealizedPnlMark: pnlMark,
+            managedOrders,
+        };
+    });
+    autoSl.syncSnapshotPositions(enriched);
+    return {
+        kind: 'AUTO_SNAPSHOT',
+        positionMode: mode,
+        positions: enriched,
+        autoTpStatus: autoTp.status(),
+        autoSlStatus: autoSl.status(),
+        fetchedAt: Date.now(),
+    };
+}
+
+async function candles(symbol, interval = '1m') {
+    if (typeof symbol !== 'string' || !/^[A-Z0-9]{4,20}$/.test(symbol)) {
+        return { kind: 'FAILED', message: '유효하지 않은 심볼입니다' };
+    }
+    const safeInterval = ['1m', '5m', '15m'].includes(interval) ? interval : '1m';
+    const key = `${symbol}:${safeInterval}`;
+    const hit = candlesCache.get(key);
+    if (hit && Date.now() - hit.at < SNAPSHOT_CACHE_TTL_MS) {
+        return { ...hit.value, chaseStatus: candleChase.status() };
+    }
+    if (candlesPending.has(key)) return candlesPending.get(key);
+
+    const pending = (async () => {
+        const [rawKlines, info] = await Promise.all([
+            api.recentKlines(symbol, safeInterval, 21),
+            api.symbolInfo(symbol).catch(() => null),
+        ]);
+        const tickSize = info?.filters?.find((f) => f.filterType === 'PRICE_FILTER')?.tickSize;
+        const stepSize = info?.filters?.find((f) => f.filterType === 'LOT_SIZE')?.stepSize;
+        const now = Date.now();
+        // 아직 마감되지 않은 현재 진행 봉은 제외하고 최근 마감 봉 20개만 돌려준다.
+        const items = (Array.isArray(rawKlines) ? rawKlines : [])
+            .map((row) => ({
+                openTime: Number(row[0]),
+                open: String(row[1]),
+                high: String(row[2]),
+                low: String(row[3]),
+                close: String(row[4]),
+                closeTime: Number(row[6]),
+            }))
+            .filter((item) => Number.isFinite(item.closeTime) && item.closeTime <= now)
+            .slice(-20);
+        const value = {
+            kind: 'CANDLES',
+            symbol,
+            interval: safeInterval,
+            candles: items,
+            priceDecimals: typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null,
+            stepDecimals: typeof stepSize === 'string' && /^\d+(\.\d+)?$/.test(stepSize) ? decimalsOf(stepSize) : null,
+            tickSize: tickSize ?? null,
+            stepSize: stepSize ?? null,
+            fetchedAt: now,
+        };
+        candlesCache.set(key, { at: Date.now(), value });
+        return { ...value, chaseStatus: candleChase.status() };
+    })().finally(() => {
+        candlesPending.delete(key);
+    });
+    candlesPending.set(key, pending);
+    return pending;
+}
+
 async function expectedPnl(orders) {
     const validation = validateExpectedPnlOrders(orders);
     if (!validation.ok) return { kind: 'REJECTED', message: validation.message };
@@ -522,9 +822,6 @@ async function chaseOne(message, sender) {
         symbolFromPageUrl(sender?.url) !== message.symbol
     ) {
         return { kind: 'FORBIDDEN', message: '이 심볼 화면에서만 수정할 수 있습니다' };
-    }
-    if (message.mode !== 'LIVE') {
-        return { kind: 'NOT_SENT', message: '실전 모드에서만 보냅니다(주문 수정은 시험 전송이 없습니다)' };
     }
     if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
 

@@ -139,12 +139,24 @@ export class BinanceError extends Error {
 let serverTimeOffsetMs = 0;
 let serverTimeSyncedAtMs = 0;
 const exchangeInfoCache = new Map();
+let exchangeInfoFetchedAt = 0;
+let exchangeInfoPending = null;
+let blockedUntilMs = 0;
+const BLOCK_COOLDOWN_MS = 60_000;
 let lastUsage = {
     used1m: null,
     orderCount10s: null,
     orderCount1m: null,
     at: null,
 };
+
+function assertNotRateBlocked() {
+    const remaining = blockedUntilMs - Date.now();
+    if (remaining > 0) {
+        const sec = Math.ceil(remaining / 1000);
+        throw new BinanceError('RATE_LIMIT', `바이낸스 요청 제한 쿨다운 중입니다 (${sec}초 후 다시 시도)`);
+    }
+}
 
 function recordUsage(response) {
     const read = (name) => response.headers?.get(name) ?? null;
@@ -168,13 +180,21 @@ export function usage() {
 // 미리보기는 값이 바뀔 때마다 도는데 계좌·레버리지·포지션모드는 그 사이 거의 안 변한다.
 // 짧게 캐시해 서명 호출 수를 줄인다. 캐시는 최적화일 뿐이라 비어도 동작한다.
 const responseCache = new Map();
+const responsePending = new Map();
 
 async function cached(key, ttlMs, fetcher) {
     const hit = responseCache.get(key);
     if (hit && Date.now() - hit.at < ttlMs) return hit.value;
-    const value = await fetcher();
-    responseCache.set(key, { at: Date.now(), value });
-    return value;
+    const inflight = responsePending.get(key);
+    if (inflight) return inflight;
+    const pending = Promise.resolve().then(fetcher).then((value) => {
+        responseCache.set(key, { at: Date.now(), value });
+        return value;
+    }).finally(() => {
+        responsePending.delete(key);
+    });
+    responsePending.set(key, pending);
+    return pending;
 }
 
 // 주문을 내거나 취소한 뒤에는 잔고가 바뀐다. 그때는 캐시를 버려야 한다.
@@ -206,9 +226,15 @@ async function toError(response) {
         }
         // 본문이 JSON 이 아니면 그대로 둔다.
     }
+    if (code === null && /^\s*</.test(msg)) {
+        msg = `HTTP ${response.status} 요청이 일시 차단되었습니다 (잠시 후 다시 시도해 주세요)`;
+    }
     // 오류 메시지에 요청 문자열을 싣지 않는다 — 서명 파라미터가 새어나갈 수 있다.
-    if (response.status === 429 || response.status === 418 || code === -1003) {
-        return new BinanceError('RATE_LIMIT', `요청 한도에 걸렸습니다: ${msg}`, {
+    if (response.status === 403 || response.status === 429 || response.status === 418 || code === -1003) {
+        const retryAfter = Number(response.headers?.get('Retry-After'));
+        const cooldownMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : BLOCK_COOLDOWN_MS;
+        blockedUntilMs = Math.max(blockedUntilMs, Date.now() + cooldownMs);
+        return new BinanceError('RATE_LIMIT', `요청 제한에 걸렸습니다: ${msg}`, {
             status: response.status,
             code,
         });
@@ -240,6 +266,7 @@ async function readJson(response) {
 }
 
 async function rawRequest(method, path, query) {
+    assertNotRateBlocked();
     const url = `${BASE_URL}${path}${query ? `?${query}` : ''}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -263,6 +290,7 @@ export async function publicRequest(method, path, params = {}) {
 }
 
 export async function signedRequest(method, path, params = {}) {
+    assertNotRateBlocked();
     const credentials = await loadCredentials();
     if (!credentials) throw new BinanceError('REJECTED', 'API 키가 없습니다');
 
@@ -292,6 +320,7 @@ export async function signedRequest(method, path, params = {}) {
 }
 
 async function apiKeyRequest(method, path) {
+    assertNotRateBlocked();
     const credentials = await loadCredentials();
     if (!credentials) throw new BinanceError('REJECTED', 'API 키가 없습니다');
     const controller = new AbortController();
@@ -328,13 +357,26 @@ async function exchangeTimeMs() {
 
 // 캐시는 성능 최적화일 뿐 계약이 아니다. service worker 가 재시작해 비어도 동작해야 한다.
 export async function symbolInfo(symbol) {
-    const cached = exchangeInfoCache.get(symbol);
-    if (cached && Date.now() - cached.at < EXCHANGE_INFO_TTL_MS) return cached.info;
+    const now = Date.now();
+    const cachedInfo = exchangeInfoCache.get(symbol);
+    if (cachedInfo && now - exchangeInfoFetchedAt < EXCHANGE_INFO_TTL_MS) return cachedInfo;
 
-    const response = await publicRequest('GET', '/fapi/v1/exchangeInfo', { symbol });
-    const info = (response.symbols || []).find((s) => s.symbol === symbol);
+    if (!exchangeInfoPending) {
+        exchangeInfoPending = publicRequest('GET', '/fapi/v1/exchangeInfo')
+            .then((response) => {
+                exchangeInfoCache.clear();
+                for (const item of response.symbols || []) {
+                    if (item?.symbol) exchangeInfoCache.set(item.symbol, item);
+                }
+                exchangeInfoFetchedAt = Date.now();
+            })
+            .finally(() => {
+                exchangeInfoPending = null;
+            });
+    }
+    await exchangeInfoPending;
+    const info = exchangeInfoCache.get(symbol);
     if (!info) throw new BinanceError('REJECTED', `심볼을 찾을 수 없습니다: ${symbol}`);
-    exchangeInfoCache.set(symbol, { at: Date.now(), info });
     return info;
 }
 
@@ -380,6 +422,14 @@ export async function klines(symbol, start, end) {
         interval: '1m',
         startTime: start,
         endTime: end,
+    });
+}
+
+export async function recentKlines(symbol, interval = '1m', limit = 20) {
+    return publicRequest('GET', '/fapi/v1/klines', {
+        symbol,
+        interval,
+        limit,
     });
 }
 
@@ -436,6 +486,10 @@ export async function orderAmendments(symbol, orderId) {
 
 export async function placeOrder(params, { test = false } = {}) {
     return signedRequest('POST', test ? '/fapi/v1/order/test' : '/fapi/v1/order', params);
+}
+
+export async function cancelOrder(symbol, orderId) {
+    return signedRequest('DELETE', '/fapi/v1/order', { symbol, orderId: String(orderId) });
 }
 
 export async function cancelAllOpenOrders(symbol) {

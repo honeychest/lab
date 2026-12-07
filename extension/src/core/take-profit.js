@@ -1,0 +1,203 @@
+// 목표가 익절 Close (chs-tp) 순수 계산·검증·주문 대조 모듈.
+// 네트워크나 크롬 API 를 모른다.
+
+import * as D from './decimal.js';
+import { checkLevel, checkPercentPrice, checkSymbolTradable } from './filters.js';
+
+const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
+const TP_PREFIX = 'chs-tp-';
+
+export function resolveRuleForPosition(rules, { key, symbol, positionSide }) {
+    if (!rules || typeof rules !== 'object') return null;
+    const exactKey = key || (symbol && positionSide ? `${symbol}:${positionSide}` : null);
+    if (exactKey && rules[exactKey]) return { ruleKey: exactKey, rule: rules[exactKey] };
+    const anyKey = symbol ? `${symbol}:ANY` : null;
+    if (anyKey && rules[anyKey]) return { ruleKey: anyKey, rule: rules[anyKey] };
+    return null;
+}
+
+export function isManagedTakeProfitOrder(order) {
+    return typeof order?.clientOrderId === 'string' && order.clientOrderId.startsWith(TP_PREFIX);
+}
+
+export function tpClientOrderId(seq = 0, now = Date.now()) {
+    const timePart = Number(now).toString(36);
+    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
+    return `${TP_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
+}
+
+function trimDecimalText(value, decimals) {
+    const raw = D.format(value, decimals);
+    if (!raw.includes('.')) return raw;
+    return raw.replace(/0+$/, '').replace(/\.$/, '');
+}
+
+export function buildTakeProfitPlan({ position, delta, unit = 'USD', rules, markPrice = null, clientOrderId = null }) {
+    if (!position?.symbol || !position?.direction) {
+        return { ok: false, reason: '보유 포지션 정보가 올바르지 않습니다' };
+    }
+    if (!['LONG', 'SHORT'].includes(position.direction)) {
+        return { ok: false, reason: `지원하지 않는 포지션 방향입니다: ${position.direction}` };
+    }
+    if (!['BOTH', 'LONG', 'SHORT'].includes(position.positionSide)) {
+        return { ok: false, reason: `지원하지 않는 positionSide 입니다: ${position.positionSide}` };
+    }
+    if (!['USD', 'PCT'].includes(unit)) {
+        return { ok: false, reason: `지원하지 않는 목표 단위입니다: ${unit}` };
+    }
+
+    const tradableReasons = checkSymbolTradable(rules);
+    if (tradableReasons.length) {
+        return { ok: false, reason: tradableReasons.join(' / ') };
+    }
+
+    let entry;
+    let size;
+    let deltaScaled;
+    try {
+        entry = D.fromString(position.entryPrice);
+        size = D.fromString(position.sizeAbs);
+        deltaScaled = D.fromString(String(delta ?? '').trim());
+    } catch {
+        return { ok: false, reason: '진입가·수량·목표 값을 숫자로 읽을 수 없습니다' };
+    }
+
+    if (entry <= 0n) return { ok: false, reason: '진입가가 0 이하입니다' };
+    if (size <= 0n) return { ok: false, reason: '보유 수량이 0입니다' };
+    if (deltaScaled < 0n) return { ok: false, reason: '목표 값은 0 이상이어야 합니다' };
+
+    const tickSize = D.fromString(rules.tickSize);
+    const stepSize = D.fromString(rules.stepSize);
+    const priceDecimals = D.decimalsOf(rules.tickSize);
+    const qtyDecimals = D.decimalsOf(rules.stepSize);
+
+    const priceDelta = unit === 'PCT'
+        ? D.mul(entry, D.div(deltaScaled, D.fromString('100')))
+        : deltaScaled;
+    const rawTarget = position.direction === 'LONG' ? entry + priceDelta : entry - priceDelta;
+    if (rawTarget <= 0n) {
+        return { ok: false, reason: '계산된 익절 목표가가 0 이하입니다' };
+    }
+
+    const targetPrice = position.direction === 'LONG'
+        ? D.ceilToStep(rawTarget, tickSize)
+        : D.floorToStep(rawTarget, tickSize);
+    if (targetPrice <= 0n) {
+        return { ok: false, reason: '양자화된 익절 목표가가 0 이하입니다' };
+    }
+
+    const quantity = D.floorToStep(size, stepSize);
+    if (quantity <= 0n) {
+        return { ok: false, reason: '주문 가능한 최소 수량 미만입니다' };
+    }
+
+    const priceStr = D.format(targetPrice, priceDecimals);
+    const quantityStr = D.format(quantity, qtyDecimals);
+    const actualNotionalStr = trimDecimalText(D.mul(targetPrice, quantity), D.SCALE);
+
+    // reduceOnly 청산 주문도 minQty/maxQty/minPrice/maxPrice/step 배수는 맞아야 한다.
+    const levelReason = checkLevel(
+        { price: priceStr, quantity: quantityStr, actualNotional: actualNotionalStr },
+        { ...rules, minNotional: undefined },
+    );
+    if (levelReason) return { ok: false, reason: levelReason };
+
+    const orderSide = position.direction === 'LONG' ? 'SELL' : 'BUY';
+    const percentSide = orderSide === 'BUY' ? 'LONG' : 'SHORT';
+    const percentReason = checkPercentPrice(priceStr, markPrice ? String(markPrice) : null, rules, percentSide);
+    if (percentReason) return { ok: false, reason: `목표가가 거래소 허용범위 밖입니다 (${percentReason})` };
+
+    const params = {
+        symbol: position.symbol,
+        side: orderSide,
+        type: 'LIMIT',
+        timeInForce: 'GTC',
+        quantity: quantityStr,
+        price: priceStr,
+        newClientOrderId: clientOrderId || tpClientOrderId(),
+    };
+    if (position.positionSide !== 'BOTH') {
+        params.positionSide = position.positionSide;
+    } else {
+        params.reduceOnly = 'true';
+    }
+
+    return {
+        ok: true,
+        price: priceStr,
+        quantity: quantityStr,
+        orderSide,
+        params,
+    };
+}
+
+function orderMatchesPositionSide(order, positionSide) {
+    if (positionSide !== 'BOTH') return order?.positionSide === positionSide;
+    return order?.positionSide === 'BOTH' || order?.positionSide === undefined;
+}
+
+export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, targetPrice, targetQty }) {
+    const list = Array.isArray(openOrders) ? openOrders : [];
+    const matching = list.filter((order) => (
+        order?.symbol === symbol
+        && OPEN_STATUSES.has(order?.status)
+        && isManagedTakeProfitOrder(order)
+        && orderMatchesPositionSide(order, positionSide)
+    ));
+
+    if (matching.length === 1) {
+        const existing = matching[0];
+        try {
+            const existingPrice = D.fromString(existing.price);
+            const expectedPrice = D.fromString(targetPrice);
+            const remaining = D.fromString(existing.origQty) - D.fromString(existing.executedQty ?? '0');
+            const expectedQty = D.fromString(targetQty);
+            if (existingPrice === expectedPrice && remaining === expectedQty) {
+                return { action: 'KEEP', order: existing, cancelOrders: [] };
+            }
+        } catch {
+            // 숫자 파싱 실패 시 안전하게 교체한다.
+        }
+    }
+
+    return { action: 'REPLACE', order: null, cancelOrders: matching };
+}
+
+export function parseAccountUpdatePositions(positions) {
+    const list = Array.isArray(positions) ? positions : [];
+    const parsed = [];
+    for (const item of list) {
+        const symbol = item?.s ?? item?.symbol;
+        const positionSide = item?.ps ?? item?.positionSide;
+        const amtRaw = item?.pa ?? item?.positionAmt;
+        const entryRaw = item?.ep ?? item?.entryPrice ?? '0';
+        if (!symbol || !['BOTH', 'LONG', 'SHORT'].includes(positionSide)) continue;
+        let amount;
+        try {
+            amount = D.fromString(String(amtRaw));
+        } catch {
+            continue;
+        }
+        const key = `${symbol}:${positionSide}`;
+        if (amount === 0n) {
+            parsed.push({ key, symbol, positionSide, closed: true, direction: null, sizeAbs: '0', entryPrice: '0' });
+            continue;
+        }
+        const direction = positionSide === 'LONG'
+            ? 'LONG'
+            : positionSide === 'SHORT'
+                ? 'SHORT'
+                : amount > 0n ? 'LONG' : 'SHORT';
+        const abs = amount < 0n ? -amount : amount;
+        parsed.push({
+            key,
+            symbol,
+            positionSide,
+            closed: false,
+            direction,
+            sizeAbs: trimDecimalText(abs, D.SCALE),
+            entryPrice: String(entryRaw),
+        });
+    }
+    return parsed;
+}

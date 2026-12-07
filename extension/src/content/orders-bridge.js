@@ -61,7 +61,7 @@
 
     function scheduleScan() {
         if (scanFrame !== null) return;
-        scanFrame = requestAnimationFrame(scan);
+        scanFrame = setTimeout(scan, 500);
     }
 
     const observer = new MutationObserver(scheduleScan);
