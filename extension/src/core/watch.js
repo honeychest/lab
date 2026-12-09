@@ -575,6 +575,13 @@ export function pollFailureEvent(error) {
     return { type: 'POLL_FAILED', reason: `조회 실패: ${error?.message || '알 수 없는 오류'}` };
 }
 
+export function normalizeStreamName(stream) {
+    const value = String(stream ?? '').trim();
+    if (!value) return '';
+    const at = value.indexOf('@');
+    return at < 0 ? value.toLowerCase() : `${value.slice(0, at).toLowerCase()}${value.slice(at)}`;
+}
+
 export function streamUrl(connection, streams = [], listenKey = null) {
     const kind = String(connection).toLowerCase();
     if (kind === 'private') {
@@ -582,12 +589,8 @@ export function streamUrl(connection, streams = [], listenKey = null) {
         return `${STREAM_BASE}/private/ws?listenKey=${encodeURIComponent(listenKey)}&events=ORDER_TRADE_UPDATE/ACCOUNT_UPDATE`;
     }
     const names = (Array.isArray(streams) ? streams : [])
-        .filter(Boolean)
-        .map((stream) => {
-            const value = String(stream);
-            const at = value.indexOf('@');
-            return at < 0 ? value.toLowerCase() : `${value.slice(0, at).toLowerCase()}${value.slice(at)}`;
-        });
+        .map(normalizeStreamName)
+        .filter(Boolean);
     if (!names.length) return null;
     if (!['market', 'public'].includes(kind)) throw new Error(`알 수 없는 스트림 연결입니다: ${connection}`);
     return `${STREAM_BASE}/${kind}/stream?streams=${names.join('/')}`;
@@ -596,8 +599,8 @@ export function streamUrl(connection, streams = [], listenKey = null) {
 export const buildStreamUrl = streamUrl;
 
 export function subscriptionDiff(previous = [], next = []) {
-    const before = new Set(previous);
-    const after = new Set(next);
+    const before = new Set((previous || []).map(normalizeStreamName).filter(Boolean));
+    const after = new Set((next || []).map(normalizeStreamName).filter(Boolean));
     return {
         subscribe: [...after].filter((item) => !before.has(item)),
         unsubscribe: [...before].filter((item) => !after.has(item)),

@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import {
     buildTakeProfitPlan,
     diffManagedTakeProfitOrders,
+    isAutoTpOrderUnmodified,
     isManagedTakeProfitOrder,
+    isPositionCloseOrder,
     parseAccountUpdatePositions,
+    planTakeProfitAdjustment,
     resolveRuleForPosition,
     tpClientOrderId,
 } from '../src/core/take-profit.js';
@@ -203,4 +206,152 @@ test('포지션별 정확 키가 없으면 심볼 공용(:ANY) 규칙으로 폴�
     assert.equal(resolveRuleForPosition(rules, { symbol: 'BTCUSDC', positionSide: 'LONG' })?.ruleKey, 'BTCUSDC:ANY');
     assert.equal(resolveRuleForPosition(rules, { symbol: 'BTCUSDC', positionSide: 'SHORT' })?.ruleKey, 'BTCUSDC:SHORT');
     assert.equal(resolveRuleForPosition(rules, { symbol: 'ETHUSDT', positionSide: 'BOTH' }), null);
+});
+
+test('직접 Close 주문이 일부 걸려 있으면 나머지 미커버 수량만 자동 익절하고, 전량 커버 시 스킵한다', () => {
+    const position = {
+        symbol: 'BTCUSDC',
+        positionSide: 'BOTH',
+        direction: 'LONG',
+        sizeAbs: '1.000',
+        entryPrice: '50000',
+    };
+    const partialOpenOrders = [
+        {
+            symbol: 'BTCUSDC',
+            orderId: '201',
+            clientOrderId: 'web-manual-close',
+            positionSide: 'BOTH',
+            side: 'SELL',
+            reduceOnly: true,
+            price: '51000.0',
+            origQty: '0.300',
+            executedQty: '0',
+            status: 'NEW',
+        },
+        {
+            symbol: 'BTCUSDC',
+            orderId: '202',
+            clientOrderId: 'chs-tp-1',
+            positionSide: 'BOTH',
+            side: 'SELL',
+            reduceOnly: true,
+            price: '50200.0',
+            origQty: '1.000',
+            executedQty: '0',
+            status: 'NEW',
+        },
+    ];
+    const placedOrders = {
+        '202': { symbol: 'BTCUSDC', positionSide: 'BOTH', price: '50200.0', origQty: '1.000' },
+    };
+
+    const partialAdj = planTakeProfitAdjustment({
+        openOrders: partialOpenOrders,
+        position,
+        targetPrice: '50200.0',
+        rules: BTC_RULES,
+        placedOrders,
+    });
+    assert.equal(partialAdj.action, 'REPLACE');
+    assert.equal(partialAdj.targetQty, '0.700');
+    assert.deepEqual(partialAdj.cancelOrders.map((o) => o.orderId), ['202']);
+
+    // 이미 0.700으로 맞춰진 chs-tp 주문이 있으면 KEEP 된다.
+    const matchedOpenOrders = [
+        partialOpenOrders[0],
+        { ...partialOpenOrders[1], orderId: '203', origQty: '0.700' },
+    ];
+    const keptAdj = planTakeProfitAdjustment({
+        openOrders: matchedOpenOrders,
+        position,
+        targetPrice: '50200.0',
+        rules: BTC_RULES,
+        placedOrders: { '203': { price: '50200.0', origQty: '0.700' } },
+    });
+    assert.equal(keptAdj.action, 'KEEP');
+    assert.equal(keptAdj.cancelOrders.length, 0);
+
+    // 직접 Close 주문이 전량(1.000)이면 SKIP 하고 미수정 chs-tp 만 정리한다.
+    const fullManualOrders = [
+        { ...partialOpenOrders[0], origQty: '1.000' },
+        partialOpenOrders[1],
+    ];
+    const skipAdj = planTakeProfitAdjustment({
+        openOrders: fullManualOrders,
+        position,
+        targetPrice: '50200.0',
+        rules: BTC_RULES,
+        placedOrders,
+    });
+    assert.equal(skipAdj.action, 'SKIP');
+    assert.deepEqual(skipAdj.cancelOrders.map((o) => o.orderId), ['202']);
+});
+
+test('가격·수량을 직접 수정한 chs-tp 주문은 보호하고, 물타기 시 증가분만 자동 익절한다', () => {
+    const positionAfterAdd = {
+        symbol: 'BTCUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        sizeAbs: '1.500',
+        entryPrice: '49500',
+    };
+    const placedOrders = {
+        '301': { symbol: 'BTCUSDC', positionSide: 'LONG', price: '50200.0', origQty: '1.000' },
+    };
+    // 사용자가 301 가격을 50800.0 으로 수정한 상태 + 물타기로 1.500 보유
+    const modifiedOpenOrders = [
+        {
+            symbol: 'BTCUSDC',
+            orderId: '301',
+            clientOrderId: 'chs-tp-modified',
+            positionSide: 'LONG',
+            side: 'SELL',
+            price: '50800.0',
+            origQty: '1.000',
+            executedQty: '0',
+            status: 'NEW',
+        },
+    ];
+
+    assert.equal(isAutoTpOrderUnmodified(modifiedOpenOrders[0], placedOrders), false);
+
+    const adj = planTakeProfitAdjustment({
+        openOrders: modifiedOpenOrders,
+        position: positionAfterAdd,
+        targetPrice: '49700.0',
+        rules: BTC_RULES,
+        placedOrders,
+    });
+    assert.equal(adj.action, 'REPLACE');
+    assert.equal(adj.targetQty, '0.500');
+    assert.equal(adj.cancelOrders.length, 0);
+
+    // 부분 체결(origQty 동일, executedQty 만 증가)은 수동 수정으로 오인하지 않는다.
+    const partiallyFilled = {
+        ...modifiedOpenOrders[0],
+        price: '50200.0',
+        executedQty: '0.200',
+    };
+    assert.equal(isAutoTpOrderUnmodified(partiallyFilled, placedOrders), true);
+
+    // 단방향 모드에서 reduceOnly 없는 일반 반대방향 주문은 Close 주문으로 차감하지 않는다.
+    assert.equal(isPositionCloseOrder({
+        symbol: 'BTCUSDC',
+        status: 'NEW',
+        positionSide: 'BOTH',
+        side: 'SELL',
+        reduceOnly: false,
+    }, { symbol: 'BTCUSDC', positionSide: 'BOTH', direction: 'LONG' }), false);
+
+    const customQtyPlan = buildTakeProfitPlan({
+        position: positionAfterAdd,
+        delta: '200',
+        rules: BTC_RULES,
+        markPrice: '49500',
+        targetQty: '0.500',
+    });
+    assert.equal(customQtyPlan.ok, true);
+    assert.equal(customQtyPlan.quantity, '0.500');
+    assert.equal(customQtyPlan.price, '49700.0');
 });

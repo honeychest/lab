@@ -7,21 +7,25 @@ import { toSymbolRules } from '../core/filters.js';
 import { pickPosition } from '../core/watch.js';
 import {
     buildTakeProfitPlan,
-    diffManagedTakeProfitOrders,
     isManagedTakeProfitOrder,
     parseAccountUpdatePositions,
+    planTakeProfitAdjustment,
     resolveRuleForPosition,
     tpClientOrderId,
 } from '../core/take-profit.js';
 
 const STORAGE_KEY = 'autoTpConfig';
-let config = { rules: {} };
+const CANCEL_GRACE_MS = 15_000;
+let config = { rules: {}, placedOrders: {} };
 let loaded = false;
 let loadPromise = null;
 let tpSequence = 0;
 let queue = Promise.resolve();
 let onMutatedCallback = null;
 const lastSynced = new Map();
+const selfCancelingOrderIds = new Set();
+const cancelGraceTimers = new Map();
+const cancelGraceUntil = new Map();
 let lastStatus = null;
 
 export function invalidateKey(key) {
@@ -55,17 +59,65 @@ function isOrderAlreadyGoneError(error) {
     return error?.code === -2011;
 }
 
+function saveConfig() {
+    return chrome.storage.local.set({ [STORAGE_KEY]: config });
+}
+
+function clearCancelGrace(key) {
+    const timer = cancelGraceTimers.get(key);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        cancelGraceTimers.delete(key);
+    }
+    cancelGraceUntil.delete(key);
+}
+
+function scheduleCancelGraceRecheck(key, delayMs = CANCEL_GRACE_MS) {
+    clearCancelGrace(key);
+    cancelGraceUntil.set(key, Date.now() + delayMs);
+    cancelGraceTimers.set(key, setTimeout(() => {
+        cancelGraceTimers.delete(key);
+        cancelGraceUntil.delete(key);
+        enqueue(() => reconcileActiveRules([key]));
+    }, delayMs));
+}
+
+function prunePlacedOrders(symbol, positionSide, openOrders) {
+    const openIds = new Set((Array.isArray(openOrders) ? openOrders : []).map((o) => String(o.orderId)));
+    let changed = false;
+    for (const [id, rec] of Object.entries(config.placedOrders || {})) {
+        if (rec?.symbol === symbol && rec?.positionSide === positionSide && !openIds.has(id)) {
+            delete config.placedOrders[id];
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 async function cancelStaleOrders(symbol, orders) {
     for (const order of orders) {
+        const orderId = String(order.orderId);
+        selfCancelingOrderIds.add(orderId);
         try {
-            await api.cancelOrder(symbol, String(order.orderId));
+            await api.cancelOrder(symbol, orderId);
         } catch (error) {
-            if (!isOrderAlreadyGoneError(error)) throw error;
+            if (!isOrderAlreadyGoneError(error)) {
+                selfCancelingOrderIds.delete(orderId);
+                throw error;
+            }
+        }
+        if (config.placedOrders?.[orderId]) {
+            delete config.placedOrders[orderId];
         }
     }
 }
 
-async function syncTakeProfitWithPosition({ position, tpDelta, tpUnit = 'USD' }) {
+async function syncTakeProfitWithPosition({
+    position,
+    tpDelta,
+    tpUnit = 'USD',
+    forceReplaceModified = false,
+}) {
     const [info, mark] = await Promise.all([
         api.symbolInfo(position.symbol),
         api.markPrice(position.symbol).catch(() => null),
@@ -82,16 +134,25 @@ async function syncTakeProfitWithPosition({ position, tpDelta, tpUnit = 'USD' })
     if (!plan.ok) return { kind: 'REJECTED', message: plan.reason };
 
     const openOrders = await api.openOrders(position.symbol);
-    const diff = diffManagedTakeProfitOrders({
+    let configDirty = prunePlacedOrders(position.symbol, position.positionSide, openOrders);
+    const adj = planTakeProfitAdjustment({
         openOrders,
-        symbol: position.symbol,
-        positionSide: position.positionSide,
+        position,
         targetPrice: plan.price,
-        targetQty: plan.quantity,
+        rules,
+        placedOrders: config.placedOrders,
+        forceReplaceModified,
     });
 
     const key = positionKeyOf(position.symbol, position.positionSide);
-    if (diff.action === 'KEEP') {
+    if (adj.action === 'SKIP') {
+        if (adj.cancelOrders.length) {
+            await cancelStaleOrders(position.symbol, adj.cancelOrders);
+            api.clearAccountCache();
+            onMutatedCallback?.();
+            configDirty = true;
+        }
+        if (configDirty) await saveConfig();
         lastSynced.set(key, {
             sizeAbs: position.sizeAbs,
             entryPrice: position.entryPrice,
@@ -101,18 +162,73 @@ async function syncTakeProfitWithPosition({ position, tpDelta, tpUnit = 'USD' })
         return {
             kind: 'TP_KEPT',
             key,
-            order: diff.order,
+            order: null,
             price: plan.price,
-            quantity: plan.quantity,
+            quantity: '0',
+            side: plan.orderSide,
+            message: `${position.symbol} 기존 수동/수정 익절 주문(${adj.protectedCount}건)으로 전량 커버되어 자동 익절을 유지합니다`,
+        };
+    }
+
+    if (adj.action === 'KEEP') {
+        const existingId = String(adj.order.orderId);
+        if (!config.placedOrders?.[existingId]) {
+            config.placedOrders[existingId] = {
+                symbol: position.symbol,
+                positionSide: position.positionSide,
+                price: String(adj.order.price),
+                origQty: String(adj.order.origQty),
+                createdAt: Date.now(),
+            };
+            configDirty = true;
+        }
+        if (configDirty) await saveConfig();
+        lastSynced.set(key, {
+            sizeAbs: position.sizeAbs,
+            entryPrice: position.entryPrice,
+            tpDelta: String(tpDelta),
+            tpUnit,
+        });
+        return {
+            kind: 'TP_KEPT',
+            key,
+            order: adj.order,
+            price: plan.price,
+            quantity: adj.targetQty,
             side: plan.orderSide,
             message: `이미 동일한 목표가 익절 주문이 대기 중입니다 (${plan.price})`,
         };
     }
 
-    if (diff.cancelOrders.length) {
-        await cancelStaleOrders(position.symbol, diff.cancelOrders);
+    const finalPlan = adj.targetQty === plan.quantity
+        ? plan
+        : buildTakeProfitPlan({
+            position,
+            delta: tpDelta,
+            unit: tpUnit,
+            rules,
+            markPrice: mark?.markPrice ?? null,
+            clientOrderId: tpClientOrderId(++tpSequence),
+            targetQty: adj.targetQty,
+        });
+    if (!finalPlan.ok) {
+        if (configDirty) await saveConfig();
+        return { kind: 'REJECTED', message: finalPlan.reason };
     }
-    const order = await api.placeOrder(plan.params, { test: false });
+
+    if (adj.cancelOrders.length) {
+        await cancelStaleOrders(position.symbol, adj.cancelOrders);
+        configDirty = true;
+    }
+    const order = await api.placeOrder(finalPlan.params, { test: false });
+    config.placedOrders[String(order.orderId)] = {
+        symbol: position.symbol,
+        positionSide: position.positionSide,
+        price: String(order.price || finalPlan.price),
+        origQty: String(order.origQty || finalPlan.quantity),
+        createdAt: Date.now(),
+    };
+    await saveConfig();
     api.clearAccountCache();
     onMutatedCallback?.();
     lastSynced.set(key, {
@@ -125,11 +241,11 @@ async function syncTakeProfitWithPosition({ position, tpDelta, tpUnit = 'USD' })
         kind: 'TP_PLACED',
         key,
         order,
-        price: plan.price,
-        quantity: plan.quantity,
-        side: plan.orderSide,
-        replacedCount: diff.cancelOrders.length,
-        message: `${position.symbol} 익절 주문 완료: ${plan.orderSide} ${plan.quantity} @ ${plan.price}`,
+        price: finalPlan.price,
+        quantity: finalPlan.quantity,
+        side: finalPlan.orderSide,
+        replacedCount: adj.cancelOrders.length,
+        message: `${position.symbol} 익절 주문 완료: ${finalPlan.orderSide} ${finalPlan.quantity} @ ${finalPlan.price}`,
     };
 }
 
@@ -154,7 +270,11 @@ async function handleAccountPositions(positions) {
     for (const pos of parsed) {
         const resolved = resolveRuleForPosition(config.rules, pos);
         if (pos.closed) {
+            clearCancelGrace(pos.key);
             lastSynced.delete(pos.key);
+            if (prunePlacedOrders(pos.symbol, pos.positionSide, [])) {
+                await saveConfig().catch(() => {});
+            }
             if (resolved?.rule?.autoTp) {
                 await exec.operationLock.run('tp-cleanup', () => cleanupClosedPositionOrders(pos.symbol, pos.positionSide))
                     .catch(() => {});
@@ -163,6 +283,11 @@ async function handleAccountPositions(positions) {
         }
         const rule = resolved?.rule;
         if (!rule?.autoTp) continue;
+        if ((cancelGraceUntil.get(pos.key) || 0) > Date.now()) {
+            // 취소 후 15초 유예 시간 동안은 사용자가 직접 주문을 넣을 수 있게 대기한다.
+            lastSynced.delete(pos.key);
+            continue;
+        }
         const unit = rule.tpUnit || 'USD';
         const prev = lastSynced.get(pos.key);
         if (
@@ -201,6 +326,7 @@ async function reconcileActiveRules(onlyKeys = null) {
         const resolved = resolveRuleForPosition(config.rules, { key, symbol: raw.symbol, positionSide: pos.positionSide });
         if (!resolved?.rule?.autoTp) continue;
         if (onlyKeys && !onlyKeys.includes(key) && !onlyKeys.includes(resolved.ruleKey)) continue;
+        if ((cancelGraceUntil.get(key) || 0) > Date.now()) continue;
         const enriched = { ...pos, key, symbol: raw.symbol };
         const rule = resolved.rule;
         try {
@@ -216,6 +342,60 @@ async function reconcileActiveRules(onlyKeys = null) {
     }
 }
 
+async function handleOrderEvent(order) {
+    await ensureReady();
+    const orderId = String(order?.i ?? '');
+    const symbol = order?.s;
+    const positionSide = order?.ps || 'BOTH';
+    const key = symbol ? positionKeyOf(symbol, positionSide) : '';
+    const status = order?.X;
+    const isTp = isManagedTakeProfitOrder({ clientOrderId: order?.c });
+    const isSl = typeof order?.c === 'string' && order.c.startsWith('chs-sl-');
+
+    if (status === 'FILLED') {
+        if (isTp || config.placedOrders?.[orderId]) {
+            if (config.placedOrders?.[orderId]) {
+                delete config.placedOrders[orderId];
+                await saveConfig().catch(() => {});
+            }
+            if (key) {
+                clearCancelGrace(key);
+                lastSynced.delete(key);
+            }
+            lastStatus = {
+                at: Date.now(),
+                message: `${symbol} 익절 체결 완료 (${order.p})`,
+            };
+            onMutatedCallback?.();
+        }
+        return;
+    }
+
+    if (status === 'CANCELED' || status === 'EXPIRED') {
+        const hadPlaced = Boolean(config.placedOrders?.[orderId]);
+        if (hadPlaced) {
+            delete config.placedOrders[orderId];
+            await saveConfig().catch(() => {});
+        }
+        if (selfCancelingOrderIds.delete(orderId)) {
+            return;
+        }
+        const maybeCloseOrder = isTp || hadPlaced || (!isSl && (order?.R === true || positionSide !== 'BOTH'));
+        if (!maybeCloseOrder || !symbol) return;
+
+        const resolved = resolveRuleForPosition(config.rules, { key, symbol, positionSide });
+        if (!resolved?.rule?.autoTp) return;
+
+        lastSynced.delete(key);
+        scheduleCancelGraceRecheck(key, CANCEL_GRACE_MS);
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} 익절 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
+        };
+        onMutatedCallback?.();
+    }
+}
+
 export async function ensureReady() {
     if (loaded) return;
     if (!loadPromise) {
@@ -225,22 +405,13 @@ export async function ensureReady() {
                 if (saved && typeof saved === 'object') {
                     config = {
                         rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
+                        placedOrders: saved.placedOrders && typeof saved.placedOrders === 'object' ? saved.placedOrders : {},
                     };
                 }
                 watchService.registerStreamConsumer('auto-tp', {
                     wantsPrivate,
                     onAccount: (positions) => enqueue(() => handleAccountPositions(positions)),
-                    onOrder: (order) => {
-                        if (isManagedTakeProfitOrder({ clientOrderId: order?.c }) && order?.X === 'FILLED') {
-                            const key = positionKeyOf(order.s, order.ps || 'BOTH');
-                            lastSynced.delete(key);
-                            lastStatus = {
-                                at: Date.now(),
-                                message: `${order.s} 익절 체결 완료 (${order.p})`,
-                            };
-                            onMutatedCallback?.();
-                        }
-                    },
+                    onOrder: (order) => enqueue(() => handleOrderEvent(order)),
                     onReconnect: (name) => {
                         if (name === 'private') enqueue(() => reconcileActiveRules());
                     },
@@ -264,11 +435,12 @@ export async function setConfig({ rules } = {}) {
         .filter(([key, rule]) => Boolean(rule?.autoTp) && !prevRules[key]?.autoTp)
         .map(([key]) => key);
 
-    config = { rules: nextRules };
-    await chrome.storage.local.set({ [STORAGE_KEY]: config });
+    config = { ...config, rules: nextRules };
+    await saveConfig();
     await watchService.syncStreams();
 
     if (newlyEnabledKeys.length) {
+        for (const key of newlyEnabledKeys) clearCancelGrace(key);
         enqueue(() => reconcileActiveRules(newlyEnabledKeys));
     }
     return status();
@@ -287,6 +459,7 @@ export async function placeTakeProfitNow({ key, tpDelta, tpUnit = 'USD' }) {
     if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
     const { symbol, positionSide } = splitKey(key);
     if (!symbol) return { kind: 'REJECTED', message: '선택된 포지션이 없습니다' };
+    clearCancelGrace(key);
 
     return exec.operationLock.run('tp-place', async () => {
         const rawPositions = await api.positionRiskFresh();
@@ -295,7 +468,7 @@ export async function placeTakeProfitNow({ key, tpDelta, tpUnit = 'USD' }) {
             return { kind: 'REJECTED', message: `보유 중인 포지션이 없습니다 (${symbol} ${positionSide})` };
         }
         const position = { ...found, key, symbol };
-        return syncTakeProfitWithPosition({ position, tpDelta, tpUnit });
+        return syncTakeProfitWithPosition({ position, tpDelta, tpUnit, forceReplaceModified: true });
     }).catch((error) => {
         if (error instanceof MutexBusyError) {
             return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };

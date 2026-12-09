@@ -306,7 +306,9 @@
         if (prefs.position) state.position = prefs.position;
         if (typeof prefs.pickFromBook === 'boolean') state.pickFromBook = prefs.pickFromBook;
         if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
-        if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') state.lastAutoValues = prefs.lastAutoValues;
+        if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
+            state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
+        }
         if (typeof prefs.autoSelectedKey === 'string') state.autoSelectedKey = prefs.autoSelectedKey;
         if (typeof prefs.candleSymbol === 'string') state.candleSymbol = prefs.candleSymbol;
         if (typeof prefs.candleCustomSymbol === 'string') state.candleCustomSymbol = prefs.candleCustomSymbol;
@@ -2192,10 +2194,36 @@
 
     const AUTO_VALUE_KEYS = ['tpDelta', 'tpUnit', 'slLoss', 'slPct', 'slBasis', 'slCooldown'];
 
+    function autoGroupForSymbol(sym) {
+        return String(sym || '').toUpperCase().startsWith('BTC') ? 'BTC' : 'ALT';
+    }
+
+    function defaultAutoRuleFor(sym) {
+        if (autoGroupForSymbol(sym) === 'BTC') return { ...DEFAULT_AUTO_RULE };
+        return { ...DEFAULT_AUTO_RULE, tpDelta: '1', tpUnit: 'PCT' };
+    }
+
+    function normalizeLastAutoValues(raw) {
+        if (!raw || typeof raw !== 'object') return { BTC: {}, ALT: {} };
+        if ('BTC' in raw || 'ALT' in raw) {
+            return {
+                BTC: raw.BTC && typeof raw.BTC === 'object' ? { ...raw.BTC } : {},
+                ALT: raw.ALT && typeof raw.ALT === 'object' ? { ...raw.ALT } : {},
+            };
+        }
+        // 기존 평면 lastAutoValues 는 BTC 설정으로만 마이그레이션해 알트코인 1% 기본값을 보존한다.
+        return { BTC: { ...raw }, ALT: {} };
+    }
+
     function ruleForKey(key) {
-        const base = { ...DEFAULT_AUTO_RULE, ...(state.lastAutoValues || {}) };
-        if (state.autoRules[key]) return { ...base, ...state.autoRules[key] };
         const [sym] = String(key || '').split(':');
+        const group = autoGroupForSymbol(sym);
+        const savedGroup = state.lastAutoValues?.[group];
+        const base = {
+            ...defaultAutoRuleFor(sym),
+            ...(savedGroup && typeof savedGroup === 'object' ? savedGroup : {}),
+        };
+        if (state.autoRules[key]) return { ...base, ...state.autoRules[key] };
         if (sym && state.autoRules[`${sym}:ANY`]) {
             return { ...base, ...state.autoRules[`${sym}:ANY`] };
         }
@@ -2216,9 +2244,17 @@
         for (const field of AUTO_VALUE_KEYS) {
             if (patch[field] !== undefined) valuePatch[field] = patch[field];
         }
+        const togglePatch = {};
+        if (String(key || '').endsWith(':ANY')) {
+            if (patch.autoTp !== undefined) togglePatch.autoTp = patch.autoTp;
+            if (patch.slEnabled !== undefined) togglePatch.slEnabled = patch.slEnabled;
+        }
+        const [sym] = String(key || '').split(':');
         if (Object.keys(valuePatch).length > 0) {
-            state.lastAutoValues = { ...(state.lastAutoValues || {}), ...valuePatch };
-            const [sym] = String(key || '').split(':');
+            const group = autoGroupForSymbol(sym);
+            const normalized = normalizeLastAutoValues(state.lastAutoValues);
+            normalized[group] = { ...normalized[group], ...valuePatch };
+            state.lastAutoValues = normalized;
             if (sym) {
                 const anyKey = `${sym}:ANY`;
                 if (anyKey !== key) {
@@ -2228,6 +2264,13 @@
                     if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
                         state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...valuePatch };
                     }
+                }
+            }
+        }
+        if (sym && Object.keys(togglePatch).length > 0) {
+            for (const existingKey of Object.keys(state.autoRules)) {
+                if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
+                    state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...togglePatch };
                 }
             }
         }

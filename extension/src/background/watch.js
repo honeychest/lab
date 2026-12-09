@@ -364,9 +364,11 @@ async function refreshStreams() {
     const publicStreams = new Set();
     let wantsPrivate = list.length > 0;
     for (const watch of list) {
-        if (watch.triggers?.price?.ref === 'LAST' || watch.triggers?.pnl) market.add(`${watch.symbol}@aggTrade`);
-        if (watch.triggers?.price?.ref === 'MARK') market.add(`${watch.symbol}@markPrice@1s`);
-        if (['TRIGGERED', 'CHASING'].includes(watch.state)) publicStreams.add(`${watch.symbol}@bookTicker`);
+        const streamSymbol = String(watch.symbol || '').toLowerCase();
+        if (!streamSymbol) continue;
+        if (watch.triggers?.price?.ref === 'LAST' || watch.triggers?.pnl) market.add(`${streamSymbol}@aggTrade`);
+        if (watch.triggers?.price?.ref === 'MARK') market.add(`${streamSymbol}@markPrice@1s`);
+        if (['TRIGGERED', 'CHASING'].includes(watch.state)) publicStreams.add(`${streamSymbol}@bookTicker`);
     }
     for (const consumer of streamConsumers.values()) {
         if (consumer?.wantsPrivate?.()) wantsPrivate = true;

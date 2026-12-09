@@ -1,6 +1,6 @@
 import * as api from './binance.js';
 import { JsonFormatError, parseWebsocketJsonWithStringIds } from './binance.js';
-import { reconnectDelay, streamUrl, subscriptionDiff } from '../core/watch.js';
+import { normalizeStreamName, reconnectDelay, streamUrl, subscriptionDiff } from '../core/watch.js';
 
 const CONNECTIONS = ['market', 'public', 'private'];
 const STALE_MS = { market: 5_000, public: 5_000, private: 30_000 };
@@ -162,7 +162,7 @@ export function createStreamController(callbacks = {}) {
     };
 
     const updateConnection = (name, nextSubscriptions) => {
-        const next = [...new Set(nextSubscriptions || [])];
+        const next = [...new Set((nextSubscriptions || []).map(normalizeStreamName).filter(Boolean))];
         const previous = name === 'market' ? wanted.market : wanted.public;
         const diff = subscriptionDiff(previous, next);
         if (name === 'market') wanted.market = next;

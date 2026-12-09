@@ -78,7 +78,8 @@ function marketStreams() {
                 : positions.has(key);
             if (!matched) continue;
         }
-        streams.add(rule.slBasis === 'LAST' ? `${symbol}@aggTrade` : `${symbol}@markPrice@1s`);
+        const streamSymbol = symbol.toLowerCase();
+        streams.add(rule.slBasis === 'LAST' ? `${streamSymbol}@aggTrade` : `${streamSymbol}@markPrice@1s`);
     }
     return [...streams];
 }
@@ -86,7 +87,7 @@ function marketStreams() {
 function publicStreams() {
     const streams = new Set();
     for (const active of activeOrders.values()) {
-        if (active?.symbol) streams.add(`${active.symbol}@bookTicker`);
+        if (active?.symbol) streams.add(`${active.symbol.toLowerCase()}@bookTicker`);
     }
     return [...streams];
 }

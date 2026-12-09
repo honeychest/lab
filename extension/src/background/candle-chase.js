@@ -50,7 +50,7 @@ function wantsPrivate() {
 }
 
 function publicStreams() {
-    return [...new Set([...activeChases.values()].map((entry) => `${entry.symbol}@bookTicker`))];
+    return [...new Set([...activeChases.values()].map((entry) => `${String(entry.symbol || '').toLowerCase()}@bookTicker`))];
 }
 
 function registerActiveChase(order, direction) {
@@ -226,6 +226,7 @@ export async function placeCandleOrder({ symbol, direction, quantity, candle, of
     }
 
     return exec.operationLock.run('candle-place', async () => {
+        let attemptContext = `${symbol} ${direction}`;
         const [info, mode] = await Promise.all([
             api.symbolInfo(symbol),
             api.positionMode(),
@@ -250,6 +251,7 @@ export async function placeCandleOrder({ symbol, direction, quantity, candle, of
                 clientOrderId: candleEntryClientOrderId(++ceSequence),
             });
             if (!built.ok) return { kind: 'REJECTED', message: built.reason };
+            attemptContext = `${symbol} ${built.orderSide}(${positionSide}) qty=${qtyCheck.quantity} @ ${trig.price}`;
 
             try {
                 const order = await api.placeOrder(built.params, { test: false });
@@ -304,6 +306,7 @@ export async function placeCandleOrder({ symbol, direction, quantity, candle, of
                 clientOrderId: candleEntryClientOrderId(++ceSequence),
             });
             if (!built.ok) return { kind: 'REJECTED', message: built.reason };
+            attemptContext = `${symbol} ${built.orderSide}(${positionSide}) qty=${qtyCheck.quantity} @ ${priced.price}`;
 
             try {
                 const order = await api.placeOrder(built.params, { test: false });
@@ -338,7 +341,9 @@ export async function placeCandleOrder({ symbol, direction, quantity, candle, of
         if (error instanceof MutexBusyError) {
             return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };
         }
-        return { kind: 'REJECTED', message: error?.message || '캔들 주문 실행에 실패했습니다' };
+        const codeText = error?.code != null ? `, code=${error.code}` : '';
+        const detail = `${error?.message || '캔들 주문 실행에 실패했습니다'} [${attemptContext}${codeText}]`;
+        return { kind: 'REJECTED', code: error?.code, message: detail };
     });
 }
 

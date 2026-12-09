@@ -6,6 +6,7 @@ import { checkLevel, checkPercentPrice, checkSymbolTradable } from './filters.js
 
 const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const TP_PREFIX = 'chs-tp-';
+const SL_PREFIX = 'chs-sl-';
 
 export function resolveRuleForPosition(rules, { key, symbol, positionSide }) {
     if (!rules || typeof rules !== 'object') return null;
@@ -32,7 +33,15 @@ function trimDecimalText(value, decimals) {
     return raw.replace(/0+$/, '').replace(/\.$/, '');
 }
 
-export function buildTakeProfitPlan({ position, delta, unit = 'USD', rules, markPrice = null, clientOrderId = null }) {
+export function buildTakeProfitPlan({
+    position,
+    delta,
+    unit = 'USD',
+    rules,
+    markPrice = null,
+    clientOrderId = null,
+    targetQty = null,
+}) {
     if (!position?.symbol || !position?.direction) {
         return { ok: false, reason: '보유 포지션 정보가 올바르지 않습니다' };
     }
@@ -56,7 +65,7 @@ export function buildTakeProfitPlan({ position, delta, unit = 'USD', rules, mark
     let deltaScaled;
     try {
         entry = D.fromString(position.entryPrice);
-        size = D.fromString(position.sizeAbs);
+        size = D.fromString(targetQty ?? position.sizeAbs);
         deltaScaled = D.fromString(String(delta ?? '').trim());
     } catch {
         return { ok: false, reason: '진입가·수량·목표 값을 숫자로 읽을 수 없습니다' };
@@ -161,6 +170,120 @@ export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, 
     }
 
     return { action: 'REPLACE', order: null, cancelOrders: matching };
+}
+
+function isManagedStopLossOrder(order) {
+    return typeof order?.clientOrderId === 'string' && order.clientOrderId.startsWith(SL_PREFIX);
+}
+
+function isTruthyFlag(value) {
+    return value === true || value === 'true';
+}
+
+export function isPositionCloseOrder(order, position) {
+    if (!order || !position?.symbol || !position?.direction) return false;
+    if (order.symbol !== position.symbol || !OPEN_STATUSES.has(order.status)) return false;
+    if (!orderMatchesPositionSide(order, position.positionSide)) return false;
+
+    const closeSide = position.direction === 'LONG' ? 'SELL' : 'BUY';
+    if (order.side !== closeSide) return false;
+
+    if (position.positionSide !== 'BOTH') return true;
+    return isTruthyFlag(order.reduceOnly) || isTruthyFlag(order.closePosition);
+}
+
+export function isAutoTpOrderUnmodified(order, placedOrders = {}) {
+    if (!isManagedTakeProfitOrder(order)) return false;
+    const record = placedOrders?.[String(order.orderId ?? '')];
+    if (!record) return true;
+    try {
+        return D.fromString(order.price) === D.fromString(record.price)
+            && D.fromString(order.origQty) === D.fromString(record.origQty);
+    } catch {
+        return false;
+    }
+}
+
+function remainingOrderQty(order) {
+    try {
+        const remaining = D.fromString(order.origQty) - D.fromString(order.executedQty ?? '0');
+        return remaining > 0n ? remaining : 0n;
+    } catch {
+        return 0n;
+    }
+}
+
+export function planTakeProfitAdjustment({
+    openOrders,
+    position,
+    targetPrice,
+    rules,
+    placedOrders = {},
+    forceReplaceModified = false,
+}) {
+    const list = Array.isArray(openOrders) ? openOrders : [];
+    const closeOrders = list.filter((order) => (
+        isPositionCloseOrder(order, position) && !isManagedStopLossOrder(order)
+    ));
+
+    const unmodifiedManaged = [];
+    const protectedOrders = [];
+    for (const order of closeOrders) {
+        if (isManagedTakeProfitOrder(order) && (forceReplaceModified || isAutoTpOrderUnmodified(order, placedOrders))) {
+            unmodifiedManaged.push(order);
+        } else {
+            protectedOrders.push(order);
+        }
+    }
+
+    let protectedRemaining = 0n;
+    for (const order of protectedOrders) {
+        protectedRemaining += remainingOrderQty(order);
+    }
+
+    const posSize = D.fromString(position.sizeAbs);
+    const uncovered = posSize > protectedRemaining ? posSize - protectedRemaining : 0n;
+    const stepSize = D.fromString(rules.stepSize);
+    const qtyDecimals = D.decimalsOf(rules.stepSize);
+    const quantizedTarget = D.floorToStep(uncovered, stepSize);
+
+    if (quantizedTarget <= 0n) {
+        return {
+            action: 'SKIP',
+            order: null,
+            cancelOrders: unmodifiedManaged,
+            targetQty: '0',
+            protectedCount: protectedOrders.length,
+        };
+    }
+
+    const targetQtyStr = D.format(quantizedTarget, qtyDecimals);
+    if (unmodifiedManaged.length === 1) {
+        const existing = unmodifiedManaged[0];
+        try {
+            const existingPrice = D.fromString(existing.price);
+            const expectedPrice = D.fromString(targetPrice);
+            if (existingPrice === expectedPrice && remainingOrderQty(existing) === quantizedTarget) {
+                return {
+                    action: 'KEEP',
+                    order: existing,
+                    cancelOrders: [],
+                    targetQty: targetQtyStr,
+                    protectedCount: protectedOrders.length,
+                };
+            }
+        } catch {
+            // 숫자 파싱 실패 시 안전하게 교체한다.
+        }
+    }
+
+    return {
+        action: 'REPLACE',
+        order: null,
+        cancelOrders: unmodifiedManaged,
+        targetQty: targetQtyStr,
+        protectedCount: protectedOrders.length,
+    };
 }
 
 export function parseAccountUpdatePositions(positions) {

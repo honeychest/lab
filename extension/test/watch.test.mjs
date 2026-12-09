@@ -14,6 +14,7 @@ import {
     gapWindow,
     hitTarget,
     isCloseOrder,
+    normalizeStreamName,
     pickPosition,
     pollFailureEvent,
     priceSnapshotFor,
@@ -636,7 +637,12 @@ test('스트림 URL과 구독 차이를 순수하게 계산한다', () => {
         'wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker');
     assert.equal(buildStreamUrl('private', [], 'a/b?c'),
         'wss://fstream.binance.com/private/ws?listenKey=a%2Fb%3Fc&events=ORDER_TRADE_UPDATE/ACCOUNT_UPDATE');
+    assert.equal(normalizeStreamName('BTCUSDT@markPrice@1s'), 'btcusdt@markPrice@1s');
     assert.deepEqual(diffSubscriptions(['a', 'b'], ['b', 'c']), { subscribe: ['c'], unsubscribe: ['a'] });
+    assert.deepEqual(
+        diffSubscriptions(['BTCUSDC@markPrice@1s'], ['btcusdc@markPrice@1s', 'BTCUSDT@markPrice@1s']),
+        { subscribe: ['btcusdt@markPrice@1s'], unsubscribe: [] },
+    );
 });
 
 test('사용량 경고선과 지수 재연결 대기를 판정한다', () => {
