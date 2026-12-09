@@ -221,8 +221,17 @@
         }
     }
 
-    function scheduleExpectedPnl() {
-        if (state.collapsed || state.tab === 'auto' || state.tab === 'candle') return;
+    function isOwnExpectedPnlMutation(mutations) {
+        if (!Array.isArray(mutations) || !mutations.length) return false;
+        return mutations.every((m) => {
+            if (m.type !== 'childList') return false;
+            const touched = [...m.addedNodes, ...m.removedNodes];
+            return touched.length > 0 && touched.every((n) => n?.nodeType === 1 && n.classList?.contains('chs-pnl'));
+        });
+    }
+
+    function scheduleExpectedPnl(mutations) {
+        if (isOwnExpectedPnlMutation(mutations)) return;
         clearTimeout(expectedPnlTimer);
         if (expectedPnlRateTimer !== null) return;
         expectedPnlTimer = setTimeout(updateExpectedPnl, 300);
@@ -236,7 +245,6 @@
 
     async function updateExpectedPnl() {
         expectedPnlTimer = null;
-        if (state.collapsed || state.tab === 'auto' || state.tab === 'candle') return;
         const orders = expectedPnlOrders();
         if (!orders.length) {
             expectedPnlSignature = '[]';
@@ -267,19 +275,22 @@
     let expectedPnlObserver = null;
 
     function syncExpectedPnlObserver() {
-        const shouldWatch = !state.collapsed && (state.tab === 'scale' || state.tab === 'chase');
-        if (!shouldWatch) {
-            clearTimeout(expectedPnlTimer);
-            expectedPnlTimer = null;
-            if (expectedPnlObserver) {
-                expectedPnlObserver.disconnect();
-                expectedPnlObserver = null;
-            }
-            return;
-        }
         if (!expectedPnlObserver) {
             expectedPnlObserver = new MutationObserver(scheduleExpectedPnl);
-            expectedPnlObserver.observe(document.documentElement, { childList: true, subtree: true });
+            expectedPnlObserver.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: [
+                    'data-chs-symbol',
+                    'data-chs-side',
+                    'data-chs-position-side',
+                    'data-chs-price',
+                    'data-chs-orig-qty',
+                    'data-chs-executed-qty',
+                    'data-chs-reduce-only',
+                ],
+            });
             scheduleExpectedPnl();
         }
     }
