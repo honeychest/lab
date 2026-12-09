@@ -354,4 +354,50 @@ test('가격·수량을 직접 수정한 chs-tp 주문은 보호하고, 물타�
     assert.equal(customQtyPlan.ok, true);
     assert.equal(customQtyPlan.quantity, '0.500');
     assert.equal(customQtyPlan.price, '49700.0');
+
+    // placedOrders 기록이 없는 chs-tp 주문은 타 기기·수정 이력 보호를 위해 덮어쓰지 않는다.
+    assert.equal(isAutoTpOrderUnmodified(modifiedOpenOrders[0], {}), false);
+    const unknownRecordAdj = planTakeProfitAdjustment({
+        openOrders: [{ ...modifiedOpenOrders[0], origQty: '1.500' }],
+        position: positionAfterAdd,
+        targetPrice: '49700.0',
+        rules: BTC_RULES,
+        placedOrders: {},
+    });
+    assert.equal(unknownRecordAdj.action, 'SKIP');
+    assert.equal(unknownRecordAdj.cancelOrders.length, 0);
+
+    // 바이낸스 TP/SL closePosition=true(origQty=0) 익절 주문은 전량 커버로 보고, STOP_MARKET 손절은 익절 커버에서 제외한다.
+    const tpSlOrders = [
+        {
+            symbol: 'BTCUSDC',
+            orderId: '401',
+            type: 'STOP_MARKET',
+            positionSide: 'LONG',
+            side: 'SELL',
+            closePosition: true,
+            origQty: '0',
+            status: 'NEW',
+        },
+        {
+            symbol: 'BTCUSDC',
+            orderId: '402',
+            type: 'TAKE_PROFIT_MARKET',
+            positionSide: 'LONG',
+            side: 'SELL',
+            closePosition: true,
+            origQty: '0',
+            status: 'NEW',
+        },
+    ];
+    assert.equal(isPositionCloseOrder(tpSlOrders[0], positionAfterAdd), false);
+    assert.equal(isPositionCloseOrder(tpSlOrders[1], positionAfterAdd), true);
+    const closePosAdj = planTakeProfitAdjustment({
+        openOrders: tpSlOrders,
+        position: positionAfterAdd,
+        targetPrice: '49700.0',
+        rules: BTC_RULES,
+        placedOrders: {},
+    });
+    assert.equal(closePosAdj.action, 'SKIP');
 });

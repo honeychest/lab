@@ -5,6 +5,7 @@ import * as D from './decimal.js';
 import { checkLevel, checkPercentPrice, checkSymbolTradable } from './filters.js';
 
 const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
+const STOP_ORDER_TYPES = new Set(['STOP', 'STOP_MARKET', 'TRAILING_STOP_MARKET']);
 const TP_PREFIX = 'chs-tp-';
 const SL_PREFIX = 'chs-sl-';
 
@@ -183,6 +184,7 @@ function isTruthyFlag(value) {
 export function isPositionCloseOrder(order, position) {
     if (!order || !position?.symbol || !position?.direction) return false;
     if (order.symbol !== position.symbol || !OPEN_STATUSES.has(order.status)) return false;
+    if (STOP_ORDER_TYPES.has(order.type)) return false;
     if (!orderMatchesPositionSide(order, position.positionSide)) return false;
 
     const closeSide = position.direction === 'LONG' ? 'SELL' : 'BUY';
@@ -195,7 +197,8 @@ export function isPositionCloseOrder(order, position) {
 export function isAutoTpOrderUnmodified(order, placedOrders = {}) {
     if (!isManagedTakeProfitOrder(order)) return false;
     const record = placedOrders?.[String(order.orderId ?? '')];
-    if (!record) return true;
+    // 기록이 없는 chs-tp- 주문(이전 버전·타 기기·수정 이력 유실)은 임의로 덮어쓰지 않고 보호한다.
+    if (!record) return false;
     try {
         return D.fromString(order.price) === D.fromString(record.price)
             && D.fromString(order.origQty) === D.fromString(record.origQty);
@@ -236,12 +239,16 @@ export function planTakeProfitAdjustment({
         }
     }
 
+    const posSize = D.fromString(position.sizeAbs);
     let protectedRemaining = 0n;
     for (const order of protectedOrders) {
+        if (isTruthyFlag(order.closePosition)) {
+            protectedRemaining = posSize;
+            break;
+        }
         protectedRemaining += remainingOrderQty(order);
     }
 
-    const posSize = D.fromString(position.sizeAbs);
     const uncovered = posSize > protectedRemaining ? posSize - protectedRemaining : 0n;
     const stepSize = D.fromString(rules.stepSize);
     const qtyDecimals = D.decimalsOf(rules.stepSize);

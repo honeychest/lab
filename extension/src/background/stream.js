@@ -3,7 +3,7 @@ import { JsonFormatError, parseWebsocketJsonWithStringIds } from './binance.js';
 import { normalizeStreamName, reconnectDelay, streamUrl, subscriptionDiff } from '../core/watch.js';
 
 const CONNECTIONS = ['market', 'public', 'private'];
-const STALE_MS = { market: 5_000, public: 5_000, private: 30_000 };
+const STALE_MS = { market: 5_000, public: 5_000 };
 const RECONCILE_BUFFER_LIMIT = 1000;
 
 function emptyState() {
@@ -199,7 +199,8 @@ export function createStreamController(callbacks = {}) {
                 }
                 for (const name of CONNECTIONS) {
                     const state = states.get(name);
-                    if (state.state === 'LIVE' && state.lastEventAt && Date.now() - state.lastEventAt > STALE_MS[name]) {
+                    const limit = STALE_MS[name];
+                    if (limit && state.state === 'LIVE' && state.lastEventAt && Date.now() - state.lastEventAt > limit) {
                         close(name);
                         scheduleReconnect(name);
                     }

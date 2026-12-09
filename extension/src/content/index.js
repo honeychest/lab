@@ -2623,6 +2623,7 @@
 
         loadInputsForSelected();
         autoView = {
+            loadInputsForSelected,
             root: rootBox,
             posSelect,
             dirBadge,
@@ -3147,6 +3148,7 @@
         shortChaseBtn.addEventListener('click', () => handleChaseButtonClick('SHORT'));
 
         candleView = {
+            loadInputsForSelected,
             root: rootBox,
             chartTitle,
             pickedLabel,
@@ -3519,6 +3521,31 @@
         watchUrl();
         watchBookClicks();
         watchExpectedPnlTable();
+        if (chrome.storage?.onChanged) {
+            chrome.storage.onChanged.addListener((changes, areaName) => {
+                if (areaName !== 'local' || !changes[PREFS_KEY]?.newValue) return;
+                const nextPrefs = changes[PREFS_KEY].newValue;
+                let changed = false;
+                if (nextPrefs.autoRules && typeof nextPrefs.autoRules === 'object') {
+                    if (JSON.stringify(nextPrefs.autoRules) !== JSON.stringify(state.autoRules)) {
+                        state.autoRules = nextPrefs.autoRules;
+                        changed = true;
+                    }
+                }
+                if (nextPrefs.lastAutoValues && typeof nextPrefs.lastAutoValues === 'object') {
+                    const normalized = normalizeLastAutoValues(nextPrefs.lastAutoValues);
+                    if (JSON.stringify(normalized) !== JSON.stringify(state.lastAutoValues)) {
+                        state.lastAutoValues = normalized;
+                        changed = true;
+                    }
+                }
+                if (changed && autoView) {
+                    const editingInsideAuto = Boolean(shadow.activeElement?.closest?.('.auto-wrap'));
+                    if (!editingInsideAuto) autoView.loadInputsForSelected?.();
+                    syncAutoView();
+                }
+            });
+        }
         await onSymbolChanged();
     })();
 })();
