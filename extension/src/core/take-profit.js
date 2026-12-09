@@ -207,6 +207,19 @@ export function isAutoTpOrderUnmodified(order, placedOrders = {}) {
     }
 }
 
+export function hasAutoTpQtyChanged(order, placedOrders = {}) {
+    const orderId = String(order?.orderId ?? order?.i ?? '');
+    const record = placedOrders?.[orderId];
+    if (!record) return false;
+    const qtyRaw = order?.origQty ?? order?.q;
+    if (qtyRaw === undefined || qtyRaw === null) return false;
+    try {
+        return D.fromString(qtyRaw) !== D.fromString(record.origQty);
+    } catch {
+        return false;
+    }
+}
+
 function remainingOrderQty(order) {
     try {
         const remaining = D.fromString(order.origQty) - D.fromString(order.executedQty ?? '0');

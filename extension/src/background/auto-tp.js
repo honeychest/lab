@@ -7,6 +7,7 @@ import { toSymbolRules } from '../core/filters.js';
 import { pickPosition } from '../core/watch.js';
 import {
     buildTakeProfitPlan,
+    hasAutoTpQtyChanged,
     isManagedTakeProfitOrder,
     parseAccountUpdatePositions,
     planTakeProfitAdjustment,
@@ -16,6 +17,7 @@ import {
 
 const STORAGE_KEY = 'autoTpConfig';
 const CANCEL_GRACE_MS = 15_000;
+const AMEND_RECHECK_MS = 2_000;
 let config = { rules: {}, placedOrders: {} };
 let loaded = false;
 let loadPromise = null;
@@ -393,7 +395,32 @@ async function handleOrderEvent(order) {
             message: `${symbol} 익절 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
         };
         onMutatedCallback?.();
+        return;
     }
+
+    const qtyChanged = hasAutoTpQtyChanged(order, config.placedOrders);
+    const isAmendEvent = order?.x === 'AMENDMENT' || (status === 'NEW' && qtyChanged);
+    if (!isAmendEvent || !symbol) return;
+
+    const record = config.placedOrders?.[orderId];
+    if (record && !qtyChanged) {
+        // 가격만 직접 수정한 경우: 기존 주문을 보호하고 추가 재주문을 내지 않는다.
+        return;
+    }
+
+    const maybeCloseAmend = isTp || Boolean(record) || (!isSl && (order?.R === true || positionSide !== 'BOTH'));
+    if (!maybeCloseAmend) return;
+
+    const resolved = resolveRuleForPosition(config.rules, { key, symbol, positionSide });
+    if (!resolved?.rule?.autoTp) return;
+
+    lastSynced.delete(key);
+    scheduleCancelGraceRecheck(key, AMEND_RECHECK_MS);
+    lastStatus = {
+        at: Date.now(),
+        message: `${symbol} 익절 주문 수량 수정 감지 — 2초 후 미커버 물량 재계산`,
+    };
+    onMutatedCallback?.();
 }
 
 export async function ensureReady() {

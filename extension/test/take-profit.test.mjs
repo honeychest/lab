@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
     buildTakeProfitPlan,
     diffManagedTakeProfitOrders,
+    hasAutoTpQtyChanged,
     isAutoTpOrderUnmodified,
     isManagedTakeProfitOrder,
     isPositionCloseOrder,
@@ -400,4 +401,8 @@ test('가격·수량을 직접 수정한 chs-tp 주문은 보호하고, 물타�
         placedOrders: {},
     });
     assert.equal(closePosAdj.action, 'SKIP');
+
+    // WebSocket ORDER_TRADE_UPDATE(i, q) 기준 수량 변경(AMENDMENT) 감지 확인
+    assert.equal(hasAutoTpQtyChanged({ i: '301', q: '0.500', p: '50200.0' }, placedOrders), true);
+    assert.equal(hasAutoTpQtyChanged({ i: '301', q: '1.000', p: '50800.0' }, placedOrders), false);
 });
