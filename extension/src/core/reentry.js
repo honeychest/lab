@@ -9,16 +9,38 @@ import {
 } from './candle-order.js';
 
 export const REENTRY_PREFIX = 'chs-re-';
+export const DCA_PREFIX = 'chs-dca-';
+
+function hasOrderPrefix(order, prefix) {
+    const cid = order?.clientOrderId ?? order?.c;
+    return typeof cid === 'string' && cid.startsWith(prefix);
+}
+
+function buildPrefixedOrderId(prefix, seq = 0, now = Date.now()) {
+    const timePart = Number(now).toString(36);
+    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
+    return `${prefix}${timePart}-${seqPart}`.slice(0, 36);
+}
 
 export function isManagedReentryOrder(order) {
-    const cid = order?.clientOrderId ?? order?.c;
-    return typeof cid === 'string' && cid.startsWith(REENTRY_PREFIX);
+    return hasOrderPrefix(order, REENTRY_PREFIX);
 }
 
 export function reentryClientOrderId(seq = 0, now = Date.now()) {
-    const timePart = Number(now).toString(36);
-    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
-    return `${REENTRY_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
+    return buildPrefixedOrderId(REENTRY_PREFIX, seq, now);
+}
+
+export function isManagedDcaOrder(order) {
+    return hasOrderPrefix(order, DCA_PREFIX);
+}
+
+export function dcaClientOrderId(seq = 0, now = Date.now()) {
+    return buildPrefixedOrderId(DCA_PREFIX, seq, now);
+}
+
+export function isFullSlMode(slPct) {
+    const num = Number(slPct);
+    return Number.isFinite(num) && num >= 100;
 }
 
 function trimDecimalText(value, decimals = 12) {
@@ -134,42 +156,67 @@ export function isPriceImprovingEntry({ direction, refPrice, entryPrice }) {
 }
 
 /**
- * 대기 중인 재진입 슬롯 1건에 대해 Peak 갱신 및 발동 여부를 판정한다.
+ * 재진입 가격이 직전 손절 체결가보다 불리하지 않은지 검사한다.
+ * SHORT: 현재가 >= 손절가 (손절가 이상에서 재진입)
+ * LONG:  현재가 <= 손절가 (손절가 이하에서 재진입)
  */
-export function evaluateReentrySlot({ slot, position, refPrice, offset, unit = 'USD' }) {
-    if (!slot || !['LONG', 'SHORT'].includes(slot.direction)) {
-        return { action: 'DISCARD', reason: '유효하지 않은 재진입 슬롯입니다' };
+export function isBetterThanSlPrice({ direction, refPrice, slPrice }) {
+    let ref;
+    let sl;
+    try {
+        ref = toScaled(refPrice);
+        sl = toScaled(slPrice);
+    } catch {
+        return false;
     }
-    if (!position) {
-        return { action: 'DISCARD', reason: '포지션이 종료되어 재진입 대기를 해제합니다' };
-    }
-    let posDirection;
+    if (ref <= 0n || sl <= 0n) return false;
+    if (direction === 'SHORT') return ref >= sl;
+    if (direction === 'LONG') return ref <= sl;
+    return false;
+}
+
+function readPositionIdentity(position) {
+    if (!position) return { ok: false, reason: '포지션이 종료되어 대기를 해제합니다' };
     if (position.positionAmt !== undefined && position.positionAmt !== null) {
         let posAmt;
         try {
             posAmt = D.fromString(String(position.positionAmt));
         } catch {
-            return { action: 'DISCARD', reason: '포지션 수량을 읽을 수 없습니다' };
+            return { ok: false, reason: '포지션 수량을 읽을 수 없습니다' };
         }
-        if (posAmt === 0n) {
-            return { action: 'DISCARD', reason: '포지션이 종료되어 재진입 대기를 해제합니다' };
-        }
-        posDirection = posAmt > 0n ? 'LONG' : 'SHORT';
-    } else {
-        let sizeAbs;
-        try {
-            sizeAbs = D.fromString(String(position.sizeAbs ?? '0'));
-        } catch {
-            return { action: 'DISCARD', reason: '포지션 수량을 읽을 수 없습니다' };
-        }
-        if (sizeAbs <= 0n) {
-            return { action: 'DISCARD', reason: '포지션이 종료되어 재진입 대기를 해제합니다' };
-        }
-        posDirection = ['LONG', 'SHORT'].includes(position.direction)
-            ? position.direction
-            : (['LONG', 'SHORT'].includes(position.positionSide) ? position.positionSide : null);
+        if (posAmt === 0n) return { ok: false, reason: '포지션이 종료되어 대기를 해제합니다' };
+        return {
+            ok: true,
+            direction: posAmt > 0n ? 'LONG' : 'SHORT',
+            sizeAbs: trimDecimalText(posAmt < 0n ? -posAmt : posAmt),
+        };
     }
-    if (!posDirection || posDirection !== slot.direction) {
+    let sizeAbs;
+    try {
+        sizeAbs = D.fromString(String(position.sizeAbs ?? '0'));
+    } catch {
+        return { ok: false, reason: '포지션 수량을 읽을 수 없습니다' };
+    }
+    if (sizeAbs <= 0n) return { ok: false, reason: '포지션이 종료되어 대기를 해제합니다' };
+    const direction = ['LONG', 'SHORT'].includes(position.direction)
+        ? position.direction
+        : (['LONG', 'SHORT'].includes(position.positionSide) ? position.positionSide : null);
+    if (!direction) return { ok: false, reason: '포지션 방향을 읽을 수 없습니다' };
+    return { ok: true, direction, sizeAbs: trimDecimalText(sizeAbs) };
+}
+
+/**
+ * 대기 중인 재진입 슬롯 1건에 대해 Peak 갱신 및 발동 여부를 판정한다.
+ */
+export function evaluateReentrySlot({ slot, position, refPrice, offset, unit = 'USD', onlyBetter = false }) {
+    if (!slot || !['LONG', 'SHORT'].includes(slot.direction)) {
+        return { action: 'DISCARD', reason: '유효하지 않은 재진입 슬롯입니다' };
+    }
+    const identity = readPositionIdentity(position);
+    if (!identity.ok) {
+        return { action: 'DISCARD', reason: identity.reason };
+    }
+    if (identity.direction !== slot.direction) {
         return { action: 'DISCARD', reason: '포지션 방향이 변경되어 재진입 대기를 해제합니다' };
     }
 
@@ -236,6 +283,20 @@ export function evaluateReentrySlot({ slot, position, refPrice, offset, unit = '
         };
     }
 
+    if (onlyBetter && !isBetterThanSlPrice({
+        direction: slot.direction,
+        refPrice,
+        slPrice: slot.slPrice,
+    })) {
+        return {
+            action: 'BLOCKED_WORSE_THAN_SL',
+            peakPrice: nextPeak,
+            peakUpdated: peakRes.updated,
+            triggerPrice: triggerRes.triggerPrice,
+            reason: `손절가(${slot.slPrice})보다 불리해 재진입 보류`,
+        };
+    }
+
     return {
         action: 'TRIGGER',
         peakPrice: nextPeak,
@@ -246,11 +307,19 @@ export function evaluateReentrySlot({ slot, position, refPrice, offset, unit = '
 }
 
 /**
- * Maker Chase 진행 중 시세가 역전되어 추적을 중단해야 하는지 판정한다.
- * - 손절가보다 불리한 가격으로 재돌파하면 Chase 를 취소하고 대기로 복귀한다.
+ * Maker Chase 진행 중 시세가 역전되거나 가드 범위를 벗어나 추적을 중단해야 하는지 판정한다.
+ * - Peak(또는 손절가)보다 불리한 가격으로 재돌파하면 Chase 를 취소하고 대기로 복귀한다.
+ * - onlyBetter 가 켜진 경우 손절가보다 나쁜 구간으로 이탈 시 즉시 Chase 를 중단한다.
  * - 평균단가 개선 조건이 깨진 경우에도 추적을 중단한다.
  */
-export function shouldAbortChaseForPrice({ direction, slPrice, refPrice, entryPrice }) {
+export function shouldAbortChaseForPrice({
+    direction,
+    slPrice,
+    peakPrice = null,
+    refPrice,
+    entryPrice,
+    onlyBetter = false,
+}) {
     let sl;
     let ref;
     try {
@@ -261,14 +330,254 @@ export function shouldAbortChaseForPrice({ direction, slPrice, refPrice, entryPr
     }
     if (sl <= 0n || ref <= 0n) return { abort: false };
 
-    if (direction === 'SHORT' && ref > sl) {
+    let upper = sl;
+    if (peakPrice !== null && peakPrice !== undefined) {
+        try {
+            const peak = D.fromString(String(peakPrice));
+            if (peak > 0n) {
+                upper = direction === 'SHORT' ? (peak > sl ? peak : sl) : (peak < sl ? peak : sl);
+            }
+        } catch { /* ignore invalid peak */ }
+    }
+
+    if (direction === 'SHORT' && ref > upper) {
         return { abort: true, reason: 'WORSENED_PAST_SL' };
     }
-    if (direction === 'LONG' && ref < sl) {
+    if (direction === 'LONG' && ref < upper) {
         return { abort: true, reason: 'WORSENED_PAST_SL' };
+    }
+    if (onlyBetter && !isBetterThanSlPrice({ direction, refPrice, slPrice })) {
+        return { abort: true, reason: 'WORSE_THAN_SL' };
     }
     if (entryPrice && !isPriceImprovingEntry({ direction, refPrice, entryPrice })) {
         return { abort: true, reason: 'NO_LONGER_IMPROVING_ENTRY' };
+    }
+    return { abort: false };
+}
+
+/**
+ * 손절 비율(slPct%)과 동일한 비율로 물 먼저 타기 주문 수량을 계산·정렬한다.
+ */
+export function computeDcaSliceQuantity({ sizeAbs, slPct, rules }) {
+    if (isFullSlMode(slPct)) {
+        return { ok: false, reason: '100% 전량 손절 설정에서는 물 먼저 타기를 사용하지 않습니다' };
+    }
+    let size;
+    let pct;
+    try {
+        size = toScaled(sizeAbs);
+        pct = toScaled(slPct);
+    } catch {
+        return { ok: false, reason: '수량 또는 비율을 읽을 수 없습니다' };
+    }
+    if (size <= 0n || pct <= 0n) {
+        return { ok: false, reason: '물타기 수량 또는 비율이 0 이하입니다' };
+    }
+    const rawQty = D.mul(size, D.div(pct, D.fromNumber(100)));
+    return alignEntryQuantity({ quantity: trimDecimalText(rawQty, 12), rules });
+}
+
+/**
+ * 물 먼저 타기(Trailing DCA) 상태 머신 판정.
+ * 손실 한도(dcaLoss) 도달 시 Peak 추적을 시작하고, 회귀폭만큼 꺾이면 Maker Chase 물타기를 발동한다.
+ */
+export function evaluateDcaState({
+    state = {},
+    position,
+    refPrice,
+    unrealizedPnl,
+    dcaLoss = '50',
+    dcaOffset = '100',
+    dcaUnit = 'USD',
+    slPct = '20',
+    slLoss = '200',
+    slEnabled = false,
+    dcaMaxCount = 1,
+}) {
+    if (isFullSlMode(slPct)) {
+        return { action: 'DISARM', reason: '100% 전량 손절 설정으로 비활성' };
+    }
+    const identity = readPositionIdentity(position);
+    if (!identity.ok) {
+        return { action: 'DISARM', reason: identity.reason };
+    }
+
+    let pnl;
+    let dcaLossScaled;
+    try {
+        pnl = toScaled(unrealizedPnl);
+        dcaLossScaled = toScaled(dcaLoss);
+    } catch {
+        return { action: 'WAIT', reason: '손익 또는 물타기 손실 기준을 읽을 수 없습니다' };
+    }
+    if (dcaLossScaled < 0n) {
+        return { action: 'WAIT', reason: '물타기 시작 손실은 0 이상이어야 합니다' };
+    }
+
+    if (slEnabled) {
+        try {
+            const slLossScaled = toScaled(slLoss);
+            if (slLossScaled > 0n && pnl <= -slLossScaled) {
+                return { action: 'DISARM_FOR_SL', reason: '손절 손실 한도 도달(손절 우선)' };
+            }
+        } catch { /* ignore invalid slLoss */ }
+    }
+
+    const maxCount = Math.max(1, Math.min(10, Math.floor(Number(dcaMaxCount) || 1)));
+    const count = Number(state.count || 0);
+    if (count >= maxCount) {
+        return { action: 'MAX_REACHED', reason: `물 먼저 타기 최대 횟수(${maxCount}회) 완료` };
+    }
+
+    const improvingEntry = isPriceImprovingEntry({
+        direction: identity.direction,
+        refPrice,
+        entryPrice: position.entryPrice,
+    });
+    const betterThanLastDca = !state.lastDcaPrice || isPriceImprovingEntry({
+        direction: identity.direction,
+        refPrice,
+        entryPrice: state.lastDcaPrice,
+    });
+
+    if (!state.armed) {
+        if (!improvingEntry || pnl > -dcaLossScaled) {
+            return {
+                action: 'IDLE',
+                armed: false,
+                peakPrice: null,
+                triggerPrice: null,
+                reason: improvingEntry ? `손실 ${dcaLoss}$ 도달 대기` : '수익/본전 구간',
+            };
+        }
+        const armedPeak = String(refPrice);
+        const trig = computeReentryTriggerPrice({
+            direction: identity.direction,
+            peakPrice: armedPeak,
+            offset: dcaOffset,
+            unit: dcaUnit,
+        });
+        if (!trig.ok) {
+            return { action: 'ARMED', armed: true, peakPrice: armedPeak, triggerPrice: null, reason: trig.reason };
+        }
+        let ref;
+        try {
+            ref = toScaled(refPrice);
+        } catch {
+            return { action: 'ARMED', armed: true, peakPrice: armedPeak, triggerPrice: trig.triggerPrice };
+        }
+        const hitNow = identity.direction === 'SHORT' ? ref <= trig.triggerScaled : ref >= trig.triggerScaled;
+        if (hitNow && improvingEntry && betterThanLastDca) {
+            return { action: 'TRIGGER', armed: true, peakPrice: armedPeak, triggerPrice: trig.triggerPrice };
+        }
+        return {
+            action: hitNow && !betterThanLastDca ? 'BLOCKED_LAST_DCA' : 'ARMED',
+            armed: true,
+            peakPrice: armedPeak,
+            triggerPrice: trig.triggerPrice,
+            reason: hitNow && !betterThanLastDca ? `직전 물타기가(${state.lastDcaPrice})보다 불리해 보류` : null,
+        };
+    }
+
+    const peakRes = updateSlotPeak({
+        direction: identity.direction,
+        peakPrice: state.peakPrice || refPrice,
+        refPrice,
+    });
+    const nextPeak = peakRes.peakPrice;
+    const trig = computeReentryTriggerPrice({
+        direction: identity.direction,
+        peakPrice: nextPeak,
+        offset: dcaOffset,
+        unit: dcaUnit,
+    });
+    if (!trig.ok) {
+        return { action: 'ARMED', armed: true, peakPrice: nextPeak, peakUpdated: peakRes.updated, triggerPrice: null, reason: trig.reason };
+    }
+    if (!improvingEntry) {
+        return {
+            action: 'BLOCKED_ENTRY_PRICE',
+            armed: true,
+            peakPrice: nextPeak,
+            peakUpdated: peakRes.updated,
+            triggerPrice: trig.triggerPrice,
+            reason: '현재가가 평균단가 대비 불리(수익구간 복귀)하여 물타기 보류',
+        };
+    }
+
+    let ref;
+    try {
+        ref = toScaled(refPrice);
+    } catch {
+        return { action: 'ARMED', armed: true, peakPrice: nextPeak, peakUpdated: peakRes.updated, triggerPrice: trig.triggerPrice };
+    }
+    const hit = identity.direction === 'SHORT'
+        ? ref <= trig.triggerScaled
+        : ref >= trig.triggerScaled;
+    if (!hit) {
+        return {
+            action: 'ARMED',
+            armed: true,
+            peakPrice: nextPeak,
+            peakUpdated: peakRes.updated,
+            triggerPrice: trig.triggerPrice,
+        };
+    }
+    if (!betterThanLastDca) {
+        return {
+            action: 'BLOCKED_LAST_DCA',
+            armed: true,
+            peakPrice: nextPeak,
+            peakUpdated: peakRes.updated,
+            triggerPrice: trig.triggerPrice,
+            reason: `직전 물타기가(${state.lastDcaPrice})보다 불리해 보류`,
+        };
+    }
+    return {
+        action: 'TRIGGER',
+        armed: true,
+        peakPrice: nextPeak,
+        peakUpdated: peakRes.updated,
+        triggerPrice: trig.triggerPrice,
+    };
+}
+
+/**
+ * 물 먼저 타기 Maker Chase 진행 중 시세 역전 또는 손절 한도 도달 시 추적을 중단해야 하는지 판정한다.
+ */
+export function shouldAbortDcaChaseForPrice({
+    direction,
+    peakPrice,
+    refPrice,
+    entryPrice,
+    lastDcaPrice = null,
+    unrealizedPnl = null,
+    slLoss = null,
+    slEnabled = false,
+}) {
+    if (slEnabled && unrealizedPnl !== null && slLoss !== null) {
+        try {
+            const pnl = toScaled(unrealizedPnl);
+            const sl = toScaled(slLoss);
+            if (sl > 0n && pnl <= -sl) return { abort: true, reason: 'SL_PRIORITY' };
+        } catch { /* ignore */ }
+    }
+    let ref;
+    let peak;
+    try {
+        ref = toScaled(refPrice);
+        peak = toScaled(peakPrice);
+    } catch {
+        return { abort: false };
+    }
+    if (ref <= 0n || peak <= 0n) return { abort: false };
+    if (direction === 'SHORT' && ref > peak) return { abort: true, reason: 'NEW_PEAK' };
+    if (direction === 'LONG' && ref < peak) return { abort: true, reason: 'NEW_PEAK' };
+    if (entryPrice && !isPriceImprovingEntry({ direction, refPrice, entryPrice })) {
+        return { abort: true, reason: 'NO_LONGER_IMPROVING_ENTRY' };
+    }
+    if (lastDcaPrice && !isPriceImprovingEntry({ direction, refPrice, entryPrice: lastDcaPrice })) {
+        return { abort: true, reason: 'WORSE_THAN_LAST_DCA' };
     }
     return { abort: false };
 }

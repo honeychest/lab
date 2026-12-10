@@ -2201,11 +2201,18 @@
         slPct: '10',
         slBasis: 'MARK',
         slCooldown: '10',
+        dcaEnabled: false,
+        dcaLoss: '50',
+        dcaOffset: '100',
+        dcaUnit: 'USD',
+        dcaBasis: 'LAST',
+        dcaMaxCount: '1',
         reentryEnabled: false,
         reentryOffset: '100',
         reentryUnit: 'USD',
         reentryBasis: 'LAST',
         reentryMaxCount: '3',
+        reentryOnlyBetter: true,
     };
 
     const AUTO_VALUE_KEYS = [
@@ -2215,10 +2222,16 @@
         'slPct',
         'slBasis',
         'slCooldown',
+        'dcaLoss',
+        'dcaOffset',
+        'dcaUnit',
+        'dcaBasis',
+        'dcaMaxCount',
         'reentryOffset',
         'reentryUnit',
         'reentryBasis',
         'reentryMaxCount',
+        'reentryOnlyBetter',
     ];
 
     function autoGroupForSymbol(sym) {
@@ -2231,6 +2244,8 @@
             ...DEFAULT_AUTO_RULE,
             tpDelta: '1',
             tpUnit: 'PCT',
+            dcaOffset: '0.3',
+            dcaUnit: 'PCT',
             reentryOffset: '0.3',
             reentryUnit: 'PCT',
         };
@@ -2281,6 +2296,7 @@
         if (String(key || '').endsWith(':ANY')) {
             if (patch.autoTp !== undefined) togglePatch.autoTp = patch.autoTp;
             if (patch.slEnabled !== undefined) togglePatch.slEnabled = patch.slEnabled;
+            if (patch.dcaEnabled !== undefined) togglePatch.dcaEnabled = patch.dcaEnabled;
             if (patch.reentryEnabled !== undefined) togglePatch.reentryEnabled = patch.reentryEnabled;
         }
         const [sym] = String(key || '').split(':');
@@ -2388,14 +2404,14 @@
                     || livePositions[0];
                 state.autoSelectedKey = preferred.key;
                 savePrefs();
-                autoView = null;
+                autoView?.loadInputsForSelected?.();
             } else if (!livePositions.length) {
                 const standby = standbyEntryKeys();
                 if (!standby.includes(state.autoSelectedKey)) {
                     state.autoSelectedKey = standby[0];
                     savePrefs();
+                    autoView?.loadInputsForSelected?.();
                 }
-                autoView = null;
             }
         } else if (!keepMessage && response?.message && (!silent || !state.autoSnapshot)) {
             state.transientErrorMessage = response.message;
@@ -2582,6 +2598,61 @@
         slFoot.append(slStatusText, slBtn);
         slCard.append(slHead, slGrid, slFoot);
 
+        // 3-1. 손절 전 물 먼저 타기 (Trailing DCA) 카드
+        const dcaCard = el('div', 'auto-card');
+        const dcaHead = el('div', 'auto-card-head');
+        dcaHead.append(el('span', 'auto-title', '2-1) 물 먼저 타기 (손절 전 Peak 꺾임 시)'));
+        const dcaCheckLabel = el('label', 'auto-check');
+        const dcaCheck = document.createElement('input');
+        dcaCheck.type = 'checkbox';
+        dcaCheckLabel.append(dcaCheck, el('span', null, '물타기 ON (수량=손절%)'));
+        dcaHead.append(dcaCheckLabel);
+
+        const dcaGrid = el('div', 'auto-grid-2');
+        const dcaLossInput = document.createElement('input');
+        dcaLossInput.type = 'number';
+        dcaLossInput.step = 'any';
+        dcaLossInput.min = '0';
+
+        const dcaOffsetInput = document.createElement('input');
+        dcaOffsetInput.type = 'number';
+        dcaOffsetInput.step = 'any';
+        dcaOffsetInput.min = '0';
+
+        const dcaUnitSelect = document.createElement('select');
+        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            dcaUnitSelect.append(opt);
+        }
+        const dcaOffsetField = el('label', 'auto-field');
+        dcaOffsetField.append(el('span', 'auto-field-label', '회귀폭'), dcaOffsetInput, dcaUnitSelect);
+
+        const dcaBasisSelect = document.createElement('select');
+        for (const b of ['LAST', 'MARK']) {
+            const opt = el('option', null, b);
+            opt.value = b;
+            dcaBasisSelect.append(opt);
+        }
+
+        const dcaMaxInput = document.createElement('input');
+        dcaMaxInput.type = 'number';
+        dcaMaxInput.step = '1';
+        dcaMaxInput.min = '1';
+        dcaMaxInput.max = '10';
+
+        dcaGrid.append(
+            mkField('시작 손실 ≥', dcaLossInput, '$'),
+            dcaOffsetField,
+            mkField('기준가격', dcaBasisSelect),
+            mkField('최대횟수', dcaMaxInput, '회'),
+        );
+
+        const dcaFoot = el('div', 'auto-card-head');
+        const dcaStatusText = el('span', 'auto-hint', '');
+        dcaFoot.append(dcaStatusText);
+        dcaCard.append(dcaHead, dcaGrid, dcaFoot);
+
         const reentryCard = el('div', 'auto-card');
         const reentryHead = el('div', 'auto-card-head');
         reentryHead.append(el('span', 'auto-title', '3) 손절 물량 회귀 재진입 (Maker Chase)'));
@@ -2626,11 +2697,15 @@
 
         const reentryFoot = el('div', 'auto-card-head');
         const reentryStatusText = el('span', 'auto-hint', '');
-        reentryFoot.append(reentryStatusText);
+        const reentryOnlyBetterLabel = el('label', 'auto-check');
+        const reentryOnlyBetterCheck = document.createElement('input');
+        reentryOnlyBetterCheck.type = 'checkbox';
+        reentryOnlyBetterLabel.append(reentryOnlyBetterCheck, el('span', null, '유리한 가격만'));
+        reentryFoot.append(reentryStatusText, reentryOnlyBetterLabel);
         reentryCard.append(reentryHead, reentryGrid, reentryFoot);
 
         const footerNote = el('div', 'auto-hint', '');
-        rootBox.append(posCard, tpCard, slCard, reentryCard, footerNote);
+        rootBox.append(posCard, tpCard, slCard, dcaCard, reentryCard, footerNote);
 
         const loadInputsForSelected = () => {
             const rule = ruleForKey(state.autoSelectedKey);
@@ -2639,11 +2714,18 @@
             autoTpCheck.checked = Boolean(rule.autoTp);
             tpUnitSelect.value = rule.tpUnit || 'USD';
             tpDeltaInput.value = rule.tpDelta;
+            dcaCheck.checked = Boolean(rule.dcaEnabled);
+            dcaLossInput.value = rule.dcaLoss ?? '50';
+            dcaUnitSelect.value = rule.dcaUnit || fallbackUnit;
+            dcaOffsetInput.value = rule.dcaOffset ?? fallbackOffset;
+            dcaBasisSelect.value = rule.dcaBasis || 'LAST';
+            dcaMaxInput.value = rule.dcaMaxCount ?? '1';
             reentryCheck.checked = Boolean(rule.reentryEnabled);
             reentryUnitSelect.value = rule.reentryUnit || fallbackUnit;
             reentryOffsetInput.value = rule.reentryOffset ?? fallbackOffset;
             reentryBasisSelect.value = rule.reentryBasis || 'LAST';
             reentryMaxInput.value = rule.reentryMaxCount ?? '3';
+            reentryOnlyBetterCheck.checked = rule.reentryOnlyBetter !== false;
             slWatchCheck.checked = Boolean(rule.slEnabled);
             slLossInput.value = rule.slLoss;
             slPctInput.value = rule.slPct;
@@ -2683,6 +2765,7 @@
             updateRule(state.autoSelectedKey, { slEnabled: slWatchCheck.checked });
             syncAutoView();
             await syncAutoSlConfig();
+            await syncAutoReentryConfig();
             if (slWatchCheck.checked) {
                 state.message = 'PnL 분할 손절 감시(웹소켓)를 켰습니다';
                 setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
@@ -2691,15 +2774,23 @@
         slLossInput.addEventListener('input', () => {
             updateRule(state.autoSelectedKey, { slLoss: slLossInput.value });
             scheduleAutoSlConfigSync();
+            scheduleAutoReentryConfigSync();
             syncAutoView();
         });
-        slLossInput.addEventListener('change', () => syncAutoSlConfig());
+        slLossInput.addEventListener('change', () => {
+            syncAutoSlConfig();
+            syncAutoReentryConfig();
+        });
         slPctInput.addEventListener('input', () => {
             updateRule(state.autoSelectedKey, { slPct: slPctInput.value });
             scheduleAutoSlConfigSync();
+            scheduleAutoReentryConfigSync();
             syncAutoView();
         });
-        slPctInput.addEventListener('change', () => syncAutoSlConfig());
+        slPctInput.addEventListener('change', () => {
+            syncAutoSlConfig();
+            syncAutoReentryConfig();
+        });
         slBasisSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { slBasis: slBasisSelect.value });
             syncAutoSlConfig();
@@ -2711,14 +2802,60 @@
             syncAutoView();
         });
         slCooldownInput.addEventListener('change', () => syncAutoSlConfig());
+        dcaCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { dcaEnabled: dcaCheck.checked });
+            syncAutoView();
+            await syncAutoReentryConfig();
+            if (dcaCheck.checked) {
+                state.message = Number(ruleForKey(state.autoSelectedKey).slPct) >= 100
+                    ? '손절 100% 설정에서는 물 먼저 타기가 비활성화됩니다'
+                    : '물 먼저 타기(Peak 꺾임 추격) 감시를 켰습니다';
+                setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
+            }
+        });
+        dcaLossInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { dcaLoss: dcaLossInput.value });
+            scheduleAutoReentryConfigSync();
+            syncAutoView();
+        });
+        dcaLossInput.addEventListener('change', () => syncAutoReentryConfig());
+        dcaOffsetInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { dcaOffset: dcaOffsetInput.value });
+            scheduleAutoReentryConfigSync();
+            syncAutoView();
+        });
+        dcaOffsetInput.addEventListener('change', () => syncAutoReentryConfig());
+        dcaUnitSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { dcaUnit: dcaUnitSelect.value });
+            syncAutoReentryConfig();
+            syncAutoView();
+        });
+        dcaBasisSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { dcaBasis: dcaBasisSelect.value });
+            syncAutoReentryConfig();
+            syncAutoView();
+        });
+        dcaMaxInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { dcaMaxCount: dcaMaxInput.value });
+            scheduleAutoReentryConfigSync();
+            syncAutoView();
+        });
+        dcaMaxInput.addEventListener('change', () => syncAutoReentryConfig());
         reentryCheck.addEventListener('change', async () => {
             updateRule(state.autoSelectedKey, { reentryEnabled: reentryCheck.checked });
             syncAutoView();
             await syncAutoReentryConfig();
             if (reentryCheck.checked) {
-                state.message = '손절 후 회귀 재진입 감시(웹소켓)를 켰습니다';
+                state.message = Number(ruleForKey(state.autoSelectedKey).slPct) >= 100
+                    ? '손절 100% 설정에서는 회귀 재진입이 비활성화됩니다'
+                    : '손절 후 회귀 재진입 감시(웹소켓)를 켰습니다';
                 setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
             }
+        });
+        reentryOnlyBetterCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { reentryOnlyBetter: reentryOnlyBetterCheck.checked });
+            syncAutoView();
+            await syncAutoReentryConfig();
         });
         reentryOffsetInput.addEventListener('input', () => {
             updateRule(state.autoSelectedKey, { reentryOffset: reentryOffsetInput.value });
@@ -2760,6 +2897,7 @@
             tpBtn,
             slStatusText,
             slBtn,
+            dcaStatusText,
             reentryStatusText,
             footerNote,
         };
@@ -2781,7 +2919,8 @@
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
-                if (rule.reentryEnabled) flags.push('RE');
+                if (rule.dcaEnabled && Number(rule.slPct) < 100) flags.push('DCA');
+                if (rule.reentryEnabled && Number(rule.slPct) < 100) flags.push('RE');
                 if (flags.length) activeRuleCount += 1;
                 const sym = key.split(':')[0];
                 const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
@@ -2797,7 +2936,8 @@
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
-                if (rule.reentryEnabled) flags.push('RE');
+                if (rule.dcaEnabled && Number(rule.slPct) < 100) flags.push('DCA');
+                if (rule.reentryEnabled && Number(rule.slPct) < 100) flags.push('RE');
                 if (flags.length) activeRuleCount += 1;
                 const [sym, pSide] = key.split(':');
                 const sideText = pSide === 'BOTH' ? '' : ` ${pSide}`;
@@ -2893,7 +3033,13 @@
                 autoView.ordersList.hidden = false;
                 for (const o of activePos.managedOrders) {
                     const cid = String(o.clientOrderId || '');
-                    const tag = cid.startsWith('chs-tp-') ? 'TP' : (cid.startsWith('chs-sl-') ? 'SL' : 'RE');
+                    const tag = cid.startsWith('chs-tp-')
+                        ? 'TP'
+                        : cid.startsWith('chs-sl-')
+                            ? 'SL'
+                            : cid.startsWith('chs-dca-')
+                                ? 'DCA'
+                                : 'RE';
                     autoView.ordersList.append(
                         setRichText(
                             el('div'),
@@ -2930,14 +3076,58 @@
                 : '-';
         const tpStatus = state.autoSnapshot?.autoTpStatus;
         const reentryStatus = state.autoSnapshot?.autoReentryStatus;
-        const unitSign = (rule.reentryUnit || 'USD') === 'PCT' ? '%' : '$';
+        const fullSlMode = Number(rule.slPct) >= 100;
         const doneKey = activePos ? activePos.key : state.autoSelectedKey;
+
+        // 2-1) 물 먼저 타기 상태 표시
+        const dcaUnitSign = (rule.dcaUnit || 'USD') === 'PCT' ? '%' : '$';
+        const dcaDoneCount = Number(reentryStatus?.dcaStates?.[doneKey]?.count || 0);
+        const dcaMaxCount = Number(rule.dcaMaxCount || 1);
+        const activeDca = activePos ? reentryStatus?.activeDcaOrders?.[activePos.key] : null;
+        const dcaDiag = activePos ? reentryStatus?.dcaDiag?.[activePos.key] : null;
+        if (fullSlMode) {
+            setRichText(autoView.dcaStatusText, '100% 전량 손절 설정으로 비활성 (손절 기준 시 전량 정리)');
+        } else if (activeDca) {
+            setRichText(
+                autoView.dcaStatusText,
+                `물 먼저 타기 Chase 중: ${activeDca.origQty} @ ${activeDca.price} (Peak ${activeDca.peakPrice || '-'})`,
+            );
+        } else if (activePos && rule.dcaEnabled) {
+            if (rule.slEnabled && Number(rule.dcaLoss) >= Number(rule.slLoss)) {
+                setRichText(autoView.dcaStatusText, `주의: 시작 손실(${rule.dcaLoss}$)이 손절(${rule.slLoss}$) 이상이라 손절이 우선 실행됩니다`);
+            } else if (dcaDiag?.action === 'ARMED' || dcaDiag?.action === 'BLOCKED_ENTRY_PRICE' || dcaDiag?.action === 'BLOCKED_LAST_DCA') {
+                const dirOp = activePos.direction === 'SHORT' ? '≤' : '≥';
+                const targetPart = dcaDiag.triggerPrice ? ` → 발동 ${dirOp} ${dcaDiag.triggerPrice}` : '';
+                const pricePart = dcaDiag.refPrice ? ` (현재 ${dcaDiag.basis} ${dcaDiag.refPrice})` : '';
+                const reasonPart = dcaDiag.reason ? ` · ${dcaDiag.reason}` : '';
+                setRichText(
+                    autoView.dcaStatusText,
+                    `Peak ${dcaDiag.peakPrice || '-'}${targetPart}${pricePart}${reasonPart} (${dcaDoneCount}/${dcaMaxCount}회)`,
+                );
+            } else {
+                const hint = dcaDiag?.reason ? ` · ${dcaDiag.reason}` : '';
+                setRichText(
+                    autoView.dcaStatusText,
+                    `손실 ≥ ${rule.dcaLoss || 0}$ 시 Peak ± ${rule.dcaOffset || 0}${dcaUnitSign} (비율 ${rule.slPct}%${hint} · ${dcaDoneCount}/${dcaMaxCount}회)`,
+                );
+            }
+        } else {
+            setRichText(
+                autoView.dcaStatusText,
+                `대기 규칙: 손실 ≥ ${rule.dcaLoss || 0}$ 시 Peak ± ${rule.dcaOffset || 0}${dcaUnitSign} · 수량 ${rule.slPct}% (최대 ${dcaMaxCount}회)`,
+            );
+        }
+
+        // 3) 손절 물량 회귀 재진입 상태 표시
+        const unitSign = (rule.reentryUnit || 'USD') === 'PCT' ? '%' : '$';
         const doneCount = Number(reentryStatus?.cycleCounts?.[doneKey] || 0);
         const maxCount = Number(rule.reentryMaxCount || 3);
         const activeRe = activePos ? reentryStatus?.activeOrders?.[activePos.key] : null;
         const waitingSlots = activePos ? (reentryStatus?.slots?.[activePos.key] || []) : [];
         const diag = activePos ? reentryStatus?.diag?.[activePos.key] : null;
-        if (activeRe) {
+        if (fullSlMode) {
+            setRichText(autoView.reentryStatusText, '100% 전량 손절 설정으로 비활성');
+        } else if (activeRe) {
             setRichText(
                 autoView.reentryStatusText,
                 `재진입 Chase 중: ${activeRe.origQty} @ ${activeRe.price} (손절가 ${activeRe.slPrice || '-'})`,
@@ -2955,9 +3145,10 @@
                 `대기 ${waitingSlots.length}건 · Peak ${firstSlot.peakPrice}${targetPart}${pricePart}${reasonPart} · 수량 ${firstSlot.qty} (${doneCount}/${maxCount}회)`,
             );
         } else if (activePos) {
+            const onlyText = rule.reentryOnlyBetter !== false ? '유리한가격만' : '자유';
             setRichText(
                 autoView.reentryStatusText,
-                `손절 체결 시 ${rule.reentryBasis || 'LAST'} Peak ± ${rule.reentryOffset || 0}${unitSign} 재진입 (${doneCount}/${maxCount}회)`,
+                `손절 시 ${rule.reentryBasis || 'LAST'} Peak ± ${rule.reentryOffset || 0}${unitSign} (${onlyText} · ${doneCount}/${maxCount}회)`,
             );
         } else {
             setRichText(
@@ -2973,7 +3164,7 @@
         if (slStatus?.activeCount > 0) {
             slParts.push(`손절WS ${slStatus.streams?.market?.state || 'DOWN'}`);
         }
-        if (reentryStatus?.activeCount > 0 || reentryStatus?.waitingCount > 0) {
+        if (reentryStatus?.activeCount > 0 || reentryStatus?.waitingCount > 0 || reentryStatus?.activeDcaCount > 0) {
             slParts.push(`재진입WS ${reentryStatus.streams?.market?.state || 'DOWN'}`);
         }
         const wsText = slParts.length ? ` · ${slParts.join(' / ')}` : '';

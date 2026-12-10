@@ -694,7 +694,7 @@ async function buildAutoSnapshot() {
             .filter((order) => {
                 if (pos.positionSide !== 'BOTH' && order.positionSide !== pos.positionSide) return false;
                 const cid = String(order.clientOrderId || '');
-                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-') || cid.startsWith('chs-re-');
+                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-') || cid.startsWith('chs-re-') || cid.startsWith('chs-dca-');
             })
             .map((order) => ({
                 orderId: order.orderId,

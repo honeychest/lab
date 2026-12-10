@@ -45,7 +45,7 @@ export function setOnMutated(cb) {
 
 function enqueue(task) {
     const run = queue.then(task, task);
-    queue = run.catch(() => {});
+    queue = run.catch(() => { });
     return run;
 }
 
@@ -111,12 +111,12 @@ function setBaselineFor(key, currentSize) {
     if (!next.baselineQty) {
         if (config.baselines?.[key]) {
             delete config.baselines[key];
-            saveConfig().catch(() => {});
+            saveConfig().catch(() => { });
         }
         return null;
     }
     config.baselines[key] = next;
-    saveConfig().catch(() => {});
+    saveConfig().catch(() => { });
     return next.baselineQty;
 }
 
@@ -417,6 +417,7 @@ async function evaluateKey(key) {
             });
             if (!recheck.triggered) return null;
 
+            await autoReentry.abortDcaForStopLoss(key);
             const placed = await runStopLossOrder({ position: freshPos, rule });
             if (placed?.kind === 'SL_PLACED') {
                 placed.message = `${placed.message} [진입 ${freshPos.entryPrice} · ${rule.slBasis} ${confirmPrice} · PnL ${recheck.pnl}$ ≤ -${rule.slLoss}$]`;
@@ -469,14 +470,16 @@ async function handleOrderEvent(order) {
         lastStatus = { at: Date.now(), message: `${active.symbol} 손절 체결 완료 (${active.executedQty} @ ${fillPrice})` };
         api.clearAccountCache();
         onMutatedCallback?.();
-        await autoReentry.recordStopLossFill({
-            symbol: active.symbol,
-            positionSide: active.positionSide,
-            direction: posDirection,
-            orderId: active.orderId,
-            executedQty: active.executedQty,
-            fillPrice,
-        });
+        if (Number(rule.slPct) < 100) {
+            await autoReentry.recordStopLossFill({
+                symbol: active.symbol,
+                positionSide: active.positionSide,
+                direction: posDirection,
+                orderId: active.orderId,
+                executedQty: active.executedQty,
+                fillPrice,
+            });
+        }
         await watchService.syncStreams();
         if (rule.slEnabled) {
             scheduleCooldownRecheck(matchedKey, rule.slCooldown);
@@ -488,7 +491,7 @@ async function handleOrderEvent(order) {
             symbol: active.symbol,
             positionSide: active.positionSide,
         })?.rule || {};
-        if ((status === 'CANCELED' || status === 'EXPIRED') && Number(active.executedQty || 0) > 0) {
+        if ((status === 'CANCELED' || status === 'EXPIRED') && Number(active.executedQty || 0) > 0 && Number(rule.slPct) < 100) {
             const fillPrice = Number(order?.ap) > 0
                 ? String(order.ap)
                 : (Number(order?.L) > 0 ? String(order.L) : active.price);

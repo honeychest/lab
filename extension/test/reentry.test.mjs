@@ -2,14 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    DCA_PREFIX,
     REENTRY_PREFIX,
     buildReentryEntryParams,
+    computeDcaSliceQuantity,
     computeReentryTriggerPrice,
+    dcaClientOrderId,
+    evaluateDcaState,
     evaluateReentrySlot,
+    isBetterThanSlPrice,
+    isFullSlMode,
+    isManagedDcaOrder,
     isManagedReentryOrder,
     isPriceImprovingEntry,
     reentryClientOrderId,
     shouldAbortChaseForPrice,
+    shouldAbortDcaChaseForPrice,
     shouldUpdatePriceByBasis,
     updateSlotPeak,
 } from '../src/core/reentry.js';
@@ -277,4 +285,190 @@ test('기준가격 필터(shouldUpdatePriceByBasis)는 규칙과 일치하는 �
     assert.equal(shouldUpdatePriceByBasis('LAST', 'LAST'), true);
     assert.equal(shouldUpdatePriceByBasis('MARK', 'LAST'), false);
     assert.equal(shouldUpdatePriceByBasis('MARK', 'MARK'), true);
+});
+
+test('유리한 가격만(onlyBetter) 가드는 손절가보다 나쁜 재진입과 Chase 추격을 차단한다', () => {
+    assert.equal(isBetterThanSlPrice({ direction: 'SHORT', refPrice: '50000', slPrice: '50000' }), true);
+    assert.equal(isBetterThanSlPrice({ direction: 'SHORT', refPrice: '49999', slPrice: '50000' }), false);
+    assert.equal(isBetterThanSlPrice({ direction: 'LONG', refPrice: '50000', slPrice: '50000' }), true);
+    assert.equal(isBetterThanSlPrice({ direction: 'LONG', refPrice: '50001', slPrice: '50000' }), false);
+
+    const shortPos = { sizeAbs: '0.2', direction: 'SHORT', entryPrice: '49000' };
+    const flatPeakSlot = { direction: 'SHORT', slPrice: '50000', peakPrice: '50000', qty: '0.04' };
+    assert.equal(
+        evaluateReentrySlot({ slot: flatPeakSlot, position: shortPos, refPrice: '49975', offset: '25', unit: 'USD', onlyBetter: true }).action,
+        'BLOCKED_WORSE_THAN_SL',
+    );
+    assert.equal(
+        evaluateReentrySlot({ slot: flatPeakSlot, position: shortPos, refPrice: '49975', offset: '25', unit: 'USD', onlyBetter: false }).action,
+        'TRIGGER',
+    );
+
+    const extendedPeakSlot = { direction: 'SHORT', slPrice: '50000', peakPrice: '50150', qty: '0.04' };
+    assert.equal(
+        evaluateReentrySlot({ slot: extendedPeakSlot, position: shortPos, refPrice: '50100', offset: '50', unit: 'USD', onlyBetter: true }).action,
+        'TRIGGER',
+    );
+
+    assert.deepEqual(
+        shouldAbortChaseForPrice({ direction: 'SHORT', slPrice: '50000', peakPrice: '50150', refPrice: '50120', entryPrice: '49000', onlyBetter: true }),
+        { abort: false },
+    );
+    assert.deepEqual(
+        shouldAbortChaseForPrice({ direction: 'SHORT', slPrice: '50000', peakPrice: '50150', refPrice: '50151', entryPrice: '49000', onlyBetter: true }),
+        { abort: true, reason: 'WORSENED_PAST_SL' },
+    );
+    assert.deepEqual(
+        shouldAbortChaseForPrice({ direction: 'SHORT', slPrice: '50000', peakPrice: '50150', refPrice: '49999', entryPrice: '49000', onlyBetter: true }),
+        { abort: true, reason: 'WORSE_THAN_SL' },
+    );
+});
+
+test('100% 전량 손절 모드에서는 물 먼저 타기와 수량 계산을 비활성화한다', () => {
+    assert.equal(isFullSlMode('100'), true);
+    assert.equal(isFullSlMode(100), true);
+    assert.equal(isFullSlMode('50'), false);
+
+    assert.equal(computeDcaSliceQuantity({ sizeAbs: '0.2', slPct: '100', rules: BTC_RULES }).ok, false);
+    assert.equal(computeDcaSliceQuantity({ sizeAbs: '0.2', slPct: '20', rules: BTC_RULES }).quantity, '0.040');
+    assert.equal(computeDcaSliceQuantity({ sizeAbs: '0.2', slPct: '50', rules: BTC_RULES }).quantity, '0.100');
+
+    const cid = dcaClientOrderId(2, 1700000000000);
+    assert.equal(cid.startsWith(DCA_PREFIX), true);
+    assert.equal(isManagedDcaOrder({ clientOrderId: cid }), true);
+
+    const shortPos = { sizeAbs: '0.2', direction: 'SHORT', entryPrice: '50000' };
+    assert.equal(
+        evaluateDcaState({
+            position: shortPos,
+            refPrice: '50500',
+            unrealizedPnl: '-100',
+            dcaLoss: '50',
+            dcaOffset: '100',
+            slPct: '100',
+            slLoss: '200',
+            slEnabled: true,
+        }).action,
+        'DISARM',
+    );
+});
+
+test('물 먼저 타기(Trailing DCA) 상태 전이·손절 우선·직전 물타기가 가드를 검증한다', () => {
+    const shortPos = { sizeAbs: '0.2', direction: 'SHORT', entryPrice: '50000' };
+
+    // 손실 50$ 미만이면 IDLE
+    const idle = evaluateDcaState({
+        state: { armed: false, count: 0 },
+        position: shortPos,
+        refPrice: '50100',
+        unrealizedPnl: '-20',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '200',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(idle.action, 'IDLE');
+    assert.equal(idle.armed, false);
+
+    // 손실 50$ 도달 시 ARMED & Peak 추적 시작
+    const armed = evaluateDcaState({
+        state: { armed: false, count: 0 },
+        position: shortPos,
+        refPrice: '50300',
+        unrealizedPnl: '-60',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '200',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(armed.action, 'ARMED');
+    assert.equal(armed.peakPrice, '50300');
+
+    // 51000 찍으면 Peak 51000, 발동가 50800
+    const peakUp = evaluateDcaState({
+        state: { armed: true, peakPrice: armed.peakPrice, count: 0 },
+        position: shortPos,
+        refPrice: '51000',
+        unrealizedPnl: '-200',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '300',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(peakUp.action, 'ARMED');
+    assert.equal(peakUp.peakPrice, '51000');
+    assert.equal(peakUp.triggerPrice, '50800');
+
+    // 50800 으로 회귀 시 TRIGGER
+    const triggered = evaluateDcaState({
+        state: { armed: true, peakPrice: '51000', count: 0 },
+        position: shortPos,
+        refPrice: '50800',
+        unrealizedPnl: '-160',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '300',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(triggered.action, 'TRIGGER');
+
+    // 손절 기준(-300$) 도달 시 손절 우선 해제
+    const slPriority = evaluateDcaState({
+        state: { armed: true, peakPrice: '51000', count: 0 },
+        position: shortPos,
+        refPrice: '51500',
+        unrealizedPnl: '-300',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '300',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(slPriority.action, 'DISARM_FOR_SL');
+
+    // 2회차는 직전 물타기가(50800)보다 유리한 가격(> 50800)에서만 발동
+    const blockedLast = evaluateDcaState({
+        state: { armed: true, peakPrice: '50950', count: 1, lastDcaPrice: '50800' },
+        position: shortPos,
+        refPrice: '50750',
+        unrealizedPnl: '-150',
+        dcaLoss: '50',
+        dcaOffset: '200',
+        slPct: '20',
+        slLoss: '300',
+        slEnabled: true,
+        dcaMaxCount: 2,
+    });
+    assert.equal(blockedLast.action, 'BLOCKED_LAST_DCA');
+
+    assert.deepEqual(
+        shouldAbortDcaChaseForPrice({
+            direction: 'SHORT',
+            peakPrice: '51000',
+            refPrice: '51500',
+            entryPrice: '50000',
+            unrealizedPnl: '-300',
+            slLoss: '300',
+            slEnabled: true,
+        }),
+        { abort: true, reason: 'SL_PRIORITY' },
+    );
+    assert.deepEqual(
+        shouldAbortDcaChaseForPrice({
+            direction: 'SHORT',
+            peakPrice: '51000',
+            refPrice: '51010',
+            entryPrice: '50000',
+        }),
+        { abort: true, reason: 'NEW_PEAK' },
+    );
 });
