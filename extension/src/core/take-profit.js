@@ -8,6 +8,12 @@ const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const STOP_ORDER_TYPES = new Set(['STOP', 'STOP_MARKET', 'TRAILING_STOP_MARKET']);
 const TP_PREFIX = 'chs-tp-';
 const SL_PREFIX = 'chs-sl-';
+export const GLOBAL_BTC_RULE_KEY = '__GLOBAL_BTC__:ANY';
+export const GLOBAL_ALT_RULE_KEY = '__GLOBAL_ALT__:ANY';
+
+export function isGlobalRuleKey(key) {
+    return key === GLOBAL_BTC_RULE_KEY || key === GLOBAL_ALT_RULE_KEY;
+}
 
 export function resolveRuleForPosition(rules, { key, symbol, positionSide }) {
     if (!rules || typeof rules !== 'object') return null;
@@ -15,6 +21,12 @@ export function resolveRuleForPosition(rules, { key, symbol, positionSide }) {
     if (exactKey && rules[exactKey]) return { ruleKey: exactKey, rule: rules[exactKey] };
     const anyKey = symbol ? `${symbol}:ANY` : null;
     if (anyKey && rules[anyKey]) return { ruleKey: anyKey, rule: rules[anyKey] };
+    if (symbol && !isGlobalRuleKey(key)) {
+        const globalKey = String(symbol).toUpperCase().startsWith('BTC')
+            ? GLOBAL_BTC_RULE_KEY
+            : GLOBAL_ALT_RULE_KEY;
+        if (rules[globalKey]) return { ruleKey: globalKey, rule: rules[globalKey] };
+    }
     return null;
 }
 

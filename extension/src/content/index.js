@@ -320,6 +320,7 @@
         if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
             state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
         }
+        migrateGlobalAutoRules();
         if (typeof prefs.autoSelectedKey === 'string') state.autoSelectedKey = prefs.autoSelectedKey;
         if (typeof prefs.candleSymbol === 'string') state.candleSymbol = prefs.candleSymbol;
         if (typeof prefs.candleCustomSymbol === 'string') state.candleCustomSymbol = prefs.candleCustomSymbol;
@@ -706,6 +707,15 @@
         state.input.anchorPrice = '';
         state.message = '';
         clearConfirm();
+        if (symbol) {
+            const livePos = (state.autoSnapshot?.positions || []).find((p) => p.symbol === symbol);
+            const nextAutoKey = livePos ? livePos.key : `${symbol}:ANY`;
+            if (nextAutoKey !== state.autoSelectedKey) {
+                state.autoSelectedKey = nextAutoKey;
+                savePrefs();
+                autoView?.loadInputsForSelected?.();
+            }
+        }
         render();
         if (symbol && !state.collapsed) {
             if (state.tab === 'scale') {
@@ -713,8 +723,8 @@
                 refreshAccount();
             } else if (state.tab === 'chase') {
                 refreshChase();
-            } else if (state.tab === 'auto' && !state.autoSnapshot) {
-                refreshAutoSnapshot();
+            } else if (state.tab === 'auto') {
+                refreshAutoSnapshot({ silent: Boolean(state.autoSnapshot), keepMessage: true });
             } else if (state.tab === 'candle' && !state.candleData) {
                 refreshCandles();
             }
@@ -2234,8 +2244,33 @@
         'reentryOnlyBetter',
     ];
 
+    const GLOBAL_BTC_RULE_KEY = '__GLOBAL_BTC__:ANY';
+    const GLOBAL_ALT_RULE_KEY = '__GLOBAL_ALT__:ANY';
+    const SHARED_AUTO_KEYS = [
+        'autoTp',
+        'slEnabled',
+        'dcaEnabled',
+        'reentryEnabled',
+        'slLoss',
+        'slPct',
+        'slBasis',
+        'slCooldown',
+        'dcaLoss',
+        'dcaBasis',
+        'dcaMaxCount',
+        'reentryBasis',
+        'reentryMaxCount',
+        'reentryOnlyBetter',
+    ];
+    const GROUP_UNIT_KEYS = ['tpDelta', 'tpUnit', 'dcaOffset', 'dcaUnit', 'reentryOffset', 'reentryUnit'];
+
+    function isGlobalRuleKey(key) {
+        return key === GLOBAL_BTC_RULE_KEY || key === GLOBAL_ALT_RULE_KEY;
+    }
+
     function autoGroupForSymbol(sym) {
-        return String(sym || '').toUpperCase().startsWith('BTC') ? 'BTC' : 'ALT';
+        const upper = String(sym || '').toUpperCase();
+        return (upper === '__GLOBAL_BTC__' || upper.startsWith('BTC')) ? 'BTC' : 'ALT';
     }
 
     function defaultAutoRuleFor(sym) {
@@ -2263,10 +2298,49 @@
         return { BTC: { ...raw }, ALT: {} };
     }
 
+    function migrateGlobalAutoRules() {
+        const hasGlobalBtc = Boolean(state.autoRules[GLOBAL_BTC_RULE_KEY]);
+        const hasGlobalAlt = Boolean(state.autoRules[GLOBAL_ALT_RULE_KEY]);
+        if (hasGlobalBtc && hasGlobalAlt) return;
+
+        const entries = Object.entries(state.autoRules || {}).filter(([k, r]) => !isGlobalRuleKey(k) && r && typeof r === 'object');
+        const activeBtc = entries.find(([k, r]) => autoGroupForSymbol(k.split(':')[0]) === 'BTC' && (r.autoTp || r.slEnabled || r.dcaEnabled || r.reentryEnabled));
+        const activeAny = activeBtc || entries.find(([, r]) => r.autoTp || r.slEnabled || r.dcaEnabled || r.reentryEnabled) || entries[0];
+        const source = activeAny ? activeAny[1] : null;
+        if (!source) return;
+
+        const sharedSeed = {};
+        for (const f of SHARED_AUTO_KEYS) {
+            if (source[f] !== undefined) sharedSeed[f] = source[f];
+        }
+        const btcBase = {
+            ...defaultAutoRuleFor('BTCUSDC'),
+            ...(state.lastAutoValues?.BTC || {}),
+            ...sharedSeed,
+        };
+        const altBase = {
+            ...defaultAutoRuleFor('ETHUSDT'),
+            ...(state.lastAutoValues?.ALT || {}),
+            ...sharedSeed,
+        };
+        if (!hasGlobalBtc) state.autoRules[GLOBAL_BTC_RULE_KEY] = btcBase;
+        if (!hasGlobalAlt) state.autoRules[GLOBAL_ALT_RULE_KEY] = altBase;
+
+        // 기존에 비활성 기본값으로만 저장돼 있던 다른 심볼 키에도 활성 공통 스위치를 동기화한다.
+        for (const [k, existing] of Object.entries(state.autoRules)) {
+            if (isGlobalRuleKey(k) || !existing) continue;
+            if (!existing.autoTp && !existing.slEnabled && !existing.dcaEnabled && !existing.reentryEnabled) {
+                state.autoRules[k] = { ...existing, ...sharedSeed };
+            }
+        }
+        savePrefs();
+    }
+
     function ruleForKey(key) {
         const [sym] = String(key || '').split(':');
         const group = autoGroupForSymbol(sym);
         const savedGroup = state.lastAutoValues?.[group];
+        const globalKey = group === 'BTC' ? GLOBAL_BTC_RULE_KEY : GLOBAL_ALT_RULE_KEY;
         const base = {
             ...defaultAutoRuleFor(sym),
             ...(savedGroup && typeof savedGroup === 'object' ? savedGroup : {}),
@@ -2275,12 +2349,16 @@
         if (sym && state.autoRules[`${sym}:ANY`]) {
             return { ...base, ...state.autoRules[`${sym}:ANY`] };
         }
+        if (state.autoRules[globalKey]) {
+            return { ...base, ...state.autoRules[globalKey] };
+        }
         return base;
     }
 
     function standbyEntryKeys() {
-        const keys = ['BTCUSDC:ANY'];
-        if (state.symbol && state.symbol !== 'BTCUSDC') keys.push(`${state.symbol}:ANY`);
+        const keys = [];
+        if (state.symbol) keys.push(`${state.symbol}:ANY`);
+        if (!keys.includes('BTCUSDC:ANY')) keys.push('BTCUSDC:ANY');
         return keys;
     }
 
@@ -2288,39 +2366,60 @@
         const next = { ...ruleForKey(key), ...patch };
         state.autoRules[key] = next;
 
+        const [sym] = String(key || '').split(':');
+        const group = autoGroupForSymbol(sym);
+        const sharedPatch = {};
+        for (const field of SHARED_AUTO_KEYS) {
+            if (patch[field] !== undefined) sharedPatch[field] = patch[field];
+        }
+        const groupUnitPatch = {};
+        for (const field of GROUP_UNIT_KEYS) {
+            if (patch[field] !== undefined) groupUnitPatch[field] = patch[field];
+        }
         const valuePatch = {};
         for (const field of AUTO_VALUE_KEYS) {
             if (patch[field] !== undefined) valuePatch[field] = patch[field];
         }
-        const togglePatch = {};
-        if (String(key || '').endsWith(':ANY')) {
-            if (patch.autoTp !== undefined) togglePatch.autoTp = patch.autoTp;
-            if (patch.slEnabled !== undefined) togglePatch.slEnabled = patch.slEnabled;
-            if (patch.dcaEnabled !== undefined) togglePatch.dcaEnabled = patch.dcaEnabled;
-            if (patch.reentryEnabled !== undefined) togglePatch.reentryEnabled = patch.reentryEnabled;
-        }
-        const [sym] = String(key || '').split(':');
+
+        const normalized = normalizeLastAutoValues(state.lastAutoValues);
         if (Object.keys(valuePatch).length > 0) {
-            const group = autoGroupForSymbol(sym);
-            const normalized = normalizeLastAutoValues(state.lastAutoValues);
             normalized[group] = { ...normalized[group], ...valuePatch };
-            state.lastAutoValues = normalized;
-            if (sym) {
-                const anyKey = `${sym}:ANY`;
-                if (anyKey !== key) {
-                    state.autoRules[anyKey] = { ...ruleForKey(anyKey), ...valuePatch };
-                }
-                for (const existingKey of Object.keys(state.autoRules)) {
-                    if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
-                        state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...valuePatch };
-                    }
+        }
+        const sharedValuePatch = {};
+        for (const field of AUTO_VALUE_KEYS) {
+            if (sharedPatch[field] !== undefined) sharedValuePatch[field] = sharedPatch[field];
+        }
+        if (Object.keys(sharedValuePatch).length > 0) {
+            const otherGroup = group === 'BTC' ? 'ALT' : 'BTC';
+            normalized[otherGroup] = { ...normalized[otherGroup], ...sharedValuePatch };
+        }
+        state.lastAutoValues = normalized;
+
+        if (sym && !isGlobalRuleKey(key)) {
+            const anyKey = `${sym}:ANY`;
+            if (anyKey !== key) {
+                state.autoRules[anyKey] = { ...ruleForKey(anyKey), ...patch };
+            }
+        }
+
+        if (Object.keys(sharedPatch).length > 0) {
+            state.autoRules[GLOBAL_BTC_RULE_KEY] = { ...ruleForKey(GLOBAL_BTC_RULE_KEY), ...sharedPatch };
+            state.autoRules[GLOBAL_ALT_RULE_KEY] = { ...ruleForKey(GLOBAL_ALT_RULE_KEY), ...sharedPatch };
+            for (const existingKey of Object.keys(state.autoRules)) {
+                if (existingKey !== key && !isGlobalRuleKey(existingKey)) {
+                    state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...sharedPatch };
                 }
             }
         }
-        if (sym && Object.keys(togglePatch).length > 0) {
+
+        if (Object.keys(groupUnitPatch).length > 0) {
+            const targetGlobalKey = group === 'BTC' ? GLOBAL_BTC_RULE_KEY : GLOBAL_ALT_RULE_KEY;
+            state.autoRules[targetGlobalKey] = { ...ruleForKey(targetGlobalKey), ...groupUnitPatch };
             for (const existingKey of Object.keys(state.autoRules)) {
-                if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
-                    state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...togglePatch };
+                if (existingKey === key || isGlobalRuleKey(existingKey)) continue;
+                const existingSym = existingKey.split(':')[0];
+                if (autoGroupForSymbol(existingSym) === group) {
+                    state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...groupUnitPatch };
                 }
             }
         }
@@ -2399,7 +2498,8 @@
             const livePositions = response.positions || [];
             if (livePositions.length && !livePositions.some((p) => p.key === state.autoSelectedKey)) {
                 const selectedSym = String(state.autoSelectedKey || '').split(':')[0];
-                const preferred = livePositions.find((p) => p.symbol === selectedSym)
+                const preferred = livePositions.find((p) => p.symbol === state.symbol)
+                    || livePositions.find((p) => p.symbol === selectedSym)
                     || livePositions.find((p) => p.symbol === 'BTCUSDC')
                     || livePositions[0];
                 state.autoSelectedKey = preferred.key;

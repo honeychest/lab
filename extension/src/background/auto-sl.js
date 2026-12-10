@@ -8,7 +8,7 @@ import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import { chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
 import { pickPosition, shouldModify } from '../core/watch.js';
-import { parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
+import { isGlobalRuleKey, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
 import {
     buildStopLossOrderParams,
     computeSliceQuantity,
@@ -69,18 +69,21 @@ const positionOpenedAt = new Map();
 
 function marketStreams() {
     const streams = new Set();
-    for (const [key, rule] of Object.entries(config.rules || {})) {
-        if (!rule?.slEnabled) continue;
-        const { symbol, positionSide } = splitKey(key);
-        if (!symbol) continue;
-        if (positions.size > 0) {
-            const matched = positionSide === 'ANY'
-                ? [...positions.values()].some((p) => p.symbol === symbol)
-                : positions.has(key);
-            if (!matched) continue;
+    for (const pos of positions.values()) {
+        if (!pos?.symbol) continue;
+        const resolved = resolveRuleForPosition(config.rules, pos);
+        if (!resolved?.rule?.slEnabled) continue;
+        const streamSymbol = pos.symbol.toLowerCase();
+        streams.add(resolved.rule.slBasis === 'LAST' ? `${streamSymbol}@aggTrade` : `${streamSymbol}@markPrice@1s`);
+    }
+    if (positions.size === 0) {
+        for (const [key, rule] of Object.entries(config.rules || {})) {
+            if (!rule?.slEnabled || isGlobalRuleKey(key)) continue;
+            const { symbol } = splitKey(key);
+            if (!symbol) continue;
+            const streamSymbol = symbol.toLowerCase();
+            streams.add(rule.slBasis === 'LAST' ? `${streamSymbol}@aggTrade` : `${streamSymbol}@markPrice@1s`);
         }
-        const streamSymbol = symbol.toLowerCase();
-        streams.add(rule.slBasis === 'LAST' ? `${streamSymbol}@aggTrade` : `${streamSymbol}@markPrice@1s`);
     }
     return [...streams];
 }

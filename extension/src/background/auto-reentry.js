@@ -75,12 +75,17 @@ function splitKey(key) {
     return { symbol: key.slice(0, idx), positionSide: key.slice(idx + 1) };
 }
 
+function isBtcGroupSymbol(symbol) {
+    const upper = String(symbol || '').toUpperCase();
+    return upper === '__GLOBAL_BTC__' || upper.startsWith('BTC');
+}
+
 function defaultOffsetFor(symbol) {
-    return String(symbol || '').toUpperCase().startsWith('BTC') ? '100' : '0.3';
+    return isBtcGroupSymbol(symbol) ? '100' : '0.3';
 }
 
 function defaultUnitFor(symbol) {
-    return String(symbol || '').toUpperCase().startsWith('BTC') ? 'USD' : 'PCT';
+    return isBtcGroupSymbol(symbol) ? 'USD' : 'PCT';
 }
 
 function maxCountFor(raw, fallback = 3, cap = 20) {

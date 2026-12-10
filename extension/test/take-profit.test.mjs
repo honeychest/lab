@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    GLOBAL_ALT_RULE_KEY,
+    GLOBAL_BTC_RULE_KEY,
     buildTakeProfitPlan,
     diffManagedTakeProfitOrders,
     hasAutoTpQtyChanged,
     isAutoTpOrderUnmodified,
+    isGlobalRuleKey,
     isManagedTakeProfitOrder,
     isPositionCloseOrder,
     parseAccountUpdatePositions,
@@ -405,4 +408,30 @@ test('가격·수량을 직접 수정한 chs-tp 주문은 보호하고, 물타�
     // WebSocket ORDER_TRADE_UPDATE(i, q) 기준 수량 변경(AMENDMENT) 감지 확인
     assert.equal(hasAutoTpQtyChanged({ i: '301', q: '0.500', p: '50200.0' }, placedOrders), true);
     assert.equal(hasAutoTpQtyChanged({ i: '301', q: '1.000', p: '50800.0' }, placedOrders), false);
+});
+
+test('신규 심볼(모바일 진입 등)은 BTC/ALT 글로벌 공통 규칙으로 폴백되고 개별 규칙이 우선한다', () => {
+    assert.equal(isGlobalRuleKey(GLOBAL_BTC_RULE_KEY), true);
+    assert.equal(isGlobalRuleKey(GLOBAL_ALT_RULE_KEY), true);
+    assert.equal(isGlobalRuleKey('BTCUSDT:ANY'), false);
+
+    const rules = {
+        [GLOBAL_BTC_RULE_KEY]: { autoTp: true, tpDelta: '200', tpUnit: 'USD', slEnabled: true },
+        [GLOBAL_ALT_RULE_KEY]: { autoTp: true, tpDelta: '1', tpUnit: 'PCT', slEnabled: true },
+        'SOLUSDT:LONG': { autoTp: false, tpDelta: '2', tpUnit: 'PCT', slEnabled: false },
+    };
+
+    const btcUsdt = resolveRuleForPosition(rules, { key: 'BTCUSDT:SHORT', symbol: 'BTCUSDT', positionSide: 'SHORT' });
+    assert.equal(btcUsdt?.ruleKey, GLOBAL_BTC_RULE_KEY);
+    assert.equal(btcUsdt?.rule.tpDelta, '200');
+    assert.equal(btcUsdt?.rule.tpUnit, 'USD');
+
+    const ethUsdt = resolveRuleForPosition(rules, { key: 'ETHUSDT:BOTH', symbol: 'ETHUSDT', positionSide: 'BOTH' });
+    assert.equal(ethUsdt?.ruleKey, GLOBAL_ALT_RULE_KEY);
+    assert.equal(ethUsdt?.rule.tpDelta, '1');
+    assert.equal(ethUsdt?.rule.tpUnit, 'PCT');
+
+    const solOverride = resolveRuleForPosition(rules, { key: 'SOLUSDT:LONG', symbol: 'SOLUSDT', positionSide: 'LONG' });
+    assert.equal(solOverride?.ruleKey, 'SOLUSDT:LONG');
+    assert.equal(solOverride?.rule.autoTp, false);
 });
