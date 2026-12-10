@@ -2201,9 +2201,25 @@
         slPct: '10',
         slBasis: 'MARK',
         slCooldown: '10',
+        reentryEnabled: false,
+        reentryOffset: '100',
+        reentryUnit: 'USD',
+        reentryBasis: 'LAST',
+        reentryMaxCount: '3',
     };
 
-    const AUTO_VALUE_KEYS = ['tpDelta', 'tpUnit', 'slLoss', 'slPct', 'slBasis', 'slCooldown'];
+    const AUTO_VALUE_KEYS = [
+        'tpDelta',
+        'tpUnit',
+        'slLoss',
+        'slPct',
+        'slBasis',
+        'slCooldown',
+        'reentryOffset',
+        'reentryUnit',
+        'reentryBasis',
+        'reentryMaxCount',
+    ];
 
     function autoGroupForSymbol(sym) {
         return String(sym || '').toUpperCase().startsWith('BTC') ? 'BTC' : 'ALT';
@@ -2211,7 +2227,13 @@
 
     function defaultAutoRuleFor(sym) {
         if (autoGroupForSymbol(sym) === 'BTC') return { ...DEFAULT_AUTO_RULE };
-        return { ...DEFAULT_AUTO_RULE, tpDelta: '1', tpUnit: 'PCT' };
+        return {
+            ...DEFAULT_AUTO_RULE,
+            tpDelta: '1',
+            tpUnit: 'PCT',
+            reentryOffset: '0.3',
+            reentryUnit: 'PCT',
+        };
     }
 
     function normalizeLastAutoValues(raw) {
@@ -2259,6 +2281,7 @@
         if (String(key || '').endsWith(':ANY')) {
             if (patch.autoTp !== undefined) togglePatch.autoTp = patch.autoTp;
             if (patch.slEnabled !== undefined) togglePatch.slEnabled = patch.slEnabled;
+            if (patch.reentryEnabled !== undefined) togglePatch.reentryEnabled = patch.reentryEnabled;
         }
         const [sym] = String(key || '').split(':');
         if (Object.keys(valuePatch).length > 0) {
@@ -2297,6 +2320,7 @@
 
     let tpConfigSyncTimer = null;
     let slConfigSyncTimer = null;
+    let reentryConfigSyncTimer = null;
 
     function syncAutoTpConfig() {
         clearTimeout(tpConfigSyncTimer);
@@ -2322,6 +2346,19 @@
     function scheduleAutoSlConfigSync() {
         clearTimeout(slConfigSyncTimer);
         slConfigSyncTimer = setTimeout(syncAutoSlConfig, 250);
+    }
+
+    function syncAutoReentryConfig() {
+        clearTimeout(reentryConfigSyncTimer);
+        return send({
+            kind: 'AUTO_REENTRY_CONFIG_SET',
+            rules: state.autoRules,
+        });
+    }
+
+    function scheduleAutoReentryConfigSync() {
+        clearTimeout(reentryConfigSyncTimer);
+        reentryConfigSyncTimer = setTimeout(syncAutoReentryConfig, 250);
     }
 
     async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {}) {
@@ -2545,14 +2582,68 @@
         slFoot.append(slStatusText, slBtn);
         slCard.append(slHead, slGrid, slFoot);
 
+        const reentryCard = el('div', 'auto-card');
+        const reentryHead = el('div', 'auto-card-head');
+        reentryHead.append(el('span', 'auto-title', '3) 손절 물량 회귀 재진입 (Maker Chase)'));
+        const reentryCheckLabel = el('label', 'auto-check');
+        const reentryCheck = document.createElement('input');
+        reentryCheck.type = 'checkbox';
+        reentryCheckLabel.append(reentryCheck, el('span', null, '손절 체결 시 감시 (수면/실시간)'));
+        reentryHead.append(reentryCheckLabel);
+
+        const reentryGrid = el('div', 'auto-grid-2');
+        const reentryOffsetInput = document.createElement('input');
+        reentryOffsetInput.type = 'number';
+        reentryOffsetInput.step = 'any';
+        reentryOffsetInput.min = '0';
+
+        const reentryUnitSelect = document.createElement('select');
+        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            reentryUnitSelect.append(opt);
+        }
+
+        const reentryBasisSelect = document.createElement('select');
+        for (const b of ['LAST', 'MARK']) {
+            const opt = el('option', null, b);
+            opt.value = b;
+            reentryBasisSelect.append(opt);
+        }
+
+        const reentryMaxInput = document.createElement('input');
+        reentryMaxInput.type = 'number';
+        reentryMaxInput.step = '1';
+        reentryMaxInput.min = '1';
+        reentryMaxInput.max = '20';
+
+        reentryGrid.append(
+            mkField('회귀폭', reentryOffsetInput),
+            mkField('단위', reentryUnitSelect),
+            mkField('기준가격', reentryBasisSelect),
+            mkField('최대횟수', reentryMaxInput, '회'),
+        );
+
+        const reentryFoot = el('div', 'auto-card-head');
+        const reentryStatusText = el('span', 'auto-hint', '');
+        reentryFoot.append(reentryStatusText);
+        reentryCard.append(reentryHead, reentryGrid, reentryFoot);
+
         const footerNote = el('div', 'auto-hint', '');
-        rootBox.append(posCard, tpCard, slCard, footerNote);
+        rootBox.append(posCard, tpCard, slCard, reentryCard, footerNote);
 
         const loadInputsForSelected = () => {
             const rule = ruleForKey(state.autoSelectedKey);
+            const fallbackUnit = autoGroupForSymbol(state.autoSelectedKey) === 'BTC' ? 'USD' : 'PCT';
+            const fallbackOffset = autoGroupForSymbol(state.autoSelectedKey) === 'BTC' ? '100' : '0.3';
             autoTpCheck.checked = Boolean(rule.autoTp);
             tpUnitSelect.value = rule.tpUnit || 'USD';
             tpDeltaInput.value = rule.tpDelta;
+            reentryCheck.checked = Boolean(rule.reentryEnabled);
+            reentryUnitSelect.value = rule.reentryUnit || fallbackUnit;
+            reentryOffsetInput.value = rule.reentryOffset ?? fallbackOffset;
+            reentryBasisSelect.value = rule.reentryBasis || 'LAST';
+            reentryMaxInput.value = rule.reentryMaxCount ?? '3';
             slWatchCheck.checked = Boolean(rule.slEnabled);
             slLossInput.value = rule.slLoss;
             slPctInput.value = rule.slPct;
@@ -2620,6 +2711,37 @@
             syncAutoView();
         });
         slCooldownInput.addEventListener('change', () => syncAutoSlConfig());
+        reentryCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { reentryEnabled: reentryCheck.checked });
+            syncAutoView();
+            await syncAutoReentryConfig();
+            if (reentryCheck.checked) {
+                state.message = '손절 후 회귀 재진입 감시(웹소켓)를 켰습니다';
+                setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
+            }
+        });
+        reentryOffsetInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { reentryOffset: reentryOffsetInput.value });
+            scheduleAutoReentryConfigSync();
+            syncAutoView();
+        });
+        reentryOffsetInput.addEventListener('change', () => syncAutoReentryConfig());
+        reentryUnitSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { reentryUnit: reentryUnitSelect.value });
+            syncAutoReentryConfig();
+            syncAutoView();
+        });
+        reentryBasisSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { reentryBasis: reentryBasisSelect.value });
+            syncAutoReentryConfig();
+            syncAutoView();
+        });
+        reentryMaxInput.addEventListener('input', () => {
+            updateRule(state.autoSelectedKey, { reentryMaxCount: reentryMaxInput.value });
+            scheduleAutoReentryConfigSync();
+            syncAutoView();
+        });
+        reentryMaxInput.addEventListener('change', () => syncAutoReentryConfig());
 
         loadInputsForSelected();
         autoView = {
@@ -2638,6 +2760,7 @@
             tpBtn,
             slStatusText,
             slBtn,
+            reentryStatusText,
             footerNote,
         };
         return rootBox;
@@ -2658,6 +2781,7 @@
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
+                if (rule.reentryEnabled) flags.push('RE');
                 if (flags.length) activeRuleCount += 1;
                 const sym = key.split(':')[0];
                 const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
@@ -2673,6 +2797,7 @@
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
+                if (rule.reentryEnabled) flags.push('RE');
                 if (flags.length) activeRuleCount += 1;
                 const [sym, pSide] = key.split(':');
                 const sideText = pSide === 'BOTH' ? '' : ` ${pSide}`;
@@ -2767,7 +2892,8 @@
             if (activePos.managedOrders?.length) {
                 autoView.ordersList.hidden = false;
                 for (const o of activePos.managedOrders) {
-                    const tag = String(o.clientOrderId || '').startsWith('chs-tp-') ? 'TP' : 'SL';
+                    const cid = String(o.clientOrderId || '');
+                    const tag = cid.startsWith('chs-tp-') ? 'TP' : (cid.startsWith('chs-sl-') ? 'SL' : 'RE');
                     autoView.ordersList.append(
                         setRichText(
                             el('div'),
@@ -2803,6 +2929,43 @@
                 ? '단방향(One-Way)'
                 : '-';
         const tpStatus = state.autoSnapshot?.autoTpStatus;
+        const reentryStatus = state.autoSnapshot?.autoReentryStatus;
+        const unitSign = (rule.reentryUnit || 'USD') === 'PCT' ? '%' : '$';
+        const doneKey = activePos ? activePos.key : state.autoSelectedKey;
+        const doneCount = Number(reentryStatus?.cycleCounts?.[doneKey] || 0);
+        const maxCount = Number(rule.reentryMaxCount || 3);
+        const activeRe = activePos ? reentryStatus?.activeOrders?.[activePos.key] : null;
+        const waitingSlots = activePos ? (reentryStatus?.slots?.[activePos.key] || []) : [];
+        const diag = activePos ? reentryStatus?.diag?.[activePos.key] : null;
+        if (activeRe) {
+            setRichText(
+                autoView.reentryStatusText,
+                `재진입 Chase 중: ${activeRe.origQty} @ ${activeRe.price} (손절가 ${activeRe.slPrice || '-'})`,
+            );
+        } else if (waitingSlots.length > 0) {
+            const firstSlot = waitingSlots[0];
+            const dirOp = activePos.direction === 'SHORT' ? '≤' : '≥';
+            const targetPart = diag?.triggerPrice ? ` → 발동 ${dirOp} ${diag.triggerPrice}` : '';
+            const pricePart = diag?.refPrice ? ` (현재 ${diag.basis || (rule.reentryBasis || 'LAST')} ${diag.refPrice})` : '';
+            const reasonPart = diag?.action === 'BLOCKED_ENTRY_PRICE'
+                ? ' · 평단 이하 보류'
+                : (diag?.reason && !['WAIT', 'TRIGGER'].includes(diag.action) ? ` · ${diag.reason}` : '');
+            setRichText(
+                autoView.reentryStatusText,
+                `대기 ${waitingSlots.length}건 · Peak ${firstSlot.peakPrice}${targetPart}${pricePart}${reasonPart} · 수량 ${firstSlot.qty} (${doneCount}/${maxCount}회)`,
+            );
+        } else if (activePos) {
+            setRichText(
+                autoView.reentryStatusText,
+                `손절 체결 시 ${rule.reentryBasis || 'LAST'} Peak ± ${rule.reentryOffset || 0}${unitSign} 재진입 (${doneCount}/${maxCount}회)`,
+            );
+        } else {
+            setRichText(
+                autoView.reentryStatusText,
+                `대기 규칙: 손절 시 ${rule.reentryBasis || 'LAST'} Peak ± ${rule.reentryOffset || 0}${unitSign} (최대 ${maxCount}회)`,
+            );
+        }
+
         const slParts = [];
         if (tpStatus?.activeCount > 0) {
             slParts.push(`자동TP WS ${tpStatus.privateStream?.state || 'DOWN'}`);
@@ -2810,8 +2973,14 @@
         if (slStatus?.activeCount > 0) {
             slParts.push(`손절WS ${slStatus.streams?.market?.state || 'DOWN'}`);
         }
+        if (reentryStatus?.activeCount > 0 || reentryStatus?.waitingCount > 0) {
+            slParts.push(`재진입WS ${reentryStatus.streams?.market?.state || 'DOWN'}`);
+        }
         const wsText = slParts.length ? ` · ${slParts.join(' / ')}` : '';
-        const lastSlMsg = slStatus?.lastStatus?.message ? ` · 최근: ${slStatus.lastStatus.message}` : '';
+        const latestNotice = (reentryStatus?.lastStatus?.at || 0) > (slStatus?.lastStatus?.at || 0)
+            ? reentryStatus?.lastStatus?.message
+            : slStatus?.lastStatus?.message;
+        const lastSlMsg = latestNotice ? ` · 최근: ${latestNotice}` : '';
         setRichText(
             autoView.footerNote,
             `계정 모드: ${modeText} · 보고 있는 탭: ${state.symbol ?? '-'}${wsText}${lastSlMsg}`,
@@ -3513,6 +3682,7 @@
         await loadPrefs();
         syncAutoTpConfig();
         syncAutoSlConfig();
+        syncAutoReentryConfig();
         const limits = await send({ kind: 'LIMITS' });
         if (limits.kind === 'LIMITS') state.limits = limits;
         const key = await send({ kind: 'KEY_STATUS' });

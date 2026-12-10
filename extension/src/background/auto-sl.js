@@ -1,4 +1,5 @@
 import * as api from './binance.js';
+import * as autoReentry from './auto-reentry.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
@@ -461,9 +462,21 @@ async function handleOrderEvent(order) {
             symbol: active.symbol,
             positionSide: active.positionSide,
         })?.rule || {};
-        lastStatus = { at: Date.now(), message: `${active.symbol} 손절 체결 완료 (${active.executedQty} @ ${active.price})` };
+        const fillPrice = Number(order?.ap) > 0
+            ? String(order.ap)
+            : (Number(order?.L) > 0 ? String(order.L) : active.price);
+        const posDirection = active.side === 'SELL' ? 'LONG' : 'SHORT';
+        lastStatus = { at: Date.now(), message: `${active.symbol} 손절 체결 완료 (${active.executedQty} @ ${fillPrice})` };
         api.clearAccountCache();
         onMutatedCallback?.();
+        await autoReentry.recordStopLossFill({
+            symbol: active.symbol,
+            positionSide: active.positionSide,
+            direction: posDirection,
+            orderId: active.orderId,
+            executedQty: active.executedQty,
+            fillPrice,
+        });
         await watchService.syncStreams();
         if (rule.slEnabled) {
             scheduleCooldownRecheck(matchedKey, rule.slCooldown);
@@ -475,6 +488,20 @@ async function handleOrderEvent(order) {
             symbol: active.symbol,
             positionSide: active.positionSide,
         })?.rule || {};
+        if ((status === 'CANCELED' || status === 'EXPIRED') && Number(active.executedQty || 0) > 0) {
+            const fillPrice = Number(order?.ap) > 0
+                ? String(order.ap)
+                : (Number(order?.L) > 0 ? String(order.L) : active.price);
+            const posDirection = active.side === 'SELL' ? 'LONG' : 'SHORT';
+            await autoReentry.recordStopLossFill({
+                symbol: active.symbol,
+                positionSide: active.positionSide,
+                direction: posDirection,
+                orderId: active.orderId,
+                executedQty: active.executedQty,
+                fillPrice,
+            });
+        }
         lastStatus = { at: Date.now(), message: `${active.symbol} 손절 주문 종료(${status})` };
         onMutatedCallback?.();
         await watchService.syncStreams();

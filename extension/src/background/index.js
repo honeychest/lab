@@ -32,6 +32,7 @@ import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
+import * as autoReentry from './auto-reentry.js';
 import * as candleChase from './candle-chase.js';
 
 const PLAN_PREFIX = 'plan:';
@@ -150,12 +151,13 @@ function notifyCandleChaseDirty() {
 
 autoTp.setOnMutated(invalidateSnapshots);
 autoSl.setOnMutated(invalidateSnapshots);
+autoReentry.setOnMutated(invalidateSnapshots);
 candleChase.setOnMutated(() => {
     notifyCandleChaseDirty();
     invalidateSnapshots();
 });
 
-Promise.all([autoTp.ensureReady(), autoSl.ensureReady()])
+Promise.all([autoTp.ensureReady(), autoSl.ensureReady(), autoReentry.ensureReady()])
     .then(() => {
         candleChase.ensureReady();
         return watchService.syncStreams();
@@ -174,6 +176,7 @@ async function handle(message, sender) {
         await watchService.ensureReady();
         await autoTp.ensureReady();
         await autoSl.ensureReady();
+        await autoReentry.ensureReady();
         candleChase.ensureReady();
     } catch (error) {
         return { kind: 'FAILED', message: `확장 초기화 실패: ${error?.message || '알 수 없는 오류'}` };
@@ -249,6 +252,8 @@ async function handle(message, sender) {
             return { kind: 'AUTO_SL_STATUS', status: await autoSl.setConfig(message) };
         case 'AUTO_SL_PLACE':
             return autoSl.executeStopLossNow(message);
+        case 'AUTO_REENTRY_CONFIG_SET':
+            return { kind: 'AUTO_REENTRY_STATUS', status: await autoReentry.setConfig(message) };
         case 'CANDLES':
             return candles(message.symbol, message.interval);
         case 'CANDLE_ORDER_PLACE':
@@ -689,7 +694,7 @@ async function buildAutoSnapshot() {
             .filter((order) => {
                 if (pos.positionSide !== 'BOTH' && order.positionSide !== pos.positionSide) return false;
                 const cid = String(order.clientOrderId || '');
-                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-');
+                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-') || cid.startsWith('chs-re-');
             })
             .map((order) => ({
                 orderId: order.orderId,
@@ -722,12 +727,14 @@ async function buildAutoSnapshot() {
         };
     });
     autoSl.syncSnapshotPositions(enriched);
+    autoReentry.syncSnapshotPositions(enriched);
     return {
         kind: 'AUTO_SNAPSHOT',
         positionMode: mode,
         positions: enriched,
         autoTpStatus: autoTp.status(),
         autoSlStatus: autoSl.status(),
+        autoReentryStatus: autoReentry.status(),
         fetchedAt: Date.now(),
     };
 }
