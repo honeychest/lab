@@ -68,6 +68,7 @@ test('computeDcaStartTarget과 simulateDcaSchedule은 등간격 발동선·예�
     assert.equal(sched.doneCount, 0);
     assert.equal(sched.remainingCount, 5);
     assert.equal(sched.finalQty, '0.320');
+    assert.equal(sched.finalAvgPrice, '52015.6');
     assert.deepEqual(
         sched.steps.map((s) => ({ price: s.price, lossText: s.lossText })),
         [

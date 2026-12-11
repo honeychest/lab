@@ -1750,7 +1750,7 @@
         const minQ = parseScaled18(minQty) ?? step;
         const pctNum = Number(qtyPct);
         if (!['LONG', 'SHORT'].includes(direction) || !q || q <= 0n || !e || e <= 0n || !anchor || anchor <= 0n || !gapVal || gapVal <= 0n || !step || step <= 0n || !minQ || !Number.isFinite(pctNum) || pctNum <= 0) {
-            return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, steps: [], slCollision: null };
+            return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, finalAvgPrice: null, steps: [], slCollision: null };
         }
 
         const scaleOne = 10n ** 18n;
@@ -1791,11 +1791,13 @@
             anchor = triggerP;
         }
 
+        const finalAvgPrice = formatScaled18(e, pDec).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
         return {
             doneCount: done,
             maxCount: cappedMax,
             remainingCount: remaining,
             finalQty: formatScaled18(q, dec),
+            finalAvgPrice,
             steps,
             slCollision,
         };
@@ -3803,7 +3805,8 @@
             });
             const baseAsset = String(activePos.symbol).replace(/(USDT|USDC|BUSD|FDUSD)$/i, '') || activePos.symbol;
             const countSummary = `진행 ${sim.doneCount}/${sim.maxCount}회(남음 ${sim.remainingCount}회)`;
-            const finalSummary = sim.finalQty ? `완주 시 ${sim.finalQty} ${baseAsset}` : '';
+            const finalAvgTag = sim.finalAvgPrice ? ` · 평단 ${sim.finalAvgPrice}` : '';
+            const finalSummary = sim.finalQty ? `완주 시 ${sim.finalQty} ${baseAsset}${finalAvgTag}` : '';
             const nextStep = sim.steps[0];
             const nextText = nextStep ? `다음 ${nextStep.price}(-${nextStep.lossText}$)` : `갭 ${dcaGap}${dcaGapSign}`;
             if (activeDca) {
@@ -3862,9 +3865,10 @@
 
             if (sim?.finalQty) {
                 const priceTag = hasRealPrice ? ` @ ${simMeta.lastPrice}` : '';
+                const finalAvgTag = hasRealPrice && sim.finalAvgPrice ? ` · 평단 ${sim.finalAvgPrice}` : '';
                 setRichText(
                     autoView.dcaStatusText,
-                    `가정(${simDir} ${simQty} ${baseAsset}${priceTag}) · 0/${dcaMaxCount}회 · 갭 ${dcaGap}${dcaGapSign} · 완주 시 ${sim.finalQty} ${baseAsset}`,
+                    `가정(${simDir} ${simQty} ${baseAsset}${priceTag}) · 0/${dcaMaxCount}회 · 갭 ${dcaGap}${dcaGapSign} · 완주 시 ${sim.finalQty} ${baseAsset}${finalAvgTag}`,
                 );
                 renderDcaSchedulePreview(sim, { showAssumeTag: true, hasRealPrice });
             } else {

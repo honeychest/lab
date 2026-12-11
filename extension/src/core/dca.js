@@ -105,10 +105,10 @@ export function simulateDcaSchedule({
         anchor = D.fromString(String(lastDcaPrice || entryPrice || '0').trim());
         pct = D.fromString(String(dcaQtyPct ?? '100').trim());
     } catch {
-        return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, steps: [], slCollision: null };
+        return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, finalAvgPrice: null, steps: [], slCollision: null };
     }
     if (!['LONG', 'SHORT'].includes(direction) || q <= 0n || e <= 0n || anchor <= 0n || pct <= 0n) {
-        return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, steps: [], slCollision: null };
+        return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, finalAvgPrice: null, steps: [], slCollision: null };
     }
 
     const hasRules = Boolean(stepSize && minQty);
@@ -121,7 +121,7 @@ export function simulateDcaSchedule({
             minQ = D.fromString(String(minQty));
             qtyDec = D.decimalsOf(String(stepSize));
         } catch {
-            return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, steps: [], slCollision: null };
+            return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, finalAvgPrice: null, steps: [], slCollision: null };
         }
     }
 
@@ -180,11 +180,16 @@ export function simulateDcaSchedule({
         anchor = triggerP;
     }
 
+    const finalAvgPrice = Number.isInteger(priceDecimals) && priceDecimals >= 0
+        ? D.trimDecimalText(e, priceDecimals)
+        : D.trimDecimalText(e, 4);
+
     return {
         doneCount: done,
         maxCount: cappedMax,
         remainingCount: remaining,
         finalQty: hasRules ? D.format(q, qtyDec) : D.trimDecimalText(q, 6),
+        finalAvgPrice,
         steps,
         slCollision,
     };
