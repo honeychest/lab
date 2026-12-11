@@ -19,12 +19,6 @@ export function candleEntryClientOrderId(seq = 0, now = Date.now()) {
     return `${CANDLE_ENTRY_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
 }
 
-function trimDecimalText(value, decimals) {
-    const raw = D.format(value, decimals);
-    if (!raw.includes('.')) return raw;
-    return raw.replace(/0+$/, '').replace(/\.$/, '');
-}
-
 /**
  * 선택된 캔들의 저가/고가 ± 오프셋 가격을 심볼 tickSize 에 맞춰 계산한다.
  * LONG 은 저가 - offset 내림, SHORT 는 고가 + offset 올림.
@@ -117,7 +111,7 @@ export function buildCandleEntryParams({ symbol, positionSide = 'BOTH', directio
 
     let notionalStr;
     try {
-        notionalStr = trimDecimalText(D.mul(D.fromString(String(price)), D.fromString(String(quantity))), D.SCALE);
+        notionalStr = D.trimDecimalText(D.mul(D.fromString(String(price)), D.fromString(String(quantity))), D.SCALE);
     } catch {
         return { ok: false, reason: '주문 가격·수량을 읽을 수 없습니다' };
     }

@@ -8,14 +8,14 @@
 
     function orderRows(table) {
         return [...table.querySelectorAll('div')].filter((row) => (
-            row.classList.contains(ROW_CLASS) && row.children.length === 13
+            row.classList.contains(ROW_CLASS) && row.children.length >= 4
         ));
     }
 
     function orderPropsOf(row) {
         const key = Object.keys(row).find((name) => name.startsWith('__reactFiber'));
         let fiber = key ? row[key] : null;
-        for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
+        for (let depth = 0; fiber && depth < 10; depth += 1, fiber = fiber.return) {
             if (fiber.memoizedProps?.orderProps) return fiber.memoizedProps.orderProps;
         }
         return null;

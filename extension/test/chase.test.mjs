@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    DEFAULT_CHASE_SETTINGS,
+    STALE_PRICE_MS,
     amendmentTraced,
     chaseParamsOf,
     classifyModifyResponse,
     createModifyIdGenerator,
     formatPrice,
     formatQuantity,
+    isOrderAlreadyGoneError,
+    isPostOnlyRejectError,
+    positionKeyOf,
     sameOrder,
+    splitPositionKey,
     symbolFromPageUrl,
 } from '../src/core/chase.js';
 
@@ -205,4 +211,19 @@ test('수정 이력의 modifyId가 다르면 흔적이 아니다', () => {
 test('빈 배열과 null 수정 이력은 흔적이 아니다', () => {
     assert.equal(amendmentTraced([], 9), false);
     assert.equal(amendmentTraced(null, 9), false);
+});
+
+test('공통 Chase 상수, 포지션 키 분리/조합 및 오류 코드 판별을 검증한다', () => {
+    assert.equal(DEFAULT_CHASE_SETTINGS.minIntervalMs, 1000);
+    assert.equal(DEFAULT_CHASE_SETTINGS.maxPerMinute, 20);
+    assert.equal(STALE_PRICE_MS, 15_000);
+    assert.equal(positionKeyOf('BTCUSDC', 'SHORT'), 'BTCUSDC:SHORT');
+    assert.deepEqual(splitPositionKey('BTCUSDC:SHORT'), { symbol: 'BTCUSDC', positionSide: 'SHORT' });
+    assert.deepEqual(splitPositionKey('__GLOBAL_BTC__:ANY'), { symbol: '__GLOBAL_BTC__', positionSide: 'ANY' });
+    assert.deepEqual(splitPositionKey('ETHUSDT'), { symbol: 'ETHUSDT', positionSide: 'BOTH' });
+    assert.equal(isOrderAlreadyGoneError({ code: -2011 }), true);
+    assert.equal(isOrderAlreadyGoneError({ code: -2013 }), true);
+    assert.equal(isOrderAlreadyGoneError({ code: -5022 }), false);
+    assert.equal(isPostOnlyRejectError({ code: -5022 }), true);
+    assert.equal(isPostOnlyRejectError({ code: -2011 }), false);
 });

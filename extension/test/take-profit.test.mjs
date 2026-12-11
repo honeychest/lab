@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import {
     GLOBAL_ALT_RULE_KEY,
     GLOBAL_BTC_RULE_KEY,
+    autoRuleSchema,
     buildTakeProfitPlan,
     diffManagedTakeProfitOrders,
+    evaluateTakeProfitExceeded,
+    evaluateTakeProfitReturn,
     hasAutoTpQtyChanged,
     isAutoTpOrderUnmodified,
     isGlobalRuleKey,
@@ -434,4 +437,70 @@ test('신규 심볼(모바일 진입 등)은 BTC/ALT 글로벌 공통 규칙으�
     const solOverride = resolveRuleForPosition(rules, { key: 'SOLUSDT:LONG', symbol: 'SOLUSDT', positionSide: 'LONG' });
     assert.equal(solOverride?.ruleKey, 'SOLUSDT:LONG');
     assert.equal(solOverride?.rule.autoTp, false);
+});
+
+test('목표가 초과 판정 및 LAST 복귀 시 일반 지정가/Chase 분기와 GTX timeInForce를 검증한다', () => {
+    // 1. LONG 초과 판정 (목표 50200)
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'LONG', targetPrice: '50200', lastPrice: '50300' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'LONG', targetPrice: '50200', lastPrice: '50199.9', bidPrice: '50200.0' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'LONG', targetPrice: '50200', lastPrice: '50199.9', bidPrice: '50199.8' }).exceeded, false);
+
+    // 2. SHORT 초과 판정 (목표 49800)
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49700' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.1', askPrice: '49800.0' }).exceeded, true);
+    assert.equal(evaluateTakeProfitExceeded({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.1', askPrice: '49800.2' }).exceeded, false);
+
+    // 3. 복귀 평가: 일반 지정가(chaseOnReturn: false) — 테이커 방지를 위해 정확히 안쪽으로 복귀해야 발동
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200', chaseOnReturn: false }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50199.5', bidPrice: '50200.0', chaseOnReturn: false }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50199.5', bidPrice: '50199.4', chaseOnReturn: false }).action, 'TRIGGER_LIMIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800', chaseOnReturn: false }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.5', askPrice: '49800.0', chaseOnReturn: false }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.5', askPrice: '49800.6', chaseOnReturn: false }).action, 'TRIGGER_LIMIT');
+
+    // 4. 복귀 평가: Chase 옵션(chaseOnReturn: true) — 목표가 터치 순간 즉시 Maker Chase 전환
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200.1', chaseOnReturn: true }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200.0', chaseOnReturn: true }).action, 'TRIGGER_CHASE');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49799.9', chaseOnReturn: true }).action, 'WAIT');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.0', chaseOnReturn: true }).action, 'TRIGGER_CHASE');
+
+    // 5. buildTakeProfitPlan timeInForce: GTX 전달 및 미지원 심볼 폴백
+    const gtxPlan = buildTakeProfitPlan({
+        position: { symbol: 'BTCUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.01', entryPrice: '50000' },
+        delta: '200',
+        rules: BTC_RULES,
+        timeInForce: 'GTX',
+        clientOrderId: 'chs-tp-gtx-1',
+    });
+    assert.equal(gtxPlan.ok, true);
+    assert.equal(gtxPlan.params.timeInForce, 'GTX');
+
+    const gtcOnlyRules = { ...BTC_RULES, timeInForce: ['GTC'] };
+    const fallbackPlan = buildTakeProfitPlan({
+        position: { symbol: 'BTCUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.01', entryPrice: '50000' },
+        delta: '200',
+        rules: gtcOnlyRules,
+        timeInForce: 'GTX',
+        clientOrderId: 'chs-tp-gtc-fallback',
+    });
+    assert.equal(fallbackPlan.ok, true);
+    assert.equal(fallbackPlan.params.timeInForce, 'GTC');
+});
+
+test('autoRuleSchema는 글로벌 키·공통 스키마·ALT 기본 오버라이드를 단일 원본으로 제공한다', () => {
+    const schema = autoRuleSchema();
+    assert.equal(schema.GLOBAL_BTC_RULE_KEY, GLOBAL_BTC_RULE_KEY);
+    assert.equal(schema.GLOBAL_ALT_RULE_KEY, GLOBAL_ALT_RULE_KEY);
+    assert.equal(schema.DEFAULT_AUTO_RULE.tpDelta, '200');
+    assert.equal(schema.DEFAULT_AUTO_RULE.tpExceededChase, false);
+    assert.equal(schema.DEFAULT_AUTO_RULE.dcaQtyPct, '100');
+    assert.equal(schema.DEFAULT_AUTO_RULE.dcaMaxCount, '4');
+    assert.equal(schema.DEFAULT_AUTO_RULE.dcaGap, '400');
+    assert.equal(schema.ALT_DEFAULT_OVERRIDES.dcaGap, '1');
+    assert.equal(schema.SHARED_AUTO_KEYS.includes('tpExceededChase'), true);
+    assert.equal(schema.SHARED_AUTO_KEYS.includes('dcaEnabled'), false);
+    assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpUnit, 'PCT');
+    assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpDelta, '1');
 });

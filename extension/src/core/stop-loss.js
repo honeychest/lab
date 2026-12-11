@@ -20,12 +20,6 @@ export function slClientOrderId(seq = 0, now = Date.now()) {
     return `${SL_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
 }
 
-function trimDecimalText(value, decimals) {
-    const raw = D.format(value, decimals);
-    if (!raw.includes('.')) return raw;
-    return raw.replace(/0+$/, '').replace(/\.$/, '');
-}
-
 export function updateBaselineQty({ currentSize, previousSize = null, previousBaseline = null }) {
     let cur;
     try {
@@ -138,7 +132,7 @@ export function buildStopLossOrderParams({ position, quantity, price, rules, cli
 
     let notionalStr;
     try {
-        notionalStr = trimDecimalText(D.mul(D.fromString(price), D.fromString(quantity)), D.SCALE);
+        notionalStr = D.trimDecimalText(D.mul(D.fromString(price), D.fromString(quantity)), D.SCALE);
     } catch {
         return { ok: false, reason: '주문 가격·수량을 읽을 수 없습니다' };
     }

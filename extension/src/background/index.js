@@ -26,12 +26,14 @@ import {
 } from '../core/plan.js';
 import { toSymbolRules, checkPercentPrice } from '../core/filters.js';
 import { decimalsOf } from '../core/decimal.js';
-import { checkMargin } from '../core/margin.js';
+import { availableBalanceForAccount, checkMargin, marginAssetForSymbol } from '../core/margin.js';
+import { autoRuleSchema } from '../core/take-profit.js';
 import { validateExpectedPnlOrders } from '../core/expected-pnl-validation.js';
 import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
+import * as autoDca from './auto-dca.js';
 import * as autoReentry from './auto-reentry.js';
 import * as candleChase from './candle-chase.js';
 
@@ -42,8 +44,10 @@ const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
 const SNAPSHOT_CACHE_TTL_MS = 3_000;
 let positionDisplayCache = { at: 0, value: null };
 let positionDisplayPending = null;
-let autoSnapshotCache = { at: 0, value: null };
+let autoSnapshotCache = { at: 0, cacheKey: '', value: null };
 let autoSnapshotPending = null;
+let autoSnapshotPendingKey = '';
+let snapshotGeneration = 0;
 const candlesCache = new Map();
 const candlesPending = new Map();
 const panelPorts = new Set();
@@ -134,8 +138,12 @@ function notifyPanelsDirty() {
 }
 
 const invalidateSnapshots = () => {
+    snapshotGeneration += 1;
     positionDisplayCache = { at: 0, value: null };
-    autoSnapshotCache = { at: 0, value: null };
+    positionDisplayPending = null;
+    autoSnapshotCache = { at: 0, cacheKey: '', value: null };
+    autoSnapshotPending = null;
+    autoSnapshotPendingKey = '';
     notifyPanelsDirty();
 };
 
@@ -151,13 +159,14 @@ function notifyCandleChaseDirty() {
 
 autoTp.setOnMutated(invalidateSnapshots);
 autoSl.setOnMutated(invalidateSnapshots);
+autoDca.setOnMutated(invalidateSnapshots);
 autoReentry.setOnMutated(invalidateSnapshots);
 candleChase.setOnMutated(() => {
     notifyCandleChaseDirty();
     invalidateSnapshots();
 });
 
-Promise.all([autoTp.ensureReady(), autoSl.ensureReady(), autoReentry.ensureReady()])
+Promise.all([autoTp.ensureReady(), autoSl.ensureReady(), autoDca.ensureReady(), autoReentry.ensureReady()])
     .then(() => {
         candleChase.ensureReady();
         return watchService.syncStreams();
@@ -176,6 +185,7 @@ async function handle(message, sender) {
         await watchService.ensureReady();
         await autoTp.ensureReady();
         await autoSl.ensureReady();
+        await autoDca.ensureReady();
         await autoReentry.ensureReady();
         candleChase.ensureReady();
     } catch (error) {
@@ -183,7 +193,7 @@ async function handle(message, sender) {
     }
     switch (message?.kind) {
         case 'LIMITS':
-            // 경계값의 원본은 core/plan.js 하나뿐이다. 화면이 따로 갖지 않는다.
+            // 경계값·자동규칙 스키마의 원본은 core 모듈이다. 화면이 따로 갖지 않는다.
             return {
                 kind: 'LIMITS',
                 multiplierMin: MULTIPLIER_MIN,
@@ -192,6 +202,7 @@ async function handle(message, sender) {
                 levelMin: LEVEL_MIN,
                 levelMax: LEVEL_MAX,
                 rangeMax: RANGE_MAX,
+                autoSchema: autoRuleSchema(),
             };
         case 'KEY_STATUS':
             return (await hasCredentials()) ? { kind: 'READY' } : { kind: 'NEED_KEY' };
@@ -243,7 +254,7 @@ async function handle(message, sender) {
         case 'WATCH_SETTINGS_SET':
             return { kind: 'WATCH_SETTINGS', settings: await watchService.setSettings(message.settings || {}) };
         case 'AUTO_SNAPSHOT':
-            return autoSnapshot();
+            return autoSnapshot(message);
         case 'AUTO_TP_CONFIG_SET':
             return { kind: 'AUTO_TP_STATUS', status: await autoTp.setConfig(message) };
         case 'AUTO_TP_PLACE':
@@ -252,6 +263,8 @@ async function handle(message, sender) {
             return { kind: 'AUTO_SL_STATUS', status: await autoSl.setConfig(message) };
         case 'AUTO_SL_PLACE':
             return autoSl.executeStopLossNow(message);
+        case 'AUTO_DCA_CONFIG_SET':
+            return { kind: 'AUTO_DCA_STATUS', status: await autoDca.setConfig(message) };
         case 'AUTO_REENTRY_CONFIG_SET':
             return { kind: 'AUTO_REENTRY_STATUS', status: await autoReentry.setConfig(message) };
         case 'CANDLES':
@@ -369,8 +382,17 @@ function recount(plan) {
 }
 
 async function positionMetaOf(symbol, side) {
+    const info = await api.symbolInfo(symbol).catch(() => null);
+    const symbolMarginAsset = marginAssetForSymbol(symbol, info);
     if (!(await hasCredentials())) {
-        return { needKey: true, positionSide: 'BOTH', mode: null, leverage: null, availableBalance: null };
+        return {
+            needKey: true,
+            positionSide: 'BOTH',
+            mode: null,
+            leverage: null,
+            availableBalance: null,
+            marginAsset: symbolMarginAsset,
+        };
     }
     const mode = await api.positionMode();
     const positionSide = mode === 'HEDGE' ? (side === 'LONG' ? 'LONG' : 'SHORT') : 'BOTH';
@@ -386,14 +408,17 @@ async function positionMetaOf(symbol, side) {
     // 지갑 잔고가 아니라 가용 잔고를 쓴다 — 이미 걸어 둔 주문과 포지션이 잡아 둔
     // 증거금이 빠진 값이라, 그걸 써야 이중으로 세지 않는다.
     let availableBalance = null;
+    let marginAsset = symbolMarginAsset;
     try {
         const account = await api.futuresAccount();
-        availableBalance = (account.assets || []).find((a) => a.asset === 'USDT')?.availableBalance ?? null;
+        const resolved = availableBalanceForAccount(account, symbolMarginAsset);
+        availableBalance = resolved.availableBalance;
+        marginAsset = resolved.asset;
     } catch {
         availableBalance = null;
     }
 
-    return { needKey: false, positionSide, mode, leverage, availableBalance };
+    return { needKey: false, positionSide, mode, leverage, availableBalance, marginAsset };
 }
 
 function marginOf(plan, position) {
@@ -428,7 +453,7 @@ async function preview(input) {
     const margin = marginOf(plan, position);
     if (margin.kind === 'INSUFFICIENT') {
         plan.warnings.push(
-            `증거금이 ${margin.shortfall} USDT 모자랍니다 (필요 ${margin.required} / 가용 ${margin.available})`,
+            `증거금이 ${margin.shortfall} ${position.marginAsset} 모자랍니다 (필요 ${margin.required} / 가용 ${margin.available})`,
         );
     }
 
@@ -486,7 +511,7 @@ async function place(planId, digest) {
         return {
             kind: 'INVALID',
             reasons: [
-                `증거금이 부족합니다 — 필요 ${margin.required} USDT / 가용 ${margin.available} USDT ` +
+                `증거금이 부족합니다 — 필요 ${margin.required} ${position.marginAsset} / 가용 ${margin.available} ${position.marginAsset} ` +
                     `(${margin.shortfall} 모자람). 총액을 줄이거나 레버리지를 올리세요`,
             ],
         };
@@ -518,11 +543,13 @@ async function account(symbol) {
         api.openOrders(symbol),
         positionMetaOf(symbol, 'LONG'),
     ]);
-    const usdt = (accountInfo.assets || []).find((a) => a.asset === 'USDT');
+    const targetAsset = position.marginAsset || marginAssetForSymbol(symbol);
+    const assetEntry = (accountInfo.assets || []).find((a) => String(a?.asset || '').toUpperCase() === targetAsset);
     return {
         kind: 'ACCOUNT',
-        availableBalance: usdt?.availableBalance ?? '0',
-        walletBalance: usdt?.walletBalance ?? '0',
+        marginAsset: position.marginAsset || targetAsset,
+        availableBalance: position.availableBalance ?? assetEntry?.availableBalance ?? '0',
+        walletBalance: assetEntry?.walletBalance ?? '0',
         positionMode: position.mode,
         leverage: position.leverage,
         openOrders: (orders || []).map((o) => ({
@@ -581,7 +608,8 @@ async function displayPositions() {
     const now = Date.now();
     if (now - positionDisplayCache.at < POSITION_DISPLAY_CACHE_TTL_MS) return positionDisplayCache.value;
     if (!positionDisplayPending) {
-        positionDisplayPending = api.positionRiskFresh()
+        const gen = snapshotGeneration;
+        const pending = api.positionRiskFresh()
             .then((raw) => {
                 const list = Array.isArray(raw) ? raw : null;
                 const items = list
@@ -593,16 +621,22 @@ async function displayPositions() {
                         symbol: item.symbol,
                     }))
                     : null;
-                positionDisplayCache = { at: Date.now(), value: { raw: list, items } };
-                return positionDisplayCache.value;
+                const result = { raw: list, items };
+                if (gen === snapshotGeneration) {
+                    positionDisplayCache = { at: Date.now(), value: result };
+                }
+                return result;
             })
             .catch(() => {
-                positionDisplayCache = { at: Date.now(), value: null };
+                if (gen === snapshotGeneration) {
+                    positionDisplayCache = { at: Date.now(), value: null };
+                }
                 return null;
             })
             .finally(() => {
-                positionDisplayPending = null;
+                if (positionDisplayPending === pending) positionDisplayPending = null;
             });
+        positionDisplayPending = pending;
     }
     return positionDisplayPending;
 }
@@ -633,36 +667,56 @@ function expectedPnlForOrder(order, positions) {
     }
 }
 
-async function autoSnapshot() {
+async function autoSnapshot(message = {}) {
     if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
-    if (autoSnapshotCache.value && Date.now() - autoSnapshotCache.at < SNAPSHOT_CACHE_TTL_MS) {
+    const extraSymbols = [...new Set(
+        (Array.isArray(message?.symbols) ? message.symbols : [])
+            .filter((s) => typeof s === 'string' && /^[A-Z0-9]{4,20}$/.test(s)),
+    )].sort();
+    const cacheKey = extraSymbols.join(',');
+    if (
+        autoSnapshotCache.value
+        && autoSnapshotCache.cacheKey === cacheKey
+        && Date.now() - autoSnapshotCache.at < SNAPSHOT_CACHE_TTL_MS
+    ) {
         return autoSnapshotCache.value;
     }
-    if (autoSnapshotPending) return autoSnapshotPending;
-    autoSnapshotPending = buildAutoSnapshot()
+    if (autoSnapshotPending && autoSnapshotPendingKey === cacheKey) return autoSnapshotPending;
+    const gen = snapshotGeneration;
+    autoSnapshotPendingKey = cacheKey;
+    const pending = buildAutoSnapshot(extraSymbols)
         .then((value) => {
-            autoSnapshotCache = { at: Date.now(), value };
+            if (gen === snapshotGeneration) {
+                autoSnapshotCache = { at: Date.now(), cacheKey, value };
+            }
             return value;
         })
         .finally(() => {
-            autoSnapshotPending = null;
+            if (autoSnapshotPending === pending) {
+                autoSnapshotPending = null;
+                autoSnapshotPendingKey = '';
+            }
         });
+    autoSnapshotPending = pending;
     return autoSnapshotPending;
 }
 
-async function buildAutoSnapshot() {
+async function buildAutoSnapshot(extraSymbols = []) {
     const [mode, positions] = await Promise.all([
         api.positionMode(),
         displayPositions(),
     ]);
-    const list = positions?.items ?? [];
-    const symbols = [...new Set(list.map((item) => item.symbol))];
+    const hasValidPositions = Array.isArray(positions?.items);
+    const list = hasValidPositions ? positions.items : [];
+    const positionSymbols = new Set(list.map((item) => item.symbol));
+    const symbols = [...new Set([...positionSymbols, ...extraSymbols])];
     const marketEntries = await Promise.all(symbols.map(async (symbol) => {
+        const hasPosition = positionSymbols.has(symbol);
         const [last, mark, info, orders] = await Promise.all([
             api.tickerPrice(symbol).catch(() => null),
-            api.premiumIndex(symbol).catch(() => null),
+            hasPosition ? api.premiumIndex(symbol).catch(() => null) : Promise.resolve(null),
             api.symbolInfo(symbol).catch(() => null),
-            api.openOrders(symbol).catch(() => []),
+            hasPosition ? api.openOrders(symbol).catch(() => []) : Promise.resolve([]),
         ]);
         const lotFilter = info?.filters?.find((f) => f.filterType === 'LOT_SIZE');
         const tickSize = info?.filters?.find((f) => f.filterType === 'PRICE_FILTER')?.tickSize;
@@ -726,14 +780,26 @@ async function buildAutoSnapshot() {
             managedOrders,
         };
     });
-    autoSl.syncSnapshotPositions(enriched);
-    autoReentry.syncSnapshotPositions(enriched);
+    const snapshotPayload = hasValidPositions ? enriched : null;
+    autoTp.syncSnapshotPositions(snapshotPayload);
+    autoSl.syncSnapshotPositions(snapshotPayload);
+    autoDca.syncSnapshotPositions(snapshotPayload);
+    autoReentry.syncSnapshotPositions(snapshotPayload);
     return {
         kind: 'AUTO_SNAPSHOT',
         positionMode: mode,
         positions: enriched,
+        marketMeta: Object.fromEntries([...bySymbol.entries()].map(([sym, meta]) => [sym, {
+            lastPrice: meta.lastPrice ?? null,
+            priceDecimals: meta.priceDecimals ?? null,
+            stepDecimals: meta.stepDecimals ?? null,
+            tickSize: meta.tickSize ?? null,
+            stepSize: meta.stepSize ?? null,
+            minQty: meta.minQty ?? null,
+        }])),
         autoTpStatus: autoTp.status(),
         autoSlStatus: autoSl.status(),
+        autoDcaStatus: autoDca.status(),
         autoReentryStatus: autoReentry.status(),
         fetchedAt: Date.now(),
     };

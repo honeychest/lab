@@ -79,6 +79,7 @@
         autoSelectedKey: 'BTCUSDC:ANY',
         autoRules: {},
         lastAutoValues: {},
+        dcaSimBySymbol: {},
         candleSymbol: 'BTCUSDC',
         candleCustomSymbol: '',
         candleInterval: '1m',
@@ -134,12 +135,13 @@
     let expectedPnlTimer = null;
     let expectedPnlRateTimer = null;
     let expectedPnlSignature = null;
+    let lastExpectedPnlResponse = null;
     const expectedPnlRequestTimes = [];
 
     function expectedPnlTableRows() {
         const table = document.querySelector('[data-testid="openOrdersTableInfo"]');
         if (!table) return [];
-        return [...table.querySelectorAll('[data-chs-symbol]')].filter((row) => row.children.length === 13);
+        return [...table.querySelectorAll('[data-chs-symbol]')].filter((row) => row.children.length >= 4);
     }
 
     function tableCloseOrder(row) {
@@ -150,9 +152,48 @@
             || positionSide === 'BOTH' && row.dataset.chsReduceOnly === 'true';
     }
 
-    function tablePriceMatches(row, expectedPrice = row.dataset.chsPrice) {
+    function cellOrderText(cell) {
+        if (!cell) return '';
+        let text = '';
+        for (const node of cell.childNodes) {
+            if (node.nodeType === 1 && node.classList?.contains('chs-pnl')) continue;
+            text += node.textContent || '';
+        }
+        return text;
+    }
+
+    function priceColumnIndex(table, colCount) {
+        if (!table) return -1;
+        for (const candidate of table.querySelectorAll('div')) {
+            if (candidate.children.length !== colCount || candidate.hasAttribute('data-chs-symbol')) continue;
+            const idx = [...candidate.children].findIndex((c) => /^(Price|가격|주문가격|Order Price)$/i.test((c.textContent || '').trim()));
+            if (idx >= 0) return idx;
+        }
+        return -1;
+    }
+
+    function priceCellOf(row, expectedPrice = row.dataset.chsPrice) {
+        const table = row.closest('[data-testid="openOrdersTableInfo"]');
+        const headerIdx = priceColumnIndex(table, row.children.length);
+        if (headerIdx >= 0 && row.children[headerIdx]) return row.children[headerIdx];
+
         const price = Number(expectedPrice);
-        const text = row.children[4]?.textContent?.match(/-?[\d,]+(?:\.\d+)?/u)?.[0];
+        if (Number.isFinite(price)) {
+            const matched = [...row.children].find((cell) => {
+                const raw = cellOrderText(cell).trim();
+                if (!raw || /[:/]/.test(raw) || /[A-Z]{2,}/.test(raw)) return false;
+                const numText = raw.match(/-?[\d,]+(?:\.\d+)?/u)?.[0];
+                return numText !== undefined && Number(numText.replace(/,/g, '')) === price;
+            });
+            if (matched) return matched;
+        }
+        return row.children[4] || null;
+    }
+
+    function tablePriceMatches(row, expectedPrice = row.dataset.chsPrice, cellOverride = null) {
+        const cell = cellOverride || priceCellOf(row, expectedPrice);
+        const price = Number(expectedPrice);
+        const text = cellOrderText(cell).match(/-?[\d,]+(?:\.\d+)?/u)?.[0];
         return Number.isFinite(price) && text !== undefined && Number(text.replace(/,/g, '')) === price;
     }
 
@@ -185,7 +226,8 @@
         const resultByKey = new Map((response?.orders || []).map((item) => [String(item.requestKey), item]));
         const requestedByKey = new Map(expectedPnlOrders().map((order) => [String(order.requestKey), order]));
         for (const row of expectedPnlTableRows()) {
-            const cell = row.children[4];
+            const cell = priceCellOf(row, row.dataset.chsPrice);
+            if (!cell) continue;
             const key = rowKey(row);
             const result = resultByKey.get(key);
             const requested = requestedByKey.get(key);
@@ -196,8 +238,7 @@
                 && requested.price === row.dataset.chsPrice
                 && requested.origQty === row.dataset.chsOrigQty
                 && requested.executedQty === row.dataset.chsExecutedQty
-                && row.children.length === 13
-                && tablePriceMatches(row, result?.price)
+                && tablePriceMatches(row, result?.price, cell)
                 && result?.price === requested.price;
             if (!validAtInsert || !formatted || !result?.entryPrice) {
                 span?.remove();
@@ -245,10 +286,23 @@
 
     async function updateExpectedPnl() {
         expectedPnlTimer = null;
-        const orders = expectedPnlOrders();
+        const orders = expectedPnlOrders().slice(0, 30);
         if (!orders.length) {
             expectedPnlSignature = '[]';
+            lastExpectedPnlResponse = null;
             applyExpectedPnl({ orders: [] });
+            return;
+        }
+        const signature = JSON.stringify(orders);
+        if (signature === expectedPnlSignature) {
+            if (lastExpectedPnlResponse) {
+                const missingSpan = expectedPnlTableRows().some((row) => {
+                    if (!tableCloseOrder(row) || !tablePriceMatches(row)) return false;
+                    const cell = priceCellOf(row, row.dataset.chsPrice);
+                    return cell && !cell.querySelector(':scope > .chs-pnl');
+                });
+                if (missingSpan) applyExpectedPnl(lastExpectedPnlResponse);
+            }
             return;
         }
         const delay = expectedPnlRateDelay();
@@ -259,17 +313,17 @@
             }, delay);
             return;
         }
-        if (orders.length > 30) orders.length = 30;
-        const signature = JSON.stringify(orders);
-        if (signature === expectedPnlSignature) return;
         expectedPnlSignature = signature;
         expectedPnlRequestTimes.push(Date.now());
         const response = await send({ kind: 'EXPECTED_PNL', orders });
-        if (signature !== JSON.stringify(expectedPnlOrders())) {
+        if (expectedPnlSignature !== JSON.stringify(expectedPnlOrders().slice(0, 30))) {
             scheduleExpectedPnl();
             return;
         }
-        if (response?.kind === 'EXPECTED_PNL') applyExpectedPnl(response);
+        if (response?.kind === 'EXPECTED_PNL') {
+            lastExpectedPnlResponse = response;
+            applyExpectedPnl(response);
+        }
     }
 
     let expectedPnlObserver = null;
@@ -320,6 +374,9 @@
         if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
             state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
         }
+        if (prefs.dcaSimBySymbol && typeof prefs.dcaSimBySymbol === 'object') {
+            state.dcaSimBySymbol = { ...prefs.dcaSimBySymbol };
+        }
         migrateGlobalAutoRules();
         if (typeof prefs.autoSelectedKey === 'string') state.autoSelectedKey = prefs.autoSelectedKey;
         if (typeof prefs.candleSymbol === 'string') state.candleSymbol = prefs.candleSymbol;
@@ -340,6 +397,7 @@
                 pickFromBook: state.pickFromBook,
                 autoRules: state.autoRules,
                 lastAutoValues: state.lastAutoValues,
+                dcaSimBySymbol: state.dcaSimBySymbol,
                 autoSelectedKey: state.autoSelectedKey,
                 candleSymbol: state.candleSymbol,
                 candleCustomSymbol: state.candleCustomSymbol,
@@ -426,7 +484,10 @@
 
     let chaseRequestGeneration = 0;
     let watchPollTimer = null;
+    let autoPollTimer = null;
     let panelPort = null;
+    let panelPortReconnectTimer = null;
+    let autoSnapshotSeq = 0;
     let lastCandleWatchSig = '';
     let candleChaseConfirm = null;
     let chaseView = null;
@@ -516,14 +577,30 @@
             watchPollTimer = null;
         }
 
+        if (activeAutoView()) {
+            if (!autoPollTimer) {
+                autoPollTimer = setInterval(() => {
+                    if (!activeAutoView() || state.autoLoading || state.busy) return;
+                    const focused = shadow.activeElement;
+                    if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'SELECT')) return;
+                    refreshAutoSnapshot({ silent: true, keepMessage: true });
+                }, 3000);
+            }
+        } else if (autoPollTimer) {
+            clearInterval(autoPollTimer);
+            autoPollTimer = null;
+        }
+
         if (activeAutoView() || activeCandleView()) {
             if (!panelPort) {
                 try {
                     panelPort = chrome.runtime.connect({ name: 'chs-panel' });
                     lastCandleWatchSig = '';
                     panelPort.onMessage.addListener((msg) => {
-                        if (msg?.kind === 'AUTO_DIRTY' && activeAutoView()) {
-                            refreshAutoSnapshot({ silent: true, keepMessage: true });
+                        if (msg?.kind === 'AUTO_DIRTY') {
+                            expectedPnlSignature = null;
+                            scheduleExpectedPnl();
+                            if (activeAutoView()) refreshAutoSnapshot({ silent: true, keepMessage: true });
                         } else if (msg?.kind === 'CANDLE_CLOSED') {
                             applyClosedCandleUpdate(msg);
                         } else if (msg?.kind === 'CANDLE_CHASE_DIRTY' && activeCandleView()) {
@@ -533,17 +610,35 @@
                     panelPort.onDisconnect.addListener(() => {
                         panelPort = null;
                         lastCandleWatchSig = '';
+                        if ((activeAutoView() || activeCandleView()) && !panelPortReconnectTimer) {
+                            panelPortReconnectTimer = setTimeout(() => {
+                                panelPortReconnectTimer = null;
+                                updateWatchPolling();
+                            }, 1000);
+                        }
                     });
                 } catch {
                     panelPort = null;
                     lastCandleWatchSig = '';
+                    if (!panelPortReconnectTimer) {
+                        panelPortReconnectTimer = setTimeout(() => {
+                            panelPortReconnectTimer = null;
+                            updateWatchPolling();
+                        }, 1500);
+                    }
                 }
             }
             syncCandleStreamSubscription();
-        } else if (panelPort) {
-            lastCandleWatchSig = '';
-            try { panelPort.disconnect(); } catch {}
-            panelPort = null;
+        } else {
+            if (panelPortReconnectTimer) {
+                clearTimeout(panelPortReconnectTimer);
+                panelPortReconnectTimer = null;
+            }
+            if (panelPort) {
+                lastCandleWatchSig = '';
+                try { panelPort.disconnect(); } catch {}
+                panelPort = null;
+            }
         }
     }
 
@@ -1048,7 +1143,7 @@
         const meta = [];
         if (state.plan?.positionMode) meta.push(state.plan.positionMode === 'HEDGE' ? '양방향' : '단방향');
         if (state.plan?.leverage) meta.push(`${state.plan.leverage}x`);
-        if (state.account) meta.push(`가용 ${money(state.account.availableBalance)} USDT`);
+        if (state.account) meta.push(`가용 ${money(state.account.availableBalance)} ${state.account.marginAsset || 'USDT'}`);
         bar.append(el('span', 'meta', meta.join(' · ')));
 
         const toggle = el('button', 'toggle', state.collapsed ? '펼치기' : '접기');
@@ -1619,6 +1714,90 @@
             quantity: formatScaled18(slice, dec),
             clampedToMin: clampedToMin && !isFull,
             isFull,
+        };
+    }
+
+    /** 남은 물타기 회차별 발동선·예상손실($)·완주시 총수량·손절 충돌을 시뮬레이션한다. */
+    function previewDcaSchedule({
+        currentSize,
+        entryPrice,
+        direction,
+        lastDcaPrice = null,
+        completedCount = 0,
+        maxCount = 4,
+        gap = '400',
+        gapUnit = 'USD',
+        qtyPct = '100',
+        stepSize,
+        minQty,
+        stepDecimals,
+        priceDecimals = 1,
+        slEnabled = false,
+        slLoss = '400',
+    }) {
+        const cappedMax = Math.max(1, Math.min(10, Math.floor(Number(maxCount) || 4)));
+        const done = Math.max(0, Math.min(cappedMax, Math.floor(Number(completedCount) || 0)));
+        const remaining = Math.max(0, cappedMax - done);
+        const dec = Number.isInteger(stepDecimals) && stepDecimals >= 0 ? Math.min(18, stepDecimals) : 3;
+        const pDec = Number.isInteger(priceDecimals) && priceDecimals >= 0 ? Math.min(8, priceDecimals) : 1;
+        const fallbackStep = dec === 0 ? '1' : `0.${'0'.repeat(dec - 1)}1`;
+
+        let q = parseScaled18(currentSize);
+        let e = parseScaled18(entryPrice);
+        let anchor = parseScaled18(lastDcaPrice || entryPrice);
+        const gapVal = parseScaled18(gap);
+        const step = parseScaled18(stepSize || fallbackStep);
+        const minQ = parseScaled18(minQty) ?? step;
+        const pctNum = Number(qtyPct);
+        if (!['LONG', 'SHORT'].includes(direction) || !q || q <= 0n || !e || e <= 0n || !anchor || anchor <= 0n || !gapVal || gapVal <= 0n || !step || step <= 0n || !minQ || !Number.isFinite(pctNum) || pctNum <= 0) {
+            return { doneCount: done, maxCount: cappedMax, remainingCount: remaining, finalQty: null, steps: [], slCollision: null };
+        }
+
+        const scaleOne = 10n ** 18n;
+        const pctBp = BigInt(Math.round(pctNum * 100));
+        const slLimit = slEnabled ? (parseScaled18(slLoss) ?? 0n) : 0n;
+        const steps = [];
+        let slCollision = null;
+
+        for (let i = 0; i < remaining; i += 1) {
+            const delta = gapUnit === 'PCT'
+                ? (anchor * gapVal) / (100n * scaleOne)
+                : gapVal;
+            if (delta <= 0n) break;
+            const triggerP = direction === 'SHORT' ? anchor + delta : anchor - delta;
+            if (triggerP <= 0n) break;
+
+            const diff = direction === 'SHORT' ? triggerP - e : e - triggerP;
+            const lossScaled = diff > 0n ? (diff * q) / scaleOne : 0n;
+            const lossNum = Number(formatScaled18(lossScaled, 2));
+            const lossText = Number.isFinite(lossNum)
+                ? (Math.abs(lossNum - Math.round(lossNum)) < 0.05 ? String(Math.round(lossNum)) : lossNum.toFixed(1))
+                : formatScaled18(lossScaled, 1);
+            const stepNum = done + i + 1;
+
+            if (!slCollision && slLimit > 0n && lossScaled >= slLimit) {
+                slCollision = { stepNum, lossText, slLossText: String(slLoss) };
+            }
+
+            const addQty = (((q * pctBp) / 10000n) / step) * step;
+            const nextTotal = addQty >= minQ && addQty > 0n ? q + addQty : q;
+            const nextAvg = nextTotal > q ? ((e * q) + (triggerP * addQty)) / nextTotal : e;
+            const priceText = formatScaled18(triggerP, pDec).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+
+            steps.push({ stepNum, price: priceText, lossText });
+            if (nextTotal <= q) break;
+            q = nextTotal;
+            e = nextAvg;
+            anchor = triggerP;
+        }
+
+        return {
+            doneCount: done,
+            maxCount: cappedMax,
+            remainingCount: remaining,
+            finalQty: formatScaled18(q, dec),
+            steps,
+            slCollision,
         };
     }
 
@@ -2202,67 +2381,83 @@
         return box;
     }
 
-    const DEFAULT_AUTO_RULE = {
-        tpDelta: '200',
-        tpUnit: 'USD',
-        autoTp: false,
-        slEnabled: false,
-        slLoss: '400',
-        slPct: '10',
-        slBasis: 'MARK',
-        slCooldown: '10',
-        dcaEnabled: false,
-        dcaLoss: '50',
-        dcaOffset: '100',
-        dcaUnit: 'USD',
-        dcaBasis: 'LAST',
-        dcaMaxCount: '1',
-        reentryEnabled: false,
-        reentryOffset: '100',
-        reentryUnit: 'USD',
-        reentryBasis: 'LAST',
-        reentryMaxCount: '3',
-        reentryOnlyBetter: true,
+    // 자동규칙 스키마 초기 부트스트랩값. 초기화 시 background LIMITS.autoSchema(원본: core/take-profit.js)로 동기화한다.
+    let AUTO_SCHEMA = {
+        GLOBAL_BTC_RULE_KEY: '__GLOBAL_BTC__:ANY',
+        GLOBAL_ALT_RULE_KEY: '__GLOBAL_ALT__:ANY',
+        DEFAULT_AUTO_RULE: {
+            tpDelta: '200',
+            tpUnit: 'USD',
+            autoTp: false,
+            tpExceededChase: false,
+            slEnabled: false,
+            slLoss: '400',
+            slPct: '10',
+            slBasis: 'MARK',
+            slCooldown: '10',
+            dcaEnabled: false,
+            dcaGap: '400',
+            dcaGapUnit: 'USD',
+            dcaQtyPct: '100',
+            dcaOffset: '100',
+            dcaUnit: 'USD',
+            dcaBasis: 'LAST',
+            dcaMaxCount: '4',
+            reentryEnabled: false,
+            reentryOffset: '100',
+            reentryUnit: 'USD',
+            reentryBasis: 'LAST',
+            reentryMaxCount: '3',
+            reentryOnlyBetter: true,
+        },
+        AUTO_VALUE_KEYS: [
+            'tpDelta',
+            'tpUnit',
+            'tpExceededChase',
+            'slLoss',
+            'slPct',
+            'slBasis',
+            'slCooldown',
+            'dcaGap',
+            'dcaGapUnit',
+            'dcaQtyPct',
+            'dcaOffset',
+            'dcaUnit',
+            'dcaBasis',
+            'dcaMaxCount',
+            'reentryOffset',
+            'reentryUnit',
+            'reentryBasis',
+            'reentryMaxCount',
+            'reentryOnlyBetter',
+        ],
+        SHARED_AUTO_KEYS: [
+            'autoTp',
+            'tpExceededChase',
+            'slEnabled',
+            'reentryEnabled',
+            'slLoss',
+            'slPct',
+            'slBasis',
+            'slCooldown',
+            'reentryBasis',
+            'reentryMaxCount',
+            'reentryOnlyBetter',
+        ],
+        GROUP_UNIT_KEYS: ['tpDelta', 'tpUnit', 'reentryOffset', 'reentryUnit'],
+        ALT_DEFAULT_OVERRIDES: {
+            tpDelta: '1',
+            tpUnit: 'PCT',
+            dcaGap: '1',
+            dcaGapUnit: 'PCT',
+            dcaOffset: '0.3',
+            dcaUnit: 'PCT',
+            reentryOffset: '0.3',
+            reentryUnit: 'PCT',
+        },
     };
-
-    const AUTO_VALUE_KEYS = [
-        'tpDelta',
-        'tpUnit',
-        'slLoss',
-        'slPct',
-        'slBasis',
-        'slCooldown',
-        'dcaLoss',
-        'dcaOffset',
-        'dcaUnit',
-        'dcaBasis',
-        'dcaMaxCount',
-        'reentryOffset',
-        'reentryUnit',
-        'reentryBasis',
-        'reentryMaxCount',
-        'reentryOnlyBetter',
-    ];
-
-    const GLOBAL_BTC_RULE_KEY = '__GLOBAL_BTC__:ANY';
-    const GLOBAL_ALT_RULE_KEY = '__GLOBAL_ALT__:ANY';
-    const SHARED_AUTO_KEYS = [
-        'autoTp',
-        'slEnabled',
-        'dcaEnabled',
-        'reentryEnabled',
-        'slLoss',
-        'slPct',
-        'slBasis',
-        'slCooldown',
-        'dcaLoss',
-        'dcaBasis',
-        'dcaMaxCount',
-        'reentryBasis',
-        'reentryMaxCount',
-        'reentryOnlyBetter',
-    ];
-    const GROUP_UNIT_KEYS = ['tpDelta', 'tpUnit', 'dcaOffset', 'dcaUnit', 'reentryOffset', 'reentryUnit'];
+    const GLOBAL_BTC_RULE_KEY = AUTO_SCHEMA.GLOBAL_BTC_RULE_KEY;
+    const GLOBAL_ALT_RULE_KEY = AUTO_SCHEMA.GLOBAL_ALT_RULE_KEY;
 
     function isGlobalRuleKey(key) {
         return key === GLOBAL_BTC_RULE_KEY || key === GLOBAL_ALT_RULE_KEY;
@@ -2274,16 +2469,8 @@
     }
 
     function defaultAutoRuleFor(sym) {
-        if (autoGroupForSymbol(sym) === 'BTC') return { ...DEFAULT_AUTO_RULE };
-        return {
-            ...DEFAULT_AUTO_RULE,
-            tpDelta: '1',
-            tpUnit: 'PCT',
-            dcaOffset: '0.3',
-            dcaUnit: 'PCT',
-            reentryOffset: '0.3',
-            reentryUnit: 'PCT',
-        };
+        if (autoGroupForSymbol(sym) === 'BTC') return { ...AUTO_SCHEMA.DEFAULT_AUTO_RULE };
+        return { ...AUTO_SCHEMA.DEFAULT_AUTO_RULE, ...AUTO_SCHEMA.ALT_DEFAULT_OVERRIDES };
     }
 
     function normalizeLastAutoValues(raw) {
@@ -2299,29 +2486,44 @@
     }
 
     function migrateGlobalAutoRules() {
+        let changed = false;
+        for (const gKey of [GLOBAL_BTC_RULE_KEY, GLOBAL_ALT_RULE_KEY]) {
+            if (state.autoRules[gKey]?.dcaEnabled) {
+                state.autoRules[gKey] = { ...state.autoRules[gKey], dcaEnabled: false };
+                changed = true;
+            }
+        }
         const hasGlobalBtc = Boolean(state.autoRules[GLOBAL_BTC_RULE_KEY]);
         const hasGlobalAlt = Boolean(state.autoRules[GLOBAL_ALT_RULE_KEY]);
-        if (hasGlobalBtc && hasGlobalAlt) return;
+        if (hasGlobalBtc && hasGlobalAlt) {
+            if (changed) savePrefs();
+            return;
+        }
 
         const entries = Object.entries(state.autoRules || {}).filter(([k, r]) => !isGlobalRuleKey(k) && r && typeof r === 'object');
-        const activeBtc = entries.find(([k, r]) => autoGroupForSymbol(k.split(':')[0]) === 'BTC' && (r.autoTp || r.slEnabled || r.dcaEnabled || r.reentryEnabled));
-        const activeAny = activeBtc || entries.find(([, r]) => r.autoTp || r.slEnabled || r.dcaEnabled || r.reentryEnabled) || entries[0];
+        const activeBtc = entries.find(([k, r]) => autoGroupForSymbol(k.split(':')[0]) === 'BTC' && (r.autoTp || r.slEnabled || r.reentryEnabled));
+        const activeAny = activeBtc || entries.find(([, r]) => r.autoTp || r.slEnabled || r.reentryEnabled) || entries[0];
         const source = activeAny ? activeAny[1] : null;
-        if (!source) return;
+        if (!source) {
+            if (changed) savePrefs();
+            return;
+        }
 
         const sharedSeed = {};
-        for (const f of SHARED_AUTO_KEYS) {
+        for (const f of AUTO_SCHEMA.SHARED_AUTO_KEYS) {
             if (source[f] !== undefined) sharedSeed[f] = source[f];
         }
         const btcBase = {
             ...defaultAutoRuleFor('BTCUSDC'),
             ...(state.lastAutoValues?.BTC || {}),
             ...sharedSeed,
+            dcaEnabled: false,
         };
         const altBase = {
             ...defaultAutoRuleFor('ETHUSDT'),
             ...(state.lastAutoValues?.ALT || {}),
             ...sharedSeed,
+            dcaEnabled: false,
         };
         if (!hasGlobalBtc) state.autoRules[GLOBAL_BTC_RULE_KEY] = btcBase;
         if (!hasGlobalAlt) state.autoRules[GLOBAL_ALT_RULE_KEY] = altBase;
@@ -2344,13 +2546,14 @@
         const base = {
             ...defaultAutoRuleFor(sym),
             ...(savedGroup && typeof savedGroup === 'object' ? savedGroup : {}),
+            dcaEnabled: false,
         };
         if (state.autoRules[key]) return { ...base, ...state.autoRules[key] };
         if (sym && state.autoRules[`${sym}:ANY`]) {
             return { ...base, ...state.autoRules[`${sym}:ANY`] };
         }
         if (state.autoRules[globalKey]) {
-            return { ...base, ...state.autoRules[globalKey] };
+            return { ...base, ...state.autoRules[globalKey], dcaEnabled: false };
         }
         return base;
     }
@@ -2362,6 +2565,42 @@
         return keys;
     }
 
+    function enabledDcaSymbols() {
+        const bySym = new Map();
+        for (const [key, r] of Object.entries(state.autoRules || {})) {
+            if (isGlobalRuleKey(key) || !r || !r.dcaEnabled) continue;
+            const sym = String(key).split(':')[0];
+            if (!sym) continue;
+            if (!bySym.has(sym) || key === state.autoSelectedKey || key === `${sym}:ANY`) {
+                bySym.set(sym, r);
+            }
+        }
+        return [...bySym.entries()]
+            .map(([sym, r]) => {
+                const isBtc = autoGroupForSymbol(sym) === 'BTC';
+                const gap = String(r.dcaGap ?? (isBtc ? '400' : '1')).trim() || (isBtc ? '400' : '1');
+                const unitSign = (r.dcaGapUnit || (isBtc ? 'USD' : 'PCT')) === 'PCT' ? '%' : '$';
+                const maxCount = Math.max(1, Math.min(10, Math.floor(Number(r.dcaMaxCount) || 4)));
+                return { symbol: sym, gapText: `${gap}${unitSign}`, maxCount };
+            })
+            .sort((a, b) => a.symbol.localeCompare(b.symbol));
+    }
+
+    function extraStandbyKeys(candidates) {
+        const openSymbols = new Set([...candidates.values()].map((pos) => pos.symbol));
+        const keys = [];
+        if (state.symbol && !openSymbols.has(state.symbol)) {
+            keys.push(`${state.symbol}:ANY`);
+        }
+        for (const entry of enabledDcaSymbols()) {
+            const standbyKey = `${entry.symbol}:ANY`;
+            if (!openSymbols.has(entry.symbol) && !keys.includes(standbyKey)) {
+                keys.push(standbyKey);
+            }
+        }
+        return keys;
+    }
+
     function updateRule(key, patch) {
         const next = { ...ruleForKey(key), ...patch };
         state.autoRules[key] = next;
@@ -2369,15 +2608,15 @@
         const [sym] = String(key || '').split(':');
         const group = autoGroupForSymbol(sym);
         const sharedPatch = {};
-        for (const field of SHARED_AUTO_KEYS) {
+        for (const field of AUTO_SCHEMA.SHARED_AUTO_KEYS) {
             if (patch[field] !== undefined) sharedPatch[field] = patch[field];
         }
         const groupUnitPatch = {};
-        for (const field of GROUP_UNIT_KEYS) {
+        for (const field of AUTO_SCHEMA.GROUP_UNIT_KEYS) {
             if (patch[field] !== undefined) groupUnitPatch[field] = patch[field];
         }
         const valuePatch = {};
-        for (const field of AUTO_VALUE_KEYS) {
+        for (const field of AUTO_SCHEMA.AUTO_VALUE_KEYS) {
             if (patch[field] !== undefined) valuePatch[field] = patch[field];
         }
 
@@ -2386,7 +2625,7 @@
             normalized[group] = { ...normalized[group], ...valuePatch };
         }
         const sharedValuePatch = {};
-        for (const field of AUTO_VALUE_KEYS) {
+        for (const field of AUTO_SCHEMA.AUTO_VALUE_KEYS) {
             if (sharedPatch[field] !== undefined) sharedValuePatch[field] = sharedPatch[field];
         }
         if (Object.keys(sharedValuePatch).length > 0) {
@@ -2399,6 +2638,17 @@
             const anyKey = `${sym}:ANY`;
             if (anyKey !== key) {
                 state.autoRules[anyKey] = { ...ruleForKey(anyKey), ...patch };
+            }
+            const dcaPatch = {};
+            for (const field of ['dcaEnabled', 'dcaGap', 'dcaGapUnit', 'dcaQtyPct', 'dcaOffset', 'dcaUnit', 'dcaBasis', 'dcaMaxCount']) {
+                if (patch[field] !== undefined) dcaPatch[field] = patch[field];
+            }
+            if (Object.keys(dcaPatch).length > 0) {
+                for (const existingKey of Object.keys(state.autoRules)) {
+                    if (existingKey !== key && existingKey.startsWith(`${sym}:`)) {
+                        state.autoRules[existingKey] = { ...state.autoRules[existingKey], ...dcaPatch };
+                    }
+                }
             }
         }
 
@@ -2433,57 +2683,67 @@
         return byKey;
     }
 
-    let tpConfigSyncTimer = null;
-    let slConfigSyncTimer = null;
-    let reentryConfigSyncTimer = null;
-
     function syncAutoTpConfig() {
-        clearTimeout(tpConfigSyncTimer);
         return send({
             kind: 'AUTO_TP_CONFIG_SET',
             rules: state.autoRules,
         });
     }
 
-    function scheduleAutoTpConfigSync() {
-        clearTimeout(tpConfigSyncTimer);
-        tpConfigSyncTimer = setTimeout(syncAutoTpConfig, 250);
-    }
-
     function syncAutoSlConfig() {
-        clearTimeout(slConfigSyncTimer);
         return send({
             kind: 'AUTO_SL_CONFIG_SET',
             rules: state.autoRules,
         });
     }
 
-    function scheduleAutoSlConfigSync() {
-        clearTimeout(slConfigSyncTimer);
-        slConfigSyncTimer = setTimeout(syncAutoSlConfig, 250);
+    function syncAutoDcaConfig() {
+        return send({
+            kind: 'AUTO_DCA_CONFIG_SET',
+            rules: state.autoRules,
+        });
     }
 
     function syncAutoReentryConfig() {
-        clearTimeout(reentryConfigSyncTimer);
         return send({
             kind: 'AUTO_REENTRY_CONFIG_SET',
             rules: state.autoRules,
         });
     }
 
-    function scheduleAutoReentryConfigSync() {
-        clearTimeout(reentryConfigSyncTimer);
-        reentryConfigSyncTimer = setTimeout(syncAutoReentryConfig, 250);
+    function simPrefsForSymbol(sym) {
+        const cleanSym = String(sym || '').split(':')[0];
+        const saved = cleanSym ? state.dcaSimBySymbol?.[cleanSym] : null;
+        const fallbackQty = autoGroupForSymbol(cleanSym) === 'BTC' ? '0.025' : '1';
+        return {
+            qty: saved?.qty !== undefined ? String(saved.qty) : fallbackQty,
+            direction: saved?.direction === 'LONG' ? 'LONG' : 'SHORT',
+        };
+    }
+
+    function updateSimPrefs(sym, patch) {
+        const cleanSym = String(sym || '').split(':')[0];
+        if (!cleanSym) return;
+        const prev = simPrefsForSymbol(cleanSym);
+        state.dcaSimBySymbol = {
+            ...(state.dcaSimBySymbol || {}),
+            [cleanSym]: { ...prev, ...patch },
+        };
     }
 
     async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {}) {
         if (!activeAutoView()) return;
+        const seq = ++autoSnapshotSeq;
         if (!silent) {
             state.autoLoading = true;
             renderData();
         }
-        const response = await send({ kind: 'AUTO_SNAPSHOT' });
-        if (!activeAutoView()) return;
+        const symbols = [...new Set([
+            state.symbol,
+            String(state.autoSelectedKey || '').split(':')[0],
+        ].filter((s) => typeof s === 'string' && /^[A-Z0-9]{4,20}$/.test(s)))];
+        const response = await send({ kind: 'AUTO_SNAPSHOT', symbols });
+        if (!activeAutoView() || seq !== autoSnapshotSeq) return;
         state.autoLoading = false;
         if (response.kind === 'NEED_KEY') {
             state.needKey = true;
@@ -2498,17 +2758,29 @@
             const livePositions = response.positions || [];
             if (livePositions.length && !livePositions.some((p) => p.key === state.autoSelectedKey)) {
                 const selectedSym = String(state.autoSelectedKey || '').split(':')[0];
-                const preferred = livePositions.find((p) => p.symbol === state.symbol)
-                    || livePositions.find((p) => p.symbol === selectedSym)
-                    || livePositions.find((p) => p.symbol === 'BTCUSDC')
-                    || livePositions[0];
-                state.autoSelectedKey = preferred.key;
-                savePrefs();
-                autoView?.loadInputsForSelected?.();
+                const candidateMap = new Map(livePositions.map((p) => [p.key, p]));
+                const validStandby = extraStandbyKeys(candidateMap);
+                const liveForSelected = livePositions.find((p) => p.symbol === selectedSym);
+                if (!liveForSelected && validStandby.includes(state.autoSelectedKey)) {
+                    // 다른 포지션 보유 중에도 현재 탭 심볼 또는 활성 대기 심볼 선택은 유지한다.
+                } else {
+                    const preferred = liveForSelected
+                        || livePositions.find((p) => p.symbol === state.symbol)
+                        || livePositions.find((p) => p.symbol === 'BTCUSDC')
+                        || livePositions[0];
+                    state.autoSelectedKey = preferred.key;
+                    savePrefs();
+                    autoView?.loadInputsForSelected?.();
+                }
             } else if (!livePositions.length) {
                 const standby = standbyEntryKeys();
-                if (!standby.includes(state.autoSelectedKey)) {
-                    state.autoSelectedKey = standby[0];
+                const allStandby = [...standby];
+                for (const entry of enabledDcaSymbols()) {
+                    const k = `${entry.symbol}:ANY`;
+                    if (!allStandby.includes(k)) allStandby.push(k);
+                }
+                if (!allStandby.includes(state.autoSelectedKey)) {
+                    state.autoSelectedKey = allStandby[0];
                     savePrefs();
                     autoView?.loadInputsForSelected?.();
                 }
@@ -2588,7 +2860,10 @@
         tpRow.append(presets, tpTargetText);
 
         const tpFoot = el('div', 'auto-card-head');
-        const tpHint = el('span', 'auto-hint', '');
+        const tpExceededChaseLabel = el('label', 'auto-check');
+        const tpExceededChaseCheck = document.createElement('input');
+        tpExceededChaseCheck.type = 'checkbox';
+        tpExceededChaseLabel.append(tpExceededChaseCheck, el('span', null, '초과 복귀 시 Chase 청산'));
         const tpBtn = el('button', 'auto-btn primary', '지금 익절 주문');
         tpBtn.type = 'button';
         tpBtn.addEventListener('click', async () => {
@@ -2602,6 +2877,7 @@
                 key: state.autoSelectedKey,
                 tpDelta: rule.tpDelta,
                 tpUnit: rule.tpUnit || 'USD',
+                tpExceededChase: Boolean(rule.tpExceededChase),
             });
             state.busy = false;
             if (response.kind === 'NEED_KEY') {
@@ -2610,14 +2886,15 @@
             } else {
                 state.message = response.message || '익절 주문 처리에 실패했습니다';
             }
-            if (response.kind === 'TP_PLACED' || response.kind === 'TP_KEPT') {
+            if (response.kind === 'TP_PLACED' || response.kind === 'TP_KEPT' || response.kind === 'TP_EXCEEDED_WAIT') {
                 await refreshAutoSnapshot({ silent: true, keepMessage: true });
             } else {
                 renderData();
             }
         });
-        tpFoot.append(tpHint, tpBtn);
-        tpCard.append(tpHead, tpRow, tpFoot);
+        tpFoot.append(tpExceededChaseLabel, tpBtn);
+        const tpHint = el('div', 'auto-hint', '');
+        tpCard.append(tpHead, tpRow, tpFoot, tpHint);
 
         // 3. 손절 카드
         const slCard = el('div', 'auto-card');
@@ -2698,64 +2975,9 @@
         slFoot.append(slStatusText, slBtn);
         slCard.append(slHead, slGrid, slFoot);
 
-        // 3-1. 손절 전 물 먼저 타기 (Trailing DCA) 카드
-        const dcaCard = el('div', 'auto-card');
-        const dcaHead = el('div', 'auto-card-head');
-        dcaHead.append(el('span', 'auto-title', '2-1) 물 먼저 타기 (손절 전 Peak 꺾임 시)'));
-        const dcaCheckLabel = el('label', 'auto-check');
-        const dcaCheck = document.createElement('input');
-        dcaCheck.type = 'checkbox';
-        dcaCheckLabel.append(dcaCheck, el('span', null, '물타기 ON (수량=손절%)'));
-        dcaHead.append(dcaCheckLabel);
-
-        const dcaGrid = el('div', 'auto-grid-2');
-        const dcaLossInput = document.createElement('input');
-        dcaLossInput.type = 'number';
-        dcaLossInput.step = 'any';
-        dcaLossInput.min = '0';
-
-        const dcaOffsetInput = document.createElement('input');
-        dcaOffsetInput.type = 'number';
-        dcaOffsetInput.step = 'any';
-        dcaOffsetInput.min = '0';
-
-        const dcaUnitSelect = document.createElement('select');
-        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
-            const opt = el('option', null, label);
-            opt.value = val;
-            dcaUnitSelect.append(opt);
-        }
-        const dcaOffsetField = el('label', 'auto-field');
-        dcaOffsetField.append(el('span', 'auto-field-label', '회귀폭'), dcaOffsetInput, dcaUnitSelect);
-
-        const dcaBasisSelect = document.createElement('select');
-        for (const b of ['LAST', 'MARK']) {
-            const opt = el('option', null, b);
-            opt.value = b;
-            dcaBasisSelect.append(opt);
-        }
-
-        const dcaMaxInput = document.createElement('input');
-        dcaMaxInput.type = 'number';
-        dcaMaxInput.step = '1';
-        dcaMaxInput.min = '1';
-        dcaMaxInput.max = '10';
-
-        dcaGrid.append(
-            mkField('시작 손실 ≥', dcaLossInput, '$'),
-            dcaOffsetField,
-            mkField('기준가격', dcaBasisSelect),
-            mkField('최대횟수', dcaMaxInput, '회'),
-        );
-
-        const dcaFoot = el('div', 'auto-card-head');
-        const dcaStatusText = el('span', 'auto-hint', '');
-        dcaFoot.append(dcaStatusText);
-        dcaCard.append(dcaHead, dcaGrid, dcaFoot);
-
         const reentryCard = el('div', 'auto-card');
         const reentryHead = el('div', 'auto-card-head');
-        reentryHead.append(el('span', 'auto-title', '3) 손절 물량 회귀 재진입 (Maker Chase)'));
+        reentryHead.append(el('span', 'auto-title', '4) 손절 물량 회귀 재진입 (Maker Chase)'));
         const reentryCheckLabel = el('label', 'auto-check');
         const reentryCheck = document.createElement('input');
         reentryCheck.type = 'checkbox';
@@ -2804,22 +3026,126 @@
         reentryFoot.append(reentryStatusText, reentryOnlyBetterLabel);
         reentryCard.append(reentryHead, reentryGrid, reentryFoot);
 
+        // 3. 독립 자동 물타기 (Trailing DCA) 카드
+        const dcaCard = el('div', 'auto-card');
+        const dcaHead = el('div', 'auto-card-head');
+        dcaHead.append(el('span', 'auto-title', '3) 자동 물타기 (독립 · Peak 꺾임)'));
+        const dcaCheckLabel = el('label', 'auto-check');
+        const dcaCheck = document.createElement('input');
+        dcaCheck.type = 'checkbox';
+        dcaCheckLabel.append(dcaCheck, el('span', null, '선택 심볼 ON (단독 적용)'));
+        dcaHead.append(dcaCheckLabel);
+
+        const dcaActiveBar = el('div', 'auto-active-bar');
+        dcaActiveBar.hidden = true;
+
+        const dcaSimGrid = el('div', 'auto-grid-2');
+        const dcaSimQtyInput = document.createElement('input');
+        dcaSimQtyInput.type = 'number';
+        dcaSimQtyInput.step = 'any';
+        dcaSimQtyInput.min = '0';
+        const dcaSimUnitSpan = el('span', 'auto-field-unit', 'BTC');
+        const dcaSimQtyField = el('label', 'auto-field');
+        dcaSimQtyField.append(el('span', 'auto-field-label', '가정 수량'), dcaSimQtyInput, dcaSimUnitSpan);
+
+        const dcaSimDirSelect = document.createElement('select');
+        for (const [val, label] of [['SHORT', 'SHORT'], ['LONG', 'LONG']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            dcaSimDirSelect.append(opt);
+        }
+        dcaSimGrid.append(
+            dcaSimQtyField,
+            mkField('가정 방향', dcaSimDirSelect),
+        );
+
+        const dcaTopGrid = el('div', 'auto-grid-2');
+        const dcaGapInput = document.createElement('input');
+        dcaGapInput.type = 'number';
+        dcaGapInput.step = 'any';
+        dcaGapInput.min = '0';
+
+        const dcaGapUnitSelect = document.createElement('select');
+        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            dcaGapUnitSelect.append(opt);
+        }
+        const dcaGapField = el('label', 'auto-field');
+        dcaGapField.append(el('span', 'auto-field-label', '역행 갭'), dcaGapInput, dcaGapUnitSelect);
+
+        const dcaQtyPctInput = document.createElement('input');
+        dcaQtyPctInput.type = 'number';
+        dcaQtyPctInput.step = '10';
+        dcaQtyPctInput.min = '1';
+        dcaQtyPctInput.max = '500';
+
+        dcaTopGrid.append(
+            dcaGapField,
+            mkField('물타기 수량', dcaQtyPctInput, '%'),
+        );
+
+        const dcaSubGrid = el('div', 'auto-grid-3');
+        const dcaOffsetInput = document.createElement('input');
+        dcaOffsetInput.type = 'number';
+        dcaOffsetInput.step = 'any';
+        dcaOffsetInput.min = '0';
+
+        const dcaUnitSelect = document.createElement('select');
+        for (const [val, label] of [['USD', '$'], ['PCT', '%']]) {
+            const opt = el('option', null, label);
+            opt.value = val;
+            dcaUnitSelect.append(opt);
+        }
+        const dcaOffsetField = el('label', 'auto-field');
+        dcaOffsetField.append(el('span', 'auto-field-label', '회귀'), dcaOffsetInput, dcaUnitSelect);
+
+        const dcaBasisSelect = document.createElement('select');
+        for (const b of ['LAST', 'MARK']) {
+            const opt = el('option', null, b);
+            opt.value = b;
+            dcaBasisSelect.append(opt);
+        }
+
+        const dcaMaxInput = document.createElement('input');
+        dcaMaxInput.type = 'number';
+        dcaMaxInput.step = '1';
+        dcaMaxInput.min = '1';
+        dcaMaxInput.max = '10';
+
+        dcaSubGrid.append(
+            dcaOffsetField,
+            mkField('기준', dcaBasisSelect),
+            mkField('최대', dcaMaxInput, '회'),
+        );
+
+        const dcaStatusText = el('div', 'auto-hint', '');
+        const dcaScheduleText = el('div', 'auto-hint', '');
+        const dcaWarnBox = el('div', 'auto-danger-banner', '');
+        dcaWarnBox.hidden = true;
+        dcaCard.append(dcaHead, dcaActiveBar, dcaSimGrid, dcaTopGrid, dcaSubGrid, dcaStatusText, dcaScheduleText, dcaWarnBox);
+
         const footerNote = el('div', 'auto-hint', '');
         rootBox.append(posCard, tpCard, slCard, dcaCard, reentryCard, footerNote);
 
         const loadInputsForSelected = () => {
             const rule = ruleForKey(state.autoSelectedKey);
-            const fallbackUnit = autoGroupForSymbol(state.autoSelectedKey) === 'BTC' ? 'USD' : 'PCT';
-            const fallbackOffset = autoGroupForSymbol(state.autoSelectedKey) === 'BTC' ? '100' : '0.3';
+            const isBtc = autoGroupForSymbol(state.autoSelectedKey) === 'BTC';
+            const fallbackUnit = isBtc ? 'USD' : 'PCT';
+            const fallbackGap = isBtc ? '400' : '1';
+            const fallbackOffset = isBtc ? '100' : '0.3';
             autoTpCheck.checked = Boolean(rule.autoTp);
+            tpExceededChaseCheck.checked = Boolean(rule.tpExceededChase);
             tpUnitSelect.value = rule.tpUnit || 'USD';
             tpDeltaInput.value = rule.tpDelta;
             dcaCheck.checked = Boolean(rule.dcaEnabled);
-            dcaLossInput.value = rule.dcaLoss ?? '50';
+            dcaGapInput.value = rule.dcaGap ?? fallbackGap;
+            dcaGapUnitSelect.value = rule.dcaGapUnit || fallbackUnit;
+            dcaQtyPctInput.value = rule.dcaQtyPct ?? '100';
             dcaUnitSelect.value = rule.dcaUnit || fallbackUnit;
             dcaOffsetInput.value = rule.dcaOffset ?? fallbackOffset;
             dcaBasisSelect.value = rule.dcaBasis || 'LAST';
-            dcaMaxInput.value = rule.dcaMaxCount ?? '1';
+            dcaMaxInput.value = rule.dcaMaxCount ?? '4';
             reentryCheck.checked = Boolean(rule.reentryEnabled);
             reentryUnitSelect.value = rule.reentryUnit || fallbackUnit;
             reentryOffsetInput.value = rule.reentryOffset ?? fallbackOffset;
@@ -2831,6 +3157,55 @@
             slPctInput.value = rule.slPct;
             slBasisSelect.value = rule.slBasis;
             slCooldownInput.value = rule.slCooldown;
+            const simPref = simPrefsForSymbol(state.autoSelectedKey);
+            dcaSimQtyInput.value = simPref.qty;
+            dcaSimDirSelect.value = simPref.direction;
+        };
+
+        const bindDeferredNumberInput = (
+            input,
+            field,
+            { allowZero = false, min = null, max = null, integer = false, label = field, syncers = [] } = {},
+        ) => {
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    input.blur();
+                } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    const saved = ruleForKey(state.autoSelectedKey)[field];
+                    input.value = saved !== undefined ? String(saved) : '';
+                    input.blur();
+                    syncAutoView();
+                }
+            });
+            input.addEventListener('input', () => {
+                // 타이핑 중간 숫자('100'->'2'->'200')가 감시에 반영되지 않도록 미리보기만 갱신한다.
+                syncAutoView();
+            });
+            input.addEventListener('change', () => {
+                const raw = String(input.value ?? '').trim();
+                const prev = ruleForKey(state.autoSelectedKey)[field];
+                const num = Number(raw);
+                const validValue = allowZero
+                    ? (raw !== '' && Number.isFinite(num) && num >= 0)
+                    : (raw !== '' && Number.isFinite(num) && num > 0);
+                const withinBounds = (min === null || num >= min) && (max === null || num <= max);
+                if (!validValue || !withinBounds) {
+                    input.value = prev !== undefined ? String(prev) : '';
+                    state.message = allowZero
+                        ? `${label} 입력값이 올바르지 않아 이전 값(${input.value})으로 복원했습니다`
+                        : `${label}은(는) 0보다 큰 유효한 숫자여야 해 이전 값(${input.value})으로 복원했습니다`;
+                    syncAutoView();
+                    renderData();
+                    return;
+                }
+                const normalized = integer ? String(Math.floor(num)) : raw;
+                input.value = normalized;
+                updateRule(state.autoSelectedKey, { [field]: normalized });
+                syncAutoView();
+                for (const fn of syncers) fn();
+            });
         };
 
         posSelect.addEventListener('change', () => {
@@ -2838,6 +3213,10 @@
             savePrefs();
             loadInputsForSelected();
             syncAutoView();
+            const nextSym = String(state.autoSelectedKey || '').split(':')[0];
+            if (nextSym && !state.autoSnapshot?.marketMeta?.[nextSym]) {
+                refreshAutoSnapshot({ silent: true, keepMessage: true });
+            }
         });
         autoTpCheck.addEventListener('change', async () => {
             updateRule(state.autoSelectedKey, { autoTp: autoTpCheck.checked });
@@ -2848,99 +3227,128 @@
                 setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
             }
         });
-        tpDeltaInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { tpDelta: tpDeltaInput.value });
-            scheduleAutoTpConfigSync();
-            syncAutoView();
-        });
-        tpDeltaInput.addEventListener('change', () => {
-            syncAutoTpConfig();
+        bindDeferredNumberInput(tpDeltaInput, 'tpDelta', {
+            allowZero: false,
+            label: '익절 목표가 폭',
+            syncers: [syncAutoTpConfig],
         });
         tpUnitSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { tpUnit: tpUnitSelect.value });
             syncAutoTpConfig();
             syncAutoView();
         });
+        tpExceededChaseCheck.addEventListener('change', async () => {
+            updateRule(state.autoSelectedKey, { tpExceededChase: tpExceededChaseCheck.checked });
+            syncAutoView();
+            await syncAutoTpConfig();
+        });
         slWatchCheck.addEventListener('change', async () => {
             updateRule(state.autoSelectedKey, { slEnabled: slWatchCheck.checked });
             syncAutoView();
             await syncAutoSlConfig();
+            await syncAutoDcaConfig();
             await syncAutoReentryConfig();
             if (slWatchCheck.checked) {
                 state.message = 'PnL 분할 손절 감시(웹소켓)를 켰습니다';
                 setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
             }
         });
-        slLossInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { slLoss: slLossInput.value });
-            scheduleAutoSlConfigSync();
-            scheduleAutoReentryConfigSync();
-            syncAutoView();
+        bindDeferredNumberInput(slLossInput, 'slLoss', {
+            allowZero: false,
+            label: '손절 손실금액',
+            syncers: [syncAutoSlConfig, syncAutoDcaConfig, syncAutoReentryConfig],
         });
-        slLossInput.addEventListener('change', () => {
-            syncAutoSlConfig();
-            syncAutoReentryConfig();
-        });
-        slPctInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { slPct: slPctInput.value });
-            scheduleAutoSlConfigSync();
-            scheduleAutoReentryConfigSync();
-            syncAutoView();
-        });
-        slPctInput.addEventListener('change', () => {
-            syncAutoSlConfig();
-            syncAutoReentryConfig();
+        bindDeferredNumberInput(slPctInput, 'slPct', {
+            allowZero: false,
+            min: 1,
+            max: 100,
+            label: '손절 1회 청산 비율',
+            syncers: [syncAutoSlConfig, syncAutoReentryConfig],
         });
         slBasisSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { slBasis: slBasisSelect.value });
             syncAutoSlConfig();
             syncAutoView();
         });
-        slCooldownInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { slCooldown: slCooldownInput.value });
-            scheduleAutoSlConfigSync();
-            syncAutoView();
+        bindDeferredNumberInput(slCooldownInput, 'slCooldown', {
+            allowZero: true,
+            integer: true,
+            min: 0,
+            max: 3600,
+            label: '손절 쿨다운',
+            syncers: [syncAutoSlConfig],
         });
-        slCooldownInput.addEventListener('change', () => syncAutoSlConfig());
         dcaCheck.addEventListener('change', async () => {
             updateRule(state.autoSelectedKey, { dcaEnabled: dcaCheck.checked });
             syncAutoView();
-            await syncAutoReentryConfig();
+            await syncAutoDcaConfig();
             if (dcaCheck.checked) {
-                state.message = Number(ruleForKey(state.autoSelectedKey).slPct) >= 100
-                    ? '손절 100% 설정에서는 물 먼저 타기가 비활성화됩니다'
-                    : '물 먼저 타기(Peak 꺾임 추격) 감시를 켰습니다';
+                const sym = String(state.autoSelectedKey || '').split(':')[0];
+                state.message = `${sym} 단독 자동 물타기(Peak 꺾임 추격) 감시를 켰습니다`;
                 setTimeout(() => refreshAutoSnapshot({ silent: true, keepMessage: true }), 800);
             }
         });
-        dcaLossInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { dcaLoss: dcaLossInput.value });
-            scheduleAutoReentryConfigSync();
+        bindDeferredNumberInput(dcaGapInput, 'dcaGap', {
+            allowZero: false,
+            label: '물타기 역행 갭',
+            syncers: [syncAutoDcaConfig],
+        });
+        dcaSimQtyInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                dcaSimQtyInput.blur();
+            }
+        });
+        dcaSimQtyInput.addEventListener('input', () => {
+            updateSimPrefs(state.autoSelectedKey, { qty: dcaSimQtyInput.value });
             syncAutoView();
         });
-        dcaLossInput.addEventListener('change', () => syncAutoReentryConfig());
-        dcaOffsetInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { dcaOffset: dcaOffsetInput.value });
-            scheduleAutoReentryConfigSync();
+        dcaSimQtyInput.addEventListener('change', () => {
+            updateSimPrefs(state.autoSelectedKey, { qty: String(dcaSimQtyInput.value ?? '').trim() });
+            savePrefs();
             syncAutoView();
         });
-        dcaOffsetInput.addEventListener('change', () => syncAutoReentryConfig());
+        dcaSimDirSelect.addEventListener('change', () => {
+            updateSimPrefs(state.autoSelectedKey, { direction: dcaSimDirSelect.value });
+            savePrefs();
+            syncAutoView();
+        });
+        dcaGapUnitSelect.addEventListener('change', () => {
+            updateRule(state.autoSelectedKey, { dcaGapUnit: dcaGapUnitSelect.value });
+            syncAutoDcaConfig();
+            syncAutoView();
+        });
+        bindDeferredNumberInput(dcaQtyPctInput, 'dcaQtyPct', {
+            allowZero: false,
+            min: 1,
+            max: 500,
+            label: '물타기 수량 비율',
+            syncers: [syncAutoDcaConfig],
+        });
+        bindDeferredNumberInput(dcaOffsetInput, 'dcaOffset', {
+            allowZero: true,
+            min: 0,
+            label: '물타기 회귀폭',
+            syncers: [syncAutoDcaConfig],
+        });
         dcaUnitSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { dcaUnit: dcaUnitSelect.value });
-            syncAutoReentryConfig();
+            syncAutoDcaConfig();
             syncAutoView();
         });
         dcaBasisSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { dcaBasis: dcaBasisSelect.value });
-            syncAutoReentryConfig();
+            syncAutoDcaConfig();
             syncAutoView();
         });
-        dcaMaxInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { dcaMaxCount: dcaMaxInput.value });
-            scheduleAutoReentryConfigSync();
-            syncAutoView();
+        bindDeferredNumberInput(dcaMaxInput, 'dcaMaxCount', {
+            allowZero: false,
+            integer: true,
+            min: 1,
+            max: 10,
+            label: '물타기 최대횟수',
+            syncers: [syncAutoDcaConfig],
         });
-        dcaMaxInput.addEventListener('change', () => syncAutoReentryConfig());
         reentryCheck.addEventListener('change', async () => {
             updateRule(state.autoSelectedKey, { reentryEnabled: reentryCheck.checked });
             syncAutoView();
@@ -2957,12 +3365,12 @@
             syncAutoView();
             await syncAutoReentryConfig();
         });
-        reentryOffsetInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { reentryOffset: reentryOffsetInput.value });
-            scheduleAutoReentryConfigSync();
-            syncAutoView();
+        bindDeferredNumberInput(reentryOffsetInput, 'reentryOffset', {
+            allowZero: true,
+            min: 0,
+            label: '재진입 회귀폭',
+            syncers: [syncAutoReentryConfig],
         });
-        reentryOffsetInput.addEventListener('change', () => syncAutoReentryConfig());
         reentryUnitSelect.addEventListener('change', () => {
             updateRule(state.autoSelectedKey, { reentryUnit: reentryUnitSelect.value });
             syncAutoReentryConfig();
@@ -2973,16 +3381,34 @@
             syncAutoReentryConfig();
             syncAutoView();
         });
-        reentryMaxInput.addEventListener('input', () => {
-            updateRule(state.autoSelectedKey, { reentryMaxCount: reentryMaxInput.value });
-            scheduleAutoReentryConfigSync();
-            syncAutoView();
+        bindDeferredNumberInput(reentryMaxInput, 'reentryMaxCount', {
+            allowZero: false,
+            integer: true,
+            min: 1,
+            max: 20,
+            label: '재진입 최대횟수',
+            syncers: [syncAutoReentryConfig],
         });
-        reentryMaxInput.addEventListener('change', () => syncAutoReentryConfig());
+
+        const readDraftNumbers = () => ({
+            tpDelta: tpDeltaInput.value,
+            slLoss: slLossInput.value,
+            slPct: slPctInput.value,
+            slCooldown: slCooldownInput.value,
+            dcaGap: dcaGapInput.value,
+            dcaQtyPct: dcaQtyPctInput.value,
+            dcaOffset: dcaOffsetInput.value,
+            dcaMaxCount: dcaMaxInput.value,
+            dcaSimQty: dcaSimQtyInput.value,
+            dcaSimDirection: dcaSimDirSelect.value,
+            reentryOffset: reentryOffsetInput.value,
+            reentryMaxCount: reentryMaxInput.value,
+        });
 
         loadInputsForSelected();
         autoView = {
             loadInputsForSelected,
+            readDraftNumbers,
             root: rootBox,
             posSelect,
             dirBadge,
@@ -2997,7 +3423,14 @@
             tpBtn,
             slStatusText,
             slBtn,
+            dcaActiveBar,
+            dcaSimGrid,
+            dcaSimQtyInput,
+            dcaSimUnitSpan,
+            dcaSimDirSelect,
             dcaStatusText,
+            dcaScheduleText,
+            dcaWarnBox,
             reentryStatusText,
             footerNote,
         };
@@ -3008,10 +3441,15 @@
         if (!autoView) return;
         const candidates = autoKeyCandidates();
         const prevValue = state.autoSelectedKey;
+        const activeDcaList = enabledDcaSymbols();
         autoView.posSelect.textContent = '';
         let activeRuleCount = 0;
         if (candidates.size === 0) {
-            const standby = standbyEntryKeys();
+            const standby = [...standbyEntryKeys()];
+            for (const entry of activeDcaList) {
+                const k = `${entry.symbol}:ANY`;
+                if (!standby.includes(k)) standby.push(k);
+            }
             if (!standby.includes(state.autoSelectedKey)) state.autoSelectedKey = standby[0];
             autoView.posSelect.disabled = false;
             for (const key of standby) {
@@ -3019,8 +3457,8 @@
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
-                if (rule.dcaEnabled && Number(rule.slPct) < 100) flags.push('DCA');
                 if (rule.reentryEnabled && Number(rule.slPct) < 100) flags.push('RE');
+                if (rule.dcaEnabled) flags.push('DCA');
                 if (flags.length) activeRuleCount += 1;
                 const sym = key.split(':')[0];
                 const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
@@ -3031,26 +3469,53 @@
             }
         } else {
             autoView.posSelect.disabled = false;
+            const extraStandby = extraStandbyKeys(candidates);
+            const allSelectableKeys = [...candidates.keys(), ...extraStandby];
+            if (!allSelectableKeys.includes(state.autoSelectedKey)) {
+                state.autoSelectedKey = allSelectableKeys[0];
+            }
             for (const [key, pos] of candidates.entries()) {
                 const rule = ruleForKey(key);
                 const flags = [];
                 if (rule.autoTp) flags.push('TP');
                 if (rule.slEnabled) flags.push('SL');
-                if (rule.dcaEnabled && Number(rule.slPct) < 100) flags.push('DCA');
                 if (rule.reentryEnabled && Number(rule.slPct) < 100) flags.push('RE');
+                if (rule.dcaEnabled) flags.push('DCA');
                 if (flags.length) activeRuleCount += 1;
                 const [sym, pSide] = key.split(':');
                 const sideText = pSide === 'BOTH' ? '' : ` ${pSide}`;
                 const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
                 const opt = el('option', pos.direction === 'LONG' ? 'long' : 'short', `${sym}${sideText} · ${formatQuantity(pos.sizeAbs)}${flagLabel}`);
                 opt.value = key;
-                if (key === prevValue) opt.selected = true;
+                if (key === state.autoSelectedKey) opt.selected = true;
+                autoView.posSelect.append(opt);
+            }
+            for (const key of extraStandby) {
+                const rule = ruleForKey(key);
+                const flags = [];
+                if (rule.autoTp) flags.push('TP');
+                if (rule.slEnabled) flags.push('SL');
+                if (rule.reentryEnabled && Number(rule.slPct) < 100) flags.push('RE');
+                if (rule.dcaEnabled) flags.push('DCA');
+                if (flags.length) activeRuleCount += 1;
+                const sym = key.split(':')[0];
+                const flagLabel = flags.length ? ` [${flags.join('/')}:ON]` : '';
+                const opt = el('option', null, `신규진입 대기 · ${sym} (롱/숏)${flagLabel}`);
+                opt.value = key;
+                if (key === state.autoSelectedKey) opt.selected = true;
                 autoView.posSelect.append(opt);
             }
         }
 
+        if (state.autoSelectedKey !== prevValue) {
+            autoView.loadInputsForSelected?.();
+        }
         const activePos = candidates.get(state.autoSelectedKey) || null;
-        const rule = ruleForKey(state.autoSelectedKey);
+        const committedRule = ruleForKey(state.autoSelectedKey);
+        const rule = {
+            ...committedRule,
+            ...(autoView.readDraftNumbers?.() || {}),
+        };
         autoView.posSelect.className = activePos
             ? `auto-select wide ${activePos.direction === 'LONG' ? 'long' : 'short'}`
             : 'auto-select wide';
@@ -3150,7 +3615,23 @@
             } else {
                 autoView.ordersList.hidden = true;
             }
-            autoView.tpHint.textContent = '';
+            const tpStatus = state.autoSnapshot?.autoTpStatus;
+            const tpChase = tpStatus?.activeChaseOrders?.[activePos.key];
+            const tpWait = tpStatus?.exceededWaits?.[activePos.key];
+            if (tpChase) {
+                setRichText(autoView.tpHint, `익절 Chase 중: ${tpChase.origQty} @ ${tpChase.price}`);
+                autoView.tpHint.hidden = false;
+            } else if (tpWait) {
+                const modeLabel = tpWait.chaseOnReturn ? 'Chase 청산' : '지정가 복귀';
+                setRichText(
+                    autoView.tpHint,
+                    `목표가(${tpWait.targetPrice}) 초과 대기중 · LAST ${tpWait.lastPrice || '-'} → 복귀 시 ${modeLabel}`,
+                );
+                autoView.tpHint.hidden = false;
+            } else {
+                autoView.tpHint.textContent = '';
+                autoView.tpHint.hidden = true;
+            }
         } else {
             autoView.tpOpLabel.textContent = '진입가 ±';
             autoView.tpBtn.disabled = true;
@@ -3164,6 +3645,7 @@
             autoView.pnlVal.className = 'auto-metric-val';
             autoView.tpTargetText.textContent = '목표가: 포지션 없음';
             autoView.tpHint.textContent = '포지션 진입 시 자동 계산됩니다';
+            autoView.tpHint.hidden = false;
             setRichText(autoView.slStatusText, `대기 규칙: 손실 ≥ ${rule.slLoss || 0}$ 시 ${rule.slPct}% (${rule.slBasis})`);
             autoView.ordersList.textContent = '';
             autoView.ordersList.hidden = true;
@@ -3175,53 +3657,238 @@
                 ? '단방향(One-Way)'
                 : '-';
         const tpStatus = state.autoSnapshot?.autoTpStatus;
+        const dcaStatus = state.autoSnapshot?.autoDcaStatus;
         const reentryStatus = state.autoSnapshot?.autoReentryStatus;
         const fullSlMode = Number(rule.slPct) >= 100;
         const doneKey = activePos ? activePos.key : state.autoSelectedKey;
 
-        // 2-1) 물 먼저 타기 상태 표시
-        const dcaUnitSign = (rule.dcaUnit || 'USD') === 'PCT' ? '%' : '$';
-        const dcaDoneCount = Number(reentryStatus?.dcaStates?.[doneKey]?.count || 0);
-        const dcaMaxCount = Number(rule.dcaMaxCount || 1);
-        const activeDca = activePos ? reentryStatus?.activeDcaOrders?.[activePos.key] : null;
-        const dcaDiag = activePos ? reentryStatus?.dcaDiag?.[activePos.key] : null;
-        if (fullSlMode) {
-            setRichText(autoView.dcaStatusText, '100% 전량 손절 설정으로 비활성 (손절 기준 시 전량 정리)');
-        } else if (activeDca) {
-            setRichText(
-                autoView.dcaStatusText,
-                `물 먼저 타기 Chase 중: ${activeDca.origQty} @ ${activeDca.price} (Peak ${activeDca.peakPrice || '-'})`,
-            );
-        } else if (activePos && rule.dcaEnabled) {
-            if (rule.slEnabled && Number(rule.dcaLoss) >= Number(rule.slLoss)) {
-                setRichText(autoView.dcaStatusText, `주의: 시작 손실(${rule.dcaLoss}$)이 손절(${rule.slLoss}$) 이상이라 손절이 우선 실행됩니다`);
-            } else if (dcaDiag?.action === 'ARMED' || dcaDiag?.action === 'BLOCKED_ENTRY_PRICE' || dcaDiag?.action === 'BLOCKED_LAST_DCA') {
-                const dirOp = activePos.direction === 'SHORT' ? '≤' : '≥';
-                const targetPart = dcaDiag.triggerPrice ? ` → 발동 ${dirOp} ${dcaDiag.triggerPrice}` : '';
-                const pricePart = dcaDiag.refPrice ? ` (현재 ${dcaDiag.basis} ${dcaDiag.refPrice})` : '';
-                const reasonPart = dcaDiag.reason ? ` · ${dcaDiag.reason}` : '';
-                setRichText(
-                    autoView.dcaStatusText,
-                    `Peak ${dcaDiag.peakPrice || '-'}${targetPart}${pricePart}${reasonPart} (${dcaDoneCount}/${dcaMaxCount}회)`,
-                );
-            } else {
-                const hint = dcaDiag?.reason ? ` · ${dcaDiag.reason}` : '';
-                setRichText(
-                    autoView.dcaStatusText,
-                    `손실 ≥ ${rule.dcaLoss || 0}$ 시 Peak ± ${rule.dcaOffset || 0}${dcaUnitSign} (비율 ${rule.slPct}%${hint} · ${dcaDoneCount}/${dcaMaxCount}회)`,
-                );
+        // 3) 독립 자동 물타기 활성 목록 바 + 상태·예상선·손절 충돌 배너
+        autoView.dcaActiveBar.textContent = '';
+        if (activeDcaList.length > 0) {
+            autoView.dcaActiveBar.hidden = false;
+            autoView.dcaActiveBar.append(el('span', 'auto-active-label', '현재 ON:'));
+            const selectedSym = String(state.autoSelectedKey || '').split(':')[0];
+            for (const item of activeDcaList) {
+                const chip = el('span', `auto-active-chip${item.symbol === selectedSym ? ' current' : ''}`);
+                const jumpBtn = el('button', 'auto-active-chip-jump', `${item.symbol} (${item.gapText}/${item.maxCount}회)`);
+                jumpBtn.type = 'button';
+                jumpBtn.addEventListener('click', () => {
+                    const liveMatch = [...candidates.values()].find((p) => p.symbol === item.symbol);
+                    state.autoSelectedKey = liveMatch ? liveMatch.key : `${item.symbol}:ANY`;
+                    savePrefs();
+                    autoView?.loadInputsForSelected?.();
+                    syncAutoView();
+                    if (!state.autoSnapshot?.marketMeta?.[item.symbol]) {
+                        refreshAutoSnapshot({ silent: true, keepMessage: true });
+                    }
+                });
+                const offBtn = el('button', 'auto-active-chip-off', 'x');
+                offBtn.type = 'button';
+                offBtn.title = `${item.symbol} 자동 물타기 끄기`;
+                offBtn.addEventListener('click', async () => {
+                    for (const k of Object.keys(state.autoRules)) {
+                        if (!isGlobalRuleKey(k) && k.split(':')[0] === item.symbol && state.autoRules[k]) {
+                            state.autoRules[k] = { ...state.autoRules[k], dcaEnabled: false };
+                        }
+                    }
+                    state.autoRules[`${item.symbol}:ANY`] = {
+                        ...ruleForKey(`${item.symbol}:ANY`),
+                        dcaEnabled: false,
+                    };
+                    savePrefs();
+                    autoView?.loadInputsForSelected?.();
+                    syncAutoView();
+                    await syncAutoDcaConfig();
+                    state.message = `${item.symbol} 자동 물타기를 껐습니다`;
+                    renderData();
+                });
+                chip.append(jumpBtn, offBtn);
+                autoView.dcaActiveBar.append(chip);
             }
+            const clearBtn = el('button', 'auto-active-clear', '전체 끄기');
+            clearBtn.type = 'button';
+            clearBtn.addEventListener('click', async () => {
+                for (const k of Object.keys(state.autoRules)) {
+                    if (!isGlobalRuleKey(k) && state.autoRules[k]) {
+                        state.autoRules[k] = { ...state.autoRules[k], dcaEnabled: false };
+                    }
+                }
+                savePrefs();
+                autoView?.loadInputsForSelected?.();
+                syncAutoView();
+                await syncAutoDcaConfig();
+                state.message = '모든 심볼 자동 물타기를 껐습니다';
+                renderData();
+            });
+            autoView.dcaActiveBar.append(clearBtn);
         } else {
-            setRichText(
-                autoView.dcaStatusText,
-                `대기 규칙: 손실 ≥ ${rule.dcaLoss || 0}$ 시 Peak ± ${rule.dcaOffset || 0}${dcaUnitSign} · 수량 ${rule.slPct}% (최대 ${dcaMaxCount}회)`,
-            );
+            autoView.dcaActiveBar.hidden = true;
         }
 
-        // 3) 손절 물량 회귀 재진입 상태 표시
+        const isBtcSelected = autoGroupForSymbol(doneKey.split(':')[0]) === 'BTC';
+        const dcaGap = rule.dcaGap ?? (isBtcSelected ? '400' : '1');
+        const dcaGapUnit = rule.dcaGapUnit || (isBtcSelected ? 'USD' : 'PCT');
+        const dcaGapSign = dcaGapUnit === 'PCT' ? '%' : '$';
+        const dcaUnitSign = (rule.dcaUnit || (isBtcSelected ? 'USD' : 'PCT')) === 'PCT' ? '%' : '$';
+        const dcaState = dcaStatus?.states?.[doneKey] || null;
+        const dcaDoneCount = Number(dcaState?.count || 0);
+        const dcaMaxCount = Math.max(1, Math.min(10, Math.floor(Number(rule.dcaMaxCount) || 4)));
+        const dcaQtyPct = rule.dcaQtyPct ?? '100';
+        const activeDca = activePos ? dcaStatus?.activeOrders?.[activePos.key] : null;
+        const dcaDiag = activePos ? dcaStatus?.diag?.[activePos.key] : null;
+        const renderDcaSchedulePreview = (sim, { showAssumeTag = false, hasRealPrice = true } = {}) => {
+            if (!sim?.steps?.length) {
+                autoView.dcaScheduleText.hidden = true;
+                autoView.dcaScheduleText.textContent = '';
+                autoView.dcaWarnBox.hidden = true;
+                autoView.dcaWarnBox.textContent = '';
+                return;
+            }
+            const prefix = showAssumeTag ? '예상선(가정): ' : '예상선: ';
+            const formatStep = (s) => (hasRealPrice ? `${s.price}(-${s.lossText}$)` : `${s.stepNum}차(-${s.lossText}$)`);
+            autoView.dcaScheduleText.hidden = false;
+            autoView.dcaScheduleText.className = 'auto-hint';
+            if (sim.slCollision) {
+                const cutIdx = sim.steps.findIndex((s) => s.stepNum >= sim.slCollision.stepNum);
+                const reachable = cutIdx > 0 ? sim.steps.slice(0, cutIdx) : [];
+                const blocked = cutIdx >= 0 ? sim.steps.slice(cutIdx) : [];
+                autoView.dcaScheduleText.textContent = '';
+                const reachText = reachable.length
+                    ? `${prefix}${reachable.map(formatStep).join(' → ')}`
+                    : `${prefix}진입 가능 회차 없음`;
+                const reachSpan = el('span');
+                setRichText(reachSpan, reachText);
+                autoView.dcaScheduleText.append(reachSpan);
+                if (blocked.length) {
+                    const blockedText = blocked
+                        .map((s) => (hasRealPrice ? `${s.stepNum}차 ${s.price}(-${s.lossText}$)` : `${s.stepNum}차(-${s.lossText}$)`))
+                        .join(' → ');
+                    autoView.dcaScheduleText.append(
+                        document.createTextNode(' · '),
+                        el('span', 'auto-schedule-blocked', `손절 후 미도달: ${blockedText}`),
+                    );
+                }
+                const possibleCount = sim.slCollision.stepNum - 1;
+                const possibleNote = possibleCount > 0
+                    ? `${possibleCount}회까지만 가능`
+                    : '1차 전 손절로 실행 불가';
+                autoView.dcaWarnBox.hidden = false;
+                autoView.dcaWarnBox.textContent = `[위험] 손절(-${sim.slCollision.slLossText}$) 충돌: ${sim.slCollision.stepNum}차(-${sim.slCollision.lossText}$) 도달 전 손절 발동 → ${possibleNote}`;
+            } else {
+                const pathText = sim.steps.map(formatStep).join(' → ');
+                setRichText(autoView.dcaScheduleText, `${prefix}${pathText}`);
+                autoView.dcaWarnBox.hidden = true;
+                autoView.dcaWarnBox.textContent = '';
+            }
+        };
+
+        if (activePos) {
+            autoView.dcaSimGrid.hidden = true;
+            const sim = previewDcaSchedule({
+                currentSize: activePos.sizeAbs,
+                entryPrice: activePos.entryPrice,
+                direction: activePos.direction,
+                lastDcaPrice: dcaState?.lastDcaPrice || null,
+                completedCount: dcaDoneCount,
+                maxCount: dcaMaxCount,
+                gap: dcaGap,
+                gapUnit: dcaGapUnit,
+                qtyPct: dcaQtyPct,
+                stepSize: activePos.stepSize,
+                minQty: activePos.minQty,
+                stepDecimals: activePos.stepDecimals,
+                priceDecimals: activePos.priceDecimals,
+                slEnabled: Boolean(rule.slEnabled),
+                slLoss: rule.slLoss,
+            });
+            const baseAsset = String(activePos.symbol).replace(/(USDT|USDC|BUSD|FDUSD)$/i, '') || activePos.symbol;
+            const countSummary = `진행 ${sim.doneCount}/${sim.maxCount}회(남음 ${sim.remainingCount}회)`;
+            const finalSummary = sim.finalQty ? `완주 시 ${sim.finalQty} ${baseAsset}` : '';
+            const nextStep = sim.steps[0];
+            const nextText = nextStep ? `다음 ${nextStep.price}(-${nextStep.lossText}$)` : `갭 ${dcaGap}${dcaGapSign}`;
+            if (activeDca) {
+                setRichText(
+                    autoView.dcaStatusText,
+                    `${countSummary} · Chase ${activeDca.origQty} @ ${activeDca.price}${finalSummary ? ` · ${finalSummary}` : ''}`,
+                );
+            } else if (rule.dcaEnabled) {
+                const extra = (dcaDiag?.action === 'ARMED' || dcaDiag?.action === 'BLOCKED_ENTRY_PRICE' || dcaDiag?.action === 'BLOCKED_LAST_DCA')
+                    ? ` · Peak ${dcaDiag.peakPrice || '-'}→${dcaDiag.triggerPrice || '-'}${dcaDiag.reason ? ` (${dcaDiag.reason})` : ''}`
+                    : (dcaDiag?.action === 'MAX_REACHED' ? ' · 최대횟수 완료' : ` · ${nextText}`);
+                setRichText(
+                    autoView.dcaStatusText,
+                    `${countSummary}${extra}${finalSummary ? ` · ${finalSummary}` : ''}`,
+                );
+            } else {
+                setRichText(
+                    autoView.dcaStatusText,
+                    `OFF · ${countSummary} · ${nextText}${finalSummary ? ` · ${finalSummary}` : ''}`,
+                );
+            }
+            renderDcaSchedulePreview(sim, { showAssumeTag: false, hasRealPrice: true });
+        } else {
+            const sym = String(state.autoSelectedKey || '').split(':')[0] || '';
+            const baseAsset = sym.replace(/(USDT|USDC|BUSD|FDUSD)$/i, '') || sym;
+            autoView.dcaSimGrid.hidden = false;
+            autoView.dcaSimUnitSpan.textContent = baseAsset || '';
+            const simPref = simPrefsForSymbol(sym);
+            if (shadow.activeElement !== autoView.dcaSimQtyInput) {
+                autoView.dcaSimQtyInput.value = simPref.qty;
+            }
+            autoView.dcaSimDirSelect.value = simPref.direction;
+
+            const simQty = String(rule.dcaSimQty ?? simPref.qty ?? '').trim();
+            const simDir = rule.dcaSimDirection || simPref.direction;
+            const simMeta = state.autoSnapshot?.marketMeta?.[sym] || null;
+            const hasRealPrice = Boolean(simMeta?.lastPrice);
+            const sim = (simQty && (hasRealPrice || dcaGapUnit === 'USD'))
+                ? previewDcaSchedule({
+                    currentSize: simQty,
+                    entryPrice: simMeta?.lastPrice || '1000000',
+                    direction: simDir,
+                    completedCount: 0,
+                    maxCount: dcaMaxCount,
+                    gap: dcaGap,
+                    gapUnit: dcaGapUnit,
+                    qtyPct: dcaQtyPct,
+                    stepSize: simMeta?.stepSize || null,
+                    minQty: simMeta?.minQty || null,
+                    stepDecimals: simMeta?.stepDecimals ?? null,
+                    priceDecimals: simMeta?.priceDecimals ?? 1,
+                    slEnabled: Boolean(rule.slEnabled),
+                    slLoss: rule.slLoss,
+                })
+                : null;
+
+            if (sim?.finalQty) {
+                const priceTag = hasRealPrice ? ` @ ${simMeta.lastPrice}` : '';
+                setRichText(
+                    autoView.dcaStatusText,
+                    `가정(${simDir} ${simQty} ${baseAsset}${priceTag}) · 0/${dcaMaxCount}회 · 갭 ${dcaGap}${dcaGapSign} · 완주 시 ${sim.finalQty} ${baseAsset}`,
+                );
+                renderDcaSchedulePreview(sim, { showAssumeTag: true, hasRealPrice });
+            } else {
+                setRichText(
+                    autoView.dcaStatusText,
+                    `대기 0/${dcaMaxCount}회(남음 ${dcaMaxCount}회) · 갭 ${dcaGap}${dcaGapSign}마다 ${dcaQtyPct}%씩 · Peak±${rule.dcaOffset || 0}${dcaUnitSign} (${baseAsset})`,
+                );
+                if (!hasRealPrice && dcaGapUnit === 'PCT' && Number(simQty) > 0) {
+                    autoView.dcaScheduleText.hidden = false;
+                    autoView.dcaScheduleText.className = 'auto-hint';
+                    autoView.dcaScheduleText.textContent = '예상선(가정): 현재가 조회 중...';
+                } else {
+                    autoView.dcaScheduleText.hidden = true;
+                    autoView.dcaScheduleText.textContent = '';
+                }
+                autoView.dcaWarnBox.hidden = true;
+                autoView.dcaWarnBox.textContent = '';
+            }
+        }
+
+        // 4) 손절 물량 회귀 재진입 상태 표시
         const unitSign = (rule.reentryUnit || 'USD') === 'PCT' ? '%' : '$';
         const doneCount = Number(reentryStatus?.cycleCounts?.[doneKey] || 0);
-        const maxCount = Number(rule.reentryMaxCount || 3);
+        const maxCount = Number(reentryStatus ? (rule.reentryMaxCount || 3) : (rule.reentryMaxCount || 3));
         const activeRe = activePos ? reentryStatus?.activeOrders?.[activePos.key] : null;
         const waitingSlots = activePos ? (reentryStatus?.slots?.[activePos.key] || []) : [];
         const diag = activePos ? reentryStatus?.diag?.[activePos.key] : null;
@@ -3258,19 +3925,23 @@
         }
 
         const slParts = [];
-        if (tpStatus?.activeCount > 0) {
+        if (tpStatus?.activeCount > 0 || Object.keys(tpStatus?.exceededWaits || {}).length > 0 || Object.keys(tpStatus?.activeChaseOrders || {}).length > 0) {
             slParts.push(`자동TP WS ${tpStatus.privateStream?.state || 'DOWN'}`);
         }
         if (slStatus?.activeCount > 0) {
             slParts.push(`손절WS ${slStatus.streams?.market?.state || 'DOWN'}`);
         }
-        if (reentryStatus?.activeCount > 0 || reentryStatus?.waitingCount > 0 || reentryStatus?.activeDcaCount > 0) {
+        if (reentryStatus?.activeCount > 0 || reentryStatus?.waitingCount > 0) {
             slParts.push(`재진입WS ${reentryStatus.streams?.market?.state || 'DOWN'}`);
         }
+        if (dcaStatus?.activeCount > 0 || rule.dcaEnabled) {
+            slParts.push(`물타기WS ${dcaStatus?.streams?.market?.state || 'DOWN'}`);
+        }
         const wsText = slParts.length ? ` · ${slParts.join(' / ')}` : '';
-        const latestNotice = (reentryStatus?.lastStatus?.at || 0) > (slStatus?.lastStatus?.at || 0)
-            ? reentryStatus?.lastStatus?.message
-            : slStatus?.lastStatus?.message;
+        const notices = [tpStatus?.lastStatus, dcaStatus?.lastStatus, reentryStatus?.lastStatus, slStatus?.lastStatus]
+            .filter((item) => item?.message);
+        notices.sort((a, b) => (b.at || 0) - (a.at || 0));
+        const latestNotice = notices[0]?.message;
         const lastSlMsg = latestNotice ? ` · 최근: ${latestNotice}` : '';
         setRichText(
             autoView.footerNote,
@@ -3973,9 +4644,16 @@
         await loadPrefs();
         syncAutoTpConfig();
         syncAutoSlConfig();
+        syncAutoDcaConfig();
         syncAutoReentryConfig();
         const limits = await send({ kind: 'LIMITS' });
-        if (limits.kind === 'LIMITS') state.limits = limits;
+        if (limits.kind === 'LIMITS') {
+            state.limits = limits;
+            if (limits.autoSchema) {
+                AUTO_SCHEMA = limits.autoSchema;
+                migrateGlobalAutoRules();
+            }
+        }
         const key = await send({ kind: 'KEY_STATUS' });
         state.needKey = key.kind !== 'READY';
         render();

@@ -18,13 +18,13 @@ import {
     transition,
     usageNearLimit,
 } from '../core/watch.js';
-import { chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
+import { DEFAULT_CHASE_SETTINGS, chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
 import { createStreamController } from './stream.js';
 
 const WATCH_PREFIX = 'watch:';
 const META_KEY = 'watchMeta';
 const SETTINGS_KEY = 'chaseSettings';
-const DEFAULT_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20, restIntervalMs: 3000, gapMs: 60_000 });
+const DEFAULT_SETTINGS = Object.freeze({ ...DEFAULT_CHASE_SETTINGS, restIntervalMs: 3000, gapMs: 60_000 });
 const SETTINGS_MINIMUMS = Object.freeze({ minIntervalMs: 200, maxPerMinute: 1, restIntervalMs: 1000, gapMs: 15000 });
 const SETTINGS_LABELS = Object.freeze({
     minIntervalMs: '수정 최소 간격',

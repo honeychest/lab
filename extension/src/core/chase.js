@@ -1,5 +1,30 @@
 import { fromString } from './decimal.js';
 
+export const DEFAULT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20 });
+export const CHASE_RETRY_OFFSETS = Object.freeze([0, 0, 1, 2]);
+export const CHASE_RETRY_DELAY_MS = 120;
+export const STALE_PRICE_MS = 15_000;
+
+export function positionKeyOf(symbol, positionSide = 'BOTH') {
+    return `${symbol}:${positionSide}`;
+}
+
+export function splitPositionKey(key) {
+    const text = String(key || '');
+    const idx = text.lastIndexOf(':');
+    if (idx < 0) return { symbol: text, positionSide: 'BOTH' };
+    return { symbol: text.slice(0, idx), positionSide: text.slice(idx + 1) || 'BOTH' };
+}
+
+export function isOrderAlreadyGoneError(error) {
+    const code = Number(error?.code);
+    return code === -2011 || code === -2013;
+}
+
+export function isPostOnlyRejectError(error) {
+    return Number(error?.code) === -5022;
+}
+
 const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const ORDER_FIELDS = [
     'orderId',

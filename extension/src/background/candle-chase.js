@@ -4,10 +4,10 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
+import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
-import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
-import { chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
+import { createModifyIdGenerator, isOrderAlreadyGoneError, isPostOnlyRejectError } from '../core/chase.js';
 import {
     alignEntryQuantity,
     buildCandleEntryParams,
@@ -16,7 +16,6 @@ import {
     makerEntryPrice,
 } from '../core/candle-order.js';
 
-const DEFAULT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20 });
 const TERMINAL_ORDER_STATUSES = new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']);
 
 const activeChases = new Map();
@@ -35,14 +34,6 @@ function enqueue(task) {
     const run = queue.then(task, task);
     queue = run.catch(() => {});
     return run;
-}
-
-function isPostOnlyRejectError(error) {
-    return error?.code === -5022 || /post only/i.test(String(error?.message || ''));
-}
-
-function isOrderAlreadyGoneError(error) {
-    return error?.code === -2011;
 }
 
 function wantsPrivate() {
@@ -72,77 +63,21 @@ function registerActiveChase(order, direction) {
 }
 
 async function sendChaseModify(orderId, bestSameSide) {
-    const entry = activeChases.get(orderId);
-    if (!entry || !bestSameSide) return;
-    try {
-        if (D.fromString(entry.price) === D.fromString(String(bestSameSide))) return;
-    } catch {
-        return;
-    }
-
-    const now = Date.now();
-    entry.modifyTimes = entry.modifyTimes.filter((t) => now - t < 60_000);
-    if (entry.modifyTimes.length >= DEFAULT_CHASE_SETTINGS.maxPerMinute) return;
-    const lastMod = entry.modifyTimes[entry.modifyTimes.length - 1] || 0;
-    if (now - lastMod < DEFAULT_CHASE_SETTINGS.minIntervalMs) return;
-    if (entry.expectedAmendments.some((item) => now - item.sentAt < 10_000)) return;
-
-    const modifyId = modifyIdGen.next(now);
-    const params = chaseParamsOf(entry, modifyId);
-    if (!params.ok) return;
-
-    entry.expectedAmendments.push({ modifyId, sentAt: now });
-    entry.modifyTimes.push(now);
-
-    try {
-        await exec.operationLock.run('candle-chase', async () => {
-            const current = activeChases.get(orderId);
-            if (!current) return;
-            try {
-                const response = await api.modifyOrder(params.params);
-                const classified = classifyModifyResponse(params.params, response);
-                if (classified.kind === 'CHASED') {
-                    current.price = String(classified.price);
-                    current.status = classified.status;
-                    lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${classified.price}` };
-                    onMutatedCallback?.();
-                }
-            } catch (error) {
-                if (isOrderAlreadyGoneError(error)) {
-                    activeChases.delete(orderId);
-                    await watchService.syncStreams();
-                    onMutatedCallback?.();
-                    return;
-                }
-                if (error?.kind === 'REJECTED') {
-                    const fallbackParams = {
-                        symbol: current.symbol,
-                        orderId: current.orderId,
-                        side: current.side,
-                        quantity: current.origQty,
-                        price: String(bestSameSide),
-                        modifyId: modifyIdGen.next(Date.now()),
-                    };
-                    const response = await api.modifyOrder(fallbackParams).catch(() => null);
-                    if (response && String(response.orderId) === current.orderId && response.price) {
-                        current.price = String(response.price);
-                        current.status = response.status || current.status;
-                        lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${response.price}` };
-                        onMutatedCallback?.();
-                    }
-                }
-            } finally {
-                const latest = activeChases.get(orderId);
-                if (latest) {
-                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
-                }
-            }
-        });
-    } catch (error) {
-        if (!(error instanceof MutexBusyError)) {
-            entry.expectedAmendments = entry.expectedAmendments.filter((item) => item.modifyId !== modifyId);
-        }
-    }
+    return executeChaseModify({
+        lockName: 'candle-chase',
+        getCurrent: () => activeChases.get(orderId),
+        modifyIdGen,
+        bestSameSide,
+        onChased: ({ current, price }) => {
+            lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${price}` };
+            onMutatedCallback?.();
+        },
+        onGone: async () => {
+            activeChases.delete(orderId);
+            await watchService.syncStreams();
+            onMutatedCallback?.();
+        },
+    });
 }
 
 async function handleOrderEvent(order) {
@@ -282,61 +217,56 @@ export async function placeCandleOrder({ symbol, direction, quantity, candle, of
             }
         }
 
-        // 즉시 Maker 추격 진입: 최우선 Maker 호가(0틱 -> -5022 시 1~2틱 안쪽)로 GTX 발주 후 Chase 등록
-        const offsets = [0, 1, 2];
-        let lastError = null;
-        for (let i = 0; i < offsets.length; i += 1) {
-            const book = await api.bookTicker(symbol);
-            const priced = makerEntryPrice({
-                direction,
-                bidPrice: book.bidPrice,
-                askPrice: book.askPrice,
-                rules,
-                tickOffset: offsets[i],
-            });
-            if (!priced.ok) return { kind: 'REJECTED', message: priced.reason };
-
-            const built = buildCandleEntryParams({
-                symbol,
-                positionSide,
-                direction,
-                quantity: qtyCheck.quantity,
-                price: priced.price,
-                rules,
-                clientOrderId: candleEntryClientOrderId(++ceSequence),
-            });
-            if (!built.ok) return { kind: 'REJECTED', message: built.reason };
-            attemptContext = `${symbol} ${built.orderSide}(${positionSide}) qty=${qtyCheck.quantity} @ ${priced.price}`;
-
-            try {
-                const order = await api.placeOrder(built.params, { test: false });
-                registerActiveChase(order, direction);
-                await watchService.syncStreams();
-                api.clearAccountCache();
-                lastStatus = {
-                    at: Date.now(),
-                    message: `${symbol} ${direction} 즉시 Maker Chase 시작: ${built.orderSide} ${qtyCheck.quantity} @ ${order.price || priced.price}`,
-                };
-                onMutatedCallback?.();
-                return {
-                    kind: 'CANDLE_ORDER_PLACED',
-                    chasing: true,
-                    order,
-                    price: String(order.price || priced.price),
+        // 즉시 Maker 추격 진입: 최우선 Maker 호가(0틱 재시도 후 1~2틱 안쪽)로 GTX 발주 후 Chase 등록
+        const placed = await placeGtxWithOffsets({
+            symbol,
+            buildAtOffset: (book, tickOffset) => {
+                const priced = makerEntryPrice({
+                    direction,
+                    bidPrice: book.bidPrice,
+                    askPrice: book.askPrice,
+                    rules,
+                    tickOffset,
+                });
+                if (!priced.ok) return priced;
+                const built = buildCandleEntryParams({
+                    symbol,
+                    positionSide,
+                    direction,
                     quantity: qtyCheck.quantity,
-                    side: built.orderSide,
-                    message: lastStatus.message,
+                    price: priced.price,
+                    rules,
+                    clientOrderId: candleEntryClientOrderId(++ceSequence),
+                });
+                if (!built.ok) return built;
+                attemptContext = `${symbol} ${built.orderSide}(${positionSide}) qty=${qtyCheck.quantity} @ ${priced.price}`;
+                return {
+                    ok: true,
+                    price: priced.price,
+                    orderSide: built.orderSide,
+                    params: built.params,
                 };
-            } catch (error) {
-                lastError = error;
-                if (isPostOnlyRejectError(error) && i < offsets.length - 1) {
-                    await new Promise((resolve) => setTimeout(resolve, 120));
-                    continue;
-                }
-                throw error;
-            }
-        }
-        throw lastError || new Error('즉시 Maker Chase 발주에 실패했습니다');
+            },
+        });
+        if (!placed.ok) return { kind: 'REJECTED', message: placed.reason };
+
+        registerActiveChase(placed.order, direction);
+        await watchService.syncStreams();
+        api.clearAccountCache();
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} ${direction} 즉시 Maker Chase 시작: ${placed.orderSide} ${qtyCheck.quantity} @ ${placed.order.price || placed.price}`,
+        };
+        onMutatedCallback?.();
+        return {
+            kind: 'CANDLE_ORDER_PLACED',
+            chasing: true,
+            order: placed.order,
+            price: String(placed.order.price || placed.price),
+            quantity: qtyCheck.quantity,
+            side: placed.orderSide,
+            message: lastStatus.message,
+        };
     }).catch((error) => {
         if (error instanceof MutexBusyError) {
             return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };

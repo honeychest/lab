@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkMargin } from '../src/core/margin.js';
+import { availableBalanceForAccount, checkMargin, marginAssetForSymbol } from '../src/core/margin.js';
 
 test('필요 증거금은 명목금액을 레버리지로 나눈 값이다', () => {
     const result = checkMargin({ actualNotional: '30000', leverage: '10', availableBalance: '5000' });
@@ -51,4 +51,27 @@ test('레버리지나 잔고를 못 읽으면 막지 않는다', () => {
     ]) {
         assert.equal(checkMargin(input).kind, 'UNKNOWN', JSON.stringify(input));
     }
+});
+
+test('심볼 결제 화폐(USDC/USDT)별 마진 자산을 판별하고 계좌에서 해당 가용 잔고를 읽는다', () => {
+    assert.equal(marginAssetForSymbol('BTCUSDC'), 'USDC');
+    assert.equal(marginAssetForSymbol('BTCUSDT'), 'USDT');
+    assert.equal(marginAssetForSymbol('ETHUSDT', { marginAsset: 'USDC', quoteAsset: 'USDT' }), 'USDC');
+
+    const singleAccount = {
+        multiAssetsMargin: false,
+        assets: [
+            { asset: 'USDT', availableBalance: '12.50' },
+            { asset: 'USDC', availableBalance: '840.25' },
+        ],
+    };
+    assert.deepEqual(availableBalanceForAccount(singleAccount, 'USDC'), { asset: 'USDC', availableBalance: '840.25' });
+    assert.deepEqual(availableBalanceForAccount(singleAccount, 'USDT'), { asset: 'USDT', availableBalance: '12.50' });
+
+    const multiAccount = {
+        multiAssetsMargin: true,
+        availableBalance: '1500.00',
+        assets: [{ asset: 'USDT', availableBalance: '100' }],
+    };
+    assert.deepEqual(availableBalanceForAccount(multiAccount, 'USDC'), { asset: 'USD', availableBalance: '1500.00' });
 });

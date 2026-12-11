@@ -42,3 +42,28 @@ function isPositive(value) {
     const text = String(value ?? '').trim();
     return isDecimal(text) && D.fromString(text) > 0n;
 }
+
+/** 심볼 계약 정보 또는 접미사로 증거금 자산을 판별한다. */
+export function marginAssetForSymbol(symbol, symbolInfo = null) {
+    if (symbolInfo?.marginAsset) return String(symbolInfo.marginAsset).toUpperCase();
+    if (symbolInfo?.quoteAsset) return String(symbolInfo.quoteAsset).toUpperCase();
+    const upper = String(symbol || '').toUpperCase();
+    if (upper.endsWith('USDC')) return 'USDC';
+    if (upper.endsWith('BUSD')) return 'BUSD';
+    return 'USDT';
+}
+
+/** 선물 계좌 응답에서 해당 증거금 자산(또는 멀티에셋 통합 가용잔고)을 읽는다. */
+export function availableBalanceForAccount(account, marginAsset = 'USDT') {
+    const targetAsset = String(marginAsset || 'USDT').toUpperCase();
+    if (account?.multiAssetsMargin && account?.availableBalance !== undefined && account?.availableBalance !== null) {
+        return { asset: 'USD', availableBalance: String(account.availableBalance) };
+    }
+    const found = (account?.assets || []).find((a) => String(a?.asset || '').toUpperCase() === targetAsset);
+    return {
+        asset: targetAsset,
+        availableBalance: found?.availableBalance !== undefined && found?.availableBalance !== null
+            ? String(found.availableBalance)
+            : null,
+    };
+}

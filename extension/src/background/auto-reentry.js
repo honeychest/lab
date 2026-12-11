@@ -1,35 +1,28 @@
-// 손절 전 물 먼저 타기(Trailing DCA) 및 손절 물량 회귀 재진입(Maker Chase) 백그라운드 컨트롤러.
+// 손절 물량 회귀 재진입(Trailing Peak ± 회귀폭 · Maker Chase) 백그라운드 컨트롤러.
 
 import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
+import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
 import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
-import { chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
-import { createSerialQueue, pickPosition, pnlAt, shouldModify } from '../core/watch.js';
+import { STALE_PRICE_MS, createModifyIdGenerator, positionKeyOf, splitPositionKey } from '../core/chase.js';
+import { createSerialQueue, pickPosition } from '../core/watch.js';
 import { parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
 import {
     buildReentryEntryParams,
-    computeDcaSliceQuantity,
-    dcaClientOrderId,
-    evaluateDcaState,
     evaluateReentrySlot,
     isFullSlMode,
-    isManagedDcaOrder,
     isManagedReentryOrder,
     reentryClientOrderId,
     shouldAbortChaseForPrice,
-    shouldAbortDcaChaseForPrice,
     shouldUpdatePriceByBasis,
     updateSlotPeak,
 } from '../core/reentry.js';
 
 const STORAGE_KEY = 'autoReentryConfig';
-const STALE_PRICE_MS = 15_000;
-const CHASE_MIN_INTERVAL_MS = 350;
-const CHASE_MAX_PER_MINUTE = 60;
 const ERROR_COOLDOWN_MS = 5_000;
 const PEAK_PERSIST_INTERVAL_MS = 1_000;
 const MAX_PROCESSED_SL_RECORDS = 100;
@@ -39,18 +32,26 @@ const modifyIdGen = createModifyIdGenerator();
 
 const positions = new Map();       // key: `${symbol}:${positionSide}` -> position snapshot
 const latestPrices = new Map();    // symbol -> { LAST, MARK, lastAt, markAt }
-const latestBooks = new Map();     // symbol -> { bid, ask, updatedAt }
-const activeOrders = new Map();    // key -> active chase record ({ kind: 'REENTRY' | 'DCA', ... })
+const activeOrders = new Map();    // key -> active REENTRY chase record
 const cooldowns = new Map();       // key -> timestamp ms
 const slotDiag = new Map();        // key -> reentry diagnostic
-const dcaDiag = new Map();         // key -> dca diagnostic
 const selfCancelingOrderIds = new Set();
+const settledOrderIds = new Set();
 const pendingEvalKeys = new Set();
+
+function markSettledOrder(orderId) {
+    const id = String(orderId ?? '');
+    if (!id) return;
+    settledOrderIds.add(id);
+    if (settledOrderIds.size > 200) {
+        const oldest = settledOrderIds.values().next().value;
+        if (oldest !== undefined) settledOrderIds.delete(oldest);
+    }
+}
 
 let config = {
     rules: {},
     slots: {},
-    dcaStates: {},
     processedSlExecs: [],
     cycleCounts: {},
 };
@@ -61,19 +62,8 @@ let orderSeq = 0;
 let lastPeakPersistAt = 0;
 let dirty = false;
 
-function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function keyFor(symbol, positionSide = 'BOTH') {
-    return `${symbol}:${positionSide}`;
-}
-
-function splitKey(key) {
-    const idx = String(key || '').lastIndexOf(':');
-    if (idx < 0) return { symbol: String(key || ''), positionSide: 'BOTH' };
-    return { symbol: key.slice(0, idx), positionSide: key.slice(idx + 1) };
-}
+const keyFor = positionKeyOf;
+const splitKey = splitPositionKey;
 
 function isBtcGroupSymbol(symbol) {
     const upper = String(symbol || '').toUpperCase();
@@ -136,7 +126,7 @@ function hasEnabledRulesOrPendingWork() {
     }
     for (const rule of Object.values(config.rules || {})) {
         if (isFullSlMode(rule?.slPct)) continue;
-        if (rule?.reentryEnabled || rule?.dcaEnabled) return true;
+        if (rule?.reentryEnabled) return true;
     }
     return false;
 }
@@ -150,7 +140,7 @@ function watchedEvalKeys() {
     for (const [key, pos] of positions.entries()) {
         if (!pos?.symbol) continue;
         const rule = resolveRuleForPosition(config.rules, pos)?.rule;
-        if (rule && !isFullSlMode(rule.slPct) && (rule.reentryEnabled || rule.dcaEnabled)) {
+        if (rule && !isFullSlMode(rule.slPct) && rule.reentryEnabled) {
             keys.add(key);
         }
     }
@@ -166,12 +156,9 @@ function wantedMarketStreams() {
         const rule = resolveRuleForPosition(config.rules, { key, symbol, positionSide })?.rule;
         const fullSl = isFullSlMode(rule?.slPct);
         const hasSlots = Boolean(config.slots?.[key]?.length);
-        const hasActiveReentry = activeOrders.get(key)?.kind === 'REENTRY';
-        if ((hasSlots || hasActiveReentry || (rule?.reentryEnabled && !fullSl))) {
+        const hasActiveReentry = activeOrders.has(key);
+        if (hasSlots || hasActiveReentry || (rule?.reentryEnabled && !fullSl)) {
             streams.add((rule?.reentryBasis || 'LAST') === 'MARK' ? `${lower}@markPrice@1s` : `${lower}@aggTrade`);
-        }
-        if (rule?.dcaEnabled && !fullSl) {
-            streams.add((rule?.dcaBasis || 'LAST') === 'MARK' ? `${lower}@markPrice@1s` : `${lower}@aggTrade`);
         }
     }
     return [...streams];
@@ -195,13 +182,8 @@ function clearPositionCycle(key) {
         delete config.cycleCounts[key];
         changed = true;
     }
-    if (config.dcaStates?.[key] !== undefined) {
-        delete config.dcaStates[key];
-        changed = true;
-    }
     cooldowns.delete(key);
     slotDiag.delete(key);
-    dcaDiag.delete(key);
     return changed;
 }
 
@@ -240,8 +222,6 @@ function addProcessedSlOrder(orderId) {
 function normalizeRule(key, r = {}) {
     const sym = splitKey(key).symbol;
     return {
-        slEnabled: Boolean(r.slEnabled),
-        slLoss: String(r.slLoss ?? '400'),
         slPct: String(r.slPct ?? '10'),
         reentryEnabled: Boolean(r.reentryEnabled),
         reentryOffset: String(r.reentryOffset ?? defaultOffsetFor(sym)),
@@ -249,12 +229,6 @@ function normalizeRule(key, r = {}) {
         reentryBasis: r.reentryBasis === 'MARK' ? 'MARK' : 'LAST',
         reentryMaxCount: String(maxCountFor(r.reentryMaxCount, 3, 20)),
         reentryOnlyBetter: r.reentryOnlyBetter !== undefined ? Boolean(r.reentryOnlyBetter) : true,
-        dcaEnabled: Boolean(r.dcaEnabled),
-        dcaLoss: String(r.dcaLoss ?? '50'),
-        dcaOffset: String(r.dcaOffset ?? defaultOffsetFor(sym)),
-        dcaUnit: r.dcaUnit === 'PCT' ? 'PCT' : (r.dcaUnit === 'USD' ? 'USD' : defaultUnitFor(sym)),
-        dcaBasis: r.dcaBasis === 'MARK' ? 'MARK' : 'LAST',
-        dcaMaxCount: String(maxCountFor(r.dcaMaxCount, 1, 10)),
     };
 }
 
@@ -272,9 +246,8 @@ export function status() {
     }
 
     const active = {};
-    const activeDca = {};
     for (const [key, order] of activeOrders.entries()) {
-        const summary = {
+        active[key] = {
             kind: order.kind,
             orderId: order.orderId,
             symbol: order.symbol,
@@ -286,8 +259,6 @@ export function status() {
             slPrice: order.slot?.slPrice ?? null,
             peakPrice: order.peakPrice ?? order.slot?.peakPrice ?? null,
         };
-        if (order.kind === 'DCA') activeDca[key] = summary;
-        else active[key] = summary;
     }
 
     const diag = {};
@@ -332,23 +303,14 @@ export function status() {
         if (!diag[key] && active[key]) diag[key] = { ...item };
     }
 
-    const dcaDiagObj = {};
-    for (const [key, item] of dcaDiag.entries()) {
-        dcaDiagObj[key] = { ...item };
-    }
-
     return {
         rules: config.rules,
         slots,
         waitingCount,
         activeOrders: active,
         activeCount: Object.keys(active).length,
-        activeDcaOrders: activeDca,
-        activeDcaCount: Object.keys(activeDca).length,
         cycleCounts: { ...config.cycleCounts },
-        dcaStates: { ...config.dcaStates },
         diag,
-        dcaDiag: dcaDiagObj,
         lastStatus,
         streams: watchService.streamStates(),
     };
@@ -363,7 +325,6 @@ export async function ensureReady() {
             config = {
                 rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
                 slots: saved.slots && typeof saved.slots === 'object' ? saved.slots : {},
-                dcaStates: saved.dcaStates && typeof saved.dcaStates === 'object' ? saved.dcaStates : {},
                 processedSlExecs: Array.isArray(saved.processedSlExecs) ? saved.processedSlExecs : [],
                 cycleCounts: saved.cycleCounts && typeof saved.cycleCounts === 'object' ? saved.cycleCounts : {},
             };
@@ -404,16 +365,6 @@ export async function setConfig(message) {
                 };
             }
         }
-        for (const key of [...new Set([...Object.keys(config.dcaStates || {}), ...activeOrders.keys()])]) {
-            const { symbol, positionSide } = splitKey(key);
-            const rule = resolveRuleForPosition(config.rules, { key, symbol, positionSide })?.rule;
-            if (!rule?.dcaEnabled || isFullSlMode(rule?.slPct)) {
-                const canceled = await cancelActiveOrderIfMatching(key, 'DCA');
-                if (canceled || config.dcaStates[key]) clearedAny = true;
-                delete config.dcaStates[key];
-                dcaDiag.delete(key);
-            }
-        }
 
         await persistConfig();
         if (clearedAny) onMutatedCallback?.();
@@ -426,7 +377,8 @@ export async function setConfig(message) {
 }
 
 export function syncSnapshotPositions(snapshotPositions) {
-    const list = Array.isArray(snapshotPositions) ? snapshotPositions : [];
+    if (!Array.isArray(snapshotPositions)) return;
+    const list = snapshotPositions;
     const seenKeys = new Set();
     const now = Date.now();
     for (const pos of list) {
@@ -447,48 +399,17 @@ export function syncSnapshotPositions(snapshotPositions) {
     const staleKeys = new Set([
         ...Object.keys(config.slots || {}),
         ...Object.keys(config.cycleCounts || {}),
-        ...Object.keys(config.dcaStates || {}),
         ...activeOrders.keys(),
     ]);
     for (const key of staleKeys) {
         if (!seenKeys.has(key)) {
-            enqueue(() => cancelAndClearPosition(key, `${splitKey(key).symbol} 포지션 종료로 자동 물타기/재진입 초기화`));
+            enqueue(() => cancelAndClearPosition(key, `${splitKey(key).symbol} 포지션 종료로 회귀 재진입 초기화`));
         }
     }
     for (const key of seenKeys) {
-        if (config.slots?.[key]?.length || resolveRuleForPosition(config.rules, positions.get(key))?.rule?.dcaEnabled) {
+        if (config.slots?.[key]?.length) {
             enqueue(() => evaluateKey(key));
         }
-    }
-}
-
-/**
- * auto-sl 이 손절 발주를 시작할 때 진행 중인 물 먼저 타기 주문/대기를 즉시 해제한다.
- * (auto-sl 이 이미 operationLock 을 보유 중이므로 별도 락 획득 없이 취소만 수행한다.)
- */
-export async function abortDcaForStopLoss(key) {
-    const active = activeOrders.get(key);
-    let changed = false;
-    if (active?.kind === 'DCA') {
-        await cancelActiveOrderIfMatching(key, 'DCA');
-        changed = true;
-    }
-    if (config.dcaStates?.[key]?.armed) {
-        config.dcaStates[key] = { ...config.dcaStates[key], armed: false, peakPrice: null };
-        changed = true;
-    }
-    dcaDiag.set(key, {
-        at: Date.now(),
-        basis: 'MARK',
-        refPrice: null,
-        triggerPrice: null,
-        action: 'DISARM_FOR_SL',
-        reason: '손절 손실 한도 도달(손절 우선)',
-    });
-    if (changed) {
-        await persistConfig();
-        onMutatedCallback?.();
-        await watchService.syncStreams();
     }
 }
 
@@ -577,56 +498,58 @@ async function placeMakerChaseOrder({
     label,
     onSuccess,
 }) {
-    const offsets = [0, 1, 2];
-    for (let i = 0; i < offsets.length; i += 1) {
-        const book = await api.bookTicker(symbol);
-        if (!book?.bidPrice || !book?.askPrice) break;
-        orderSeq += 1;
-        const clientOrderId = kind === 'DCA'
-            ? dcaClientOrderId(orderSeq, Date.now())
-            : reentryClientOrderId(orderSeq, Date.now());
-        const built = buildReentryEntryParams({
+    try {
+        const result = await placeGtxWithOffsets({
             symbol,
-            positionSide,
-            direction: freshPos.direction,
-            quantity,
-            bidPrice: book.bidPrice,
-            askPrice: book.askPrice,
-            tickOffset: offsets[i],
-            rules,
-            clientOrderId,
+            buildAtOffset: (book, tickOffset) => {
+                orderSeq += 1;
+                const clientOrderId = reentryClientOrderId(orderSeq, Date.now());
+                const built = buildReentryEntryParams({
+                    symbol,
+                    positionSide,
+                    direction: freshPos.direction,
+                    quantity,
+                    bidPrice: book.bidPrice,
+                    askPrice: book.askPrice,
+                    tickOffset,
+                    rules,
+                    clientOrderId,
+                });
+                if (!built.ok) return built;
+                return {
+                    ok: true,
+                    price: built.params.price,
+                    orderSide: built.orderSide,
+                    params: built.params,
+                    clientOrderId,
+                };
+            },
         });
-        if (!built.ok) {
-            lastStatus = { at: Date.now(), message: `${symbol} ${label} 주문 불가: ${built.reason}` };
+        if (!result.ok) {
+            lastStatus = { at: Date.now(), message: `${symbol} ${label} 주문 불가: ${result.reason}` };
             cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
             onMutatedCallback?.();
             return false;
         }
-
-        try {
-            const placed = await api.placeOrder(built.params);
-            await onSuccess({ placed, built, clientOrderId });
-            await persistConfig();
-            lastStatus = {
-                at: Date.now(),
-                message: `${symbol} ${label} Chase 시작 (${built.orderSide} ${built.params.quantity} @ ${placed.price ?? built.params.price})`,
-            };
-            onMutatedCallback?.();
-            await watchService.syncStreams();
-            return true;
-        } catch (error) {
-            if (Number(error?.code) === -5022 && i < offsets.length - 1) {
-                await sleep(120);
-                continue;
-            }
-            lastStatus = { at: Date.now(), message: `${symbol} ${label} 발주 실패: ${error?.message || '알 수 없는 오류'}` };
-            cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
-            onMutatedCallback?.();
-            return false;
-        }
+        await onSuccess({
+            placed: result.order,
+            built: { orderSide: result.orderSide, params: result.params },
+            clientOrderId: result.clientOrderId,
+        });
+        await persistConfig();
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} ${label} Chase 시작 (${result.orderSide} ${result.params.quantity} @ ${result.order.price ?? result.price})`,
+        };
+        onMutatedCallback?.();
+        await watchService.syncStreams();
+        return true;
+    } catch (error) {
+        lastStatus = { at: Date.now(), message: `${symbol} ${label} 발주 실패: ${error?.message || '알 수 없는 오류'}` };
+        cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
+        onMutatedCallback?.();
+        return false;
     }
-    cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
-    return false;
 }
 
 async function startReentryOrder({ key, slot, rule }) {
@@ -734,194 +657,99 @@ async function startReentryOrder({ key, slot, rule }) {
     }
 }
 
-async function startDcaOrder({ key, rule }) {
-    try {
-        await exec.operationLock.run('dca-auto', async () => {
-            if (activeOrders.has(key)) return;
-            if (!rule?.dcaEnabled || isFullSlMode(rule?.slPct)) return;
+async function settleTerminalReentry({
+    key,
+    symbol,
+    orderId,
+    status,
+    price = null,
+    avgPrice = null,
+    lastPrice = null,
+    executedQty = '0',
+    slotId = null,
+}) {
+    const cleanId = String(orderId ?? '');
+    if (cleanId && settledOrderIds.has(cleanId)) return false;
 
-            const { symbol, positionSide } = splitKey(key);
-            const rawPositions = await api.positionRiskFresh();
-            const fresh = pickPosition(rawPositions, symbol, positionSide);
-            if (!fresh) {
-                await cancelAndClearPosition(key, `${symbol} 포지션 종료로 물타기 대기 초기화`);
-                return;
-            }
-            const freshPos = { ...fresh, key, symbol };
-            positions.set(key, freshPos);
-
-            const basis = rule.dcaBasis || 'LAST';
-            const confirmPrice = basis === 'MARK'
-                ? (await api.premiumIndex(symbol))?.markPrice
-                : (await api.tickerPrice(symbol))?.price;
-            if (!confirmPrice) return;
-            const pnlStr = computePnlString(freshPos, confirmPrice);
-            if (!pnlStr) return;
-
-            const currentState = config.dcaStates[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
-            const offset = String(rule.dcaOffset ?? '').trim() || defaultOffsetFor(symbol);
-            const recheck = evaluateDcaState({
-                state: currentState,
-                position: freshPos,
-                refPrice: confirmPrice,
-                unrealizedPnl: pnlStr,
-                dcaLoss: String(rule.dcaLoss ?? '50'),
-                dcaOffset: offset,
-                dcaUnit: rule.dcaUnit || defaultUnitFor(symbol),
-                slPct: rule.slPct,
-                slLoss: rule.slLoss,
-                slEnabled: rule.slEnabled,
-                dcaMaxCount: rule.dcaMaxCount,
-            });
-            if (recheck.action !== 'TRIGGER') {
-                dcaDiag.set(key, {
-                    at: Date.now(),
-                    basis,
-                    refPrice: String(confirmPrice),
-                    peakPrice: recheck.peakPrice || currentState.peakPrice || null,
-                    triggerPrice: recheck.triggerPrice || null,
-                    action: recheck.action,
-                    reason: recheck.reason || null,
-                });
-                return;
-            }
-
-            const rules = toSymbolRules(await api.symbolInfo(symbol));
-            const qtyRes = computeDcaSliceQuantity({ sizeAbs: freshPos.sizeAbs, slPct: rule.slPct, rules });
-            if (!qtyRes.ok) {
-                lastStatus = { at: Date.now(), message: `${symbol} 물 먼저 타기 불가: ${qtyRes.reason}` };
-                cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
-                onMutatedCallback?.();
-                return;
-            }
-
-            await placeMakerChaseOrder({
-                key,
-                kind: 'DCA',
-                symbol,
-                positionSide,
-                freshPos,
-                quantity: qtyRes.quantity,
-                rules,
-                label: '물 먼저 타기',
-                onSuccess: async ({ placed, built, clientOrderId }) => {
-                    activeOrders.set(key, {
-                        kind: 'DCA',
-                        key,
-                        symbol,
-                        positionSide,
-                        direction: freshPos.direction,
-                        orderId: String(placed.orderId),
-                        clientOrderId,
-                        side: built.orderSide,
-                        origQty: String(placed.origQty ?? built.params.quantity),
-                        executedQty: String(placed.executedQty ?? '0'),
-                        price: String(placed.price ?? built.params.price),
-                        status: placed.status || 'NEW',
-                        peakPrice: recheck.peakPrice || currentState.peakPrice || String(confirmPrice),
-                        lastDcaPrice: currentState.lastDcaPrice || null,
-                        expectedAmendments: [],
-                        modifyTimes: [],
-                    });
-                },
-            });
-        });
-    } catch (error) {
-        if (!(error instanceof MutexBusyError)) {
-            cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
-            lastStatus = { at: Date.now(), message: `물타기 처리 오류: ${error?.message || '알 수 없는 오류'}` };
-            onMutatedCallback?.();
-        }
+    const active = activeOrders.get(key);
+    if (active && (!cleanId || active.orderId === cleanId)) {
+        activeOrders.delete(key);
     }
+    const effectiveQty = executedQty ?? active?.executedQty ?? '0';
+    const isCancelOrReject = status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED';
+    if (isCancelOrReject && Number(effectiveQty || 0) <= 0 && cleanId && selfCancelingOrderIds.has(cleanId)) {
+        selfCancelingOrderIds.delete(cleanId);
+        return false;
+    }
+
+    if (cleanId) markSettledOrder(cleanId);
+    const list = config.slots[key] || [];
+    const targetSlotId = slotId ?? active?.slot?.id;
+    const nextSlots = targetSlotId
+        ? list.filter((item) => item.id !== targetSlotId)
+        : (cleanId ? list.filter((item) => String(item.orderId || '') !== cleanId) : list);
+    if (nextSlots.length) config.slots[key] = nextSlots;
+    else delete config.slots[key];
+
+    const fillPrice = Number(avgPrice) > 0
+        ? String(avgPrice)
+        : (Number(lastPrice) > 0 ? String(lastPrice) : String(price ?? active?.price ?? ''));
+    const filled = status === 'FILLED' || (isCancelOrReject && Number(effectiveQty || 0) > 0);
+    if (filled) {
+        config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} 회귀 재진입 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})`,
+        };
+        api.clearAccountCache();
+    } else {
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} 재진입 주문 종료(${status})로 대기 슬롯 정리`,
+        };
+    }
+    await persistConfig();
+    onMutatedCallback?.();
+    await watchService.syncStreams();
+    return true;
 }
 
 async function chaseOrderForKey(key, book) {
     const active = activeOrders.get(key);
     if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status)) return;
     const bestSameSide = active.side === 'BUY' ? book?.bid : book?.ask;
-    const now = Date.now();
-    const watchShape = {
-        state: 'CHASING',
-        orderId: active.orderId,
-        known: { price: active.price },
-        expectedAmendments: active.expectedAmendments,
-        modifyTimes: active.modifyTimes,
-    };
-    if (!shouldModify(watchShape, bestSameSide, now, { minIntervalMs: CHASE_MIN_INTERVAL_MS, maxPerMinute: CHASE_MAX_PER_MINUTE })) {
-        return;
-    }
-    const modifyId = modifyIdGen.next(now);
-    const label = active.kind === 'DCA' ? '물타기' : '재진입';
-    try {
-        await exec.operationLock.run('reentry-chase', async () => {
-            const current = activeOrders.get(key);
-            if (!current || String(current.orderId) !== String(active.orderId)) return;
-            const liveWatch = {
-                state: 'CHASING',
-                orderId: current.orderId,
-                known: { price: current.price },
-                expectedAmendments: current.expectedAmendments,
-                modifyTimes: current.modifyTimes,
-            };
-            if (!shouldModify(liveWatch, bestSameSide, Date.now(), { minIntervalMs: CHASE_MIN_INTERVAL_MS, maxPerMinute: CHASE_MAX_PER_MINUTE })) {
-                return;
-            }
-            const built = chaseParamsOf({
-                symbol: current.symbol,
-                orderId: current.orderId,
-                side: current.side,
-                type: 'LIMIT',
-                status: current.status,
-                origQty: current.origQty,
-                executedQty: current.executedQty,
-            }, modifyId);
-            if (!built.ok) return;
-
-            current.expectedAmendments.push({ orderId: current.orderId, modifyId, sentAt: Date.now() });
-            try {
-                const response = await api.modifyOrder(built.params);
-                const classified = classifyModifyResponse(built.params, response);
-                if (classified.kind === 'CHASED') {
-                    current.price = String(classified.price);
-                    current.status = classified.status;
-                    current.modifyTimes = [...current.modifyTimes, Date.now()].filter((t) => Date.now() - t < 60_000);
-                    lastStatus = { at: Date.now(), message: `${current.symbol} ${label} Chase: → ${classified.price}` };
-                    onMutatedCallback?.();
-                }
-            } catch (error) {
-                if (error?.kind === 'REJECTED') {
-                    const fallbackParams = {
+    return executeChaseModify({
+        lockName: 'reentry-chase',
+        getCurrent: () => activeOrders.get(key),
+        modifyIdGen,
+        bestSameSide,
+        onChased: ({ current, price }) => {
+            lastStatus = { at: Date.now(), message: `${current.symbol} 재진입 Chase: → ${price}` };
+            onMutatedCallback?.();
+        },
+        onGone: async (current, finalOrder) => {
+            await enqueue(async () => {
+                const finalStatus = finalOrder?.status;
+                if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(finalStatus)) {
+                    await settleTerminalReentry({
+                        key,
                         symbol: current.symbol,
                         orderId: current.orderId,
-                        side: current.side,
-                        quantity: current.origQty,
-                        price: String(bestSameSide),
-                        modifyId: modifyIdGen.next(Date.now()),
-                    };
-                    const response = await api.modifyOrder(fallbackParams).catch(() => null);
-                    if (response && String(response.orderId) === current.orderId && response.price) {
-                        current.price = String(response.price);
-                        current.status = response.status || current.status;
-                        current.modifyTimes = [...current.modifyTimes, Date.now()].filter((t) => Date.now() - t < 60_000);
-                        lastStatus = { at: Date.now(), message: `${current.symbol} ${label} Chase: → ${response.price}` };
-                        onMutatedCallback?.();
-                    }
+                        status: finalStatus,
+                        price: finalOrder?.price ?? current.price,
+                        avgPrice: finalOrder?.avgPrice,
+                        executedQty: finalOrder?.executedQty ?? current.executedQty,
+                        slotId: current.slot?.id,
+                    });
+                    return;
                 }
-            } finally {
-                const latest = activeOrders.get(key);
-                if (latest) {
-                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
+                if (activeOrders.get(key)?.orderId === String(current.orderId)) {
+                    activeOrders.delete(key);
+                    await watchService.syncStreams();
                 }
-            }
-        });
-    } catch (error) {
-        if (!(error instanceof MutexBusyError)) {
-            const latest = activeOrders.get(key);
-            if (latest) {
-                latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
-            }
-        }
-    }
+            });
+        },
+    });
 }
 
 async function abortChaseOrder(key, refPrice, reason) {
@@ -940,64 +768,37 @@ async function abortChaseOrder(key, refPrice, reason) {
             }
             activeOrders.delete(key);
 
-            if (active.kind === 'DCA') {
-                const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
-                const prev = config.dcaStates[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
-                if (finalOrder?.status === 'FILLED' || Number(execQty) > 0) {
-                    const fillPrice = Number(finalOrder?.avgPrice) > 0 ? String(finalOrder.avgPrice) : active.price;
-                    config.dcaStates[key] = {
-                        count: Number(prev.count || 0) + 1,
-                        armed: false,
-                        peakPrice: null,
-                        lastDcaPrice: fillPrice,
-                    };
-                    lastStatus = { at: Date.now(), message: `${active.symbol} 물 먼저 타기 중단 중 체결 반영` };
-                } else if (reason === 'SL_PRIORITY' || reason === 'NO_LONGER_IMPROVING_ENTRY') {
-                    config.dcaStates[key] = { ...prev, armed: false, peakPrice: null };
-                    lastStatus = {
-                        at: Date.now(),
-                        message: `${active.symbol} ${reason === 'SL_PRIORITY' ? '손절 한도 도달로 물타기 중단' : '수익구간 복귀로 물타기 중단'}`,
-                    };
-                } else {
-                    config.dcaStates[key] = {
-                        ...prev,
-                        armed: true,
-                        peakPrice: refPrice ? String(refPrice) : prev.peakPrice,
-                    };
-                    lastStatus = { at: Date.now(), message: `${active.symbol} 고점/저점 갱신으로 물타기 Chase 재대기` };
-                }
-            } else {
-                const list = config.slots[key] || [];
-                const slot = list.find((item) => item.id === active.slot?.id);
-                const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
-                if (finalOrder?.status === 'FILLED') {
-                    config.slots[key] = list.filter((item) => item.id !== active.slot?.id);
+            const list = config.slots[key] || [];
+            const slot = list.find((item) => item.id === active.slot?.id);
+            const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
+            if (finalOrder?.status === 'FILLED') {
+                markSettledOrder(orderId);
+                config.slots[key] = list.filter((item) => item.id !== active.slot?.id);
+                if (!config.slots[key].length) delete config.slots[key];
+                config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
+                lastStatus = { at: Date.now(), message: `${active.symbol} 재진입 Chase 중단 중 전량 체결` };
+            } else if (slot) {
+                const remQty = formatDecimalDiff(slot.qty, execQty);
+                if (remQty === '0') {
+                    config.slots[key] = list.filter((item) => item.id !== slot.id);
                     if (!config.slots[key].length) delete config.slots[key];
                     config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
-                    lastStatus = { at: Date.now(), message: `${active.symbol} 재진입 Chase 중단 중 전량 체결` };
-                } else if (slot) {
-                    const remQty = formatDecimalDiff(slot.qty, execQty);
-                    if (remQty === '0') {
-                        config.slots[key] = list.filter((item) => item.id !== slot.id);
-                        if (!config.slots[key].length) delete config.slots[key];
-                        config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
-                    } else {
-                        slot.qty = remQty;
-                        slot.state = 'WAITING';
-                        slot.orderId = null;
-                        if (reason === 'WORSENED_PAST_SL' && refPrice) {
-                            slot.peakPrice = String(refPrice);
-                        } else if (reason === 'WORSE_THAN_SL') {
-                            slot.peakPrice = slot.slPrice;
-                        }
+                } else {
+                    slot.qty = remQty;
+                    slot.state = 'WAITING';
+                    slot.orderId = null;
+                    if (reason === 'WORSENED_PAST_SL' && refPrice) {
+                        slot.peakPrice = String(refPrice);
+                    } else if (reason === 'WORSE_THAN_SL') {
+                        slot.peakPrice = slot.slPrice;
                     }
-                    const label = reason === 'WORSENED_PAST_SL'
-                        ? '고점/저점 재돌파로 Chase 중단·대기 복귀'
-                        : reason === 'WORSE_THAN_SL'
-                            ? '손절가보다 불리한 구간 이탈로 Chase 중단'
-                            : '평단가 개선 범위 이탈로 Chase 중단·대기 복귀';
-                    lastStatus = { at: Date.now(), message: `${active.symbol} ${label}` };
                 }
+                const label = reason === 'WORSENED_PAST_SL'
+                    ? '고점/저점 재돌파로 Chase 중단·대기 복귀'
+                    : reason === 'WORSE_THAN_SL'
+                        ? '손절가보다 불리한 구간 이탈로 Chase 중단'
+                        : '평단가 개선 범위 이탈로 Chase 중단·대기 복귀';
+                lastStatus = { at: Date.now(), message: `${active.symbol} ${label}` };
             }
             await persistConfig();
             onMutatedCallback?.();
@@ -1035,28 +836,10 @@ async function evaluateKey(key) {
 
     if (activeOrders.has(key)) {
         const active = activeOrders.get(key);
-        const basis = active.kind === 'DCA' ? (rule?.dcaBasis || 'LAST') : (rule?.reentryBasis || 'LAST');
+        const basis = rule?.reentryBasis || 'LAST';
         const refPrice = basis === 'MARK' ? priceBag.MARK : priceBag.LAST;
         const priceAt = basis === 'MARK' ? priceBag.markAt : priceBag.lastAt;
         if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) return;
-
-        if (active.kind === 'DCA') {
-            const pnlStr = computePnlString(pos, refPrice);
-            const abortCheck = shouldAbortDcaChaseForPrice({
-                direction: active.direction,
-                peakPrice: active.peakPrice,
-                refPrice,
-                entryPrice: pos.entryPrice,
-                lastDcaPrice: active.lastDcaPrice,
-                unrealizedPnl: pnlStr,
-                slLoss: rule?.slLoss,
-                slEnabled: rule?.slEnabled,
-            });
-            if (abortCheck.abort) {
-                await abortChaseOrder(key, refPrice, abortCheck.reason);
-            }
-            return;
-        }
 
         const abortCheck = shouldAbortChaseForPrice({
             direction: active.direction,
@@ -1170,91 +953,6 @@ async function evaluateKey(key) {
             }
         }
     }
-
-    // 2) 손절 전 물 먼저 타기 (Trailing DCA) 평가 (손절 대기 슬롯이 없을 때만 동작)
-    if (!hasSlots && rule?.dcaEnabled) {
-        const dcaBasis = rule.dcaBasis || 'LAST';
-        if (fullSl) {
-            dcaDiag.set(key, {
-                at: Date.now(),
-                basis: dcaBasis,
-                refPrice: null,
-                triggerPrice: null,
-                action: 'DISARM',
-                reason: '100% 전량 손절 설정으로 비활성',
-            });
-            return;
-        }
-        const refPrice = dcaBasis === 'MARK' ? priceBag.MARK : priceBag.LAST;
-        const priceAt = dcaBasis === 'MARK' ? priceBag.markAt : priceBag.lastAt;
-        if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) {
-            dcaDiag.set(key, {
-                at: Date.now(),
-                basis: dcaBasis,
-                refPrice: refPrice ? String(refPrice) : null,
-                triggerPrice: null,
-                action: 'WAITING_FEED',
-                reason: `${dcaBasis} 시세 수신 대기중`,
-            });
-            return;
-        }
-        const pnlStr = computePnlString(pos, refPrice);
-        if (!pnlStr) return;
-
-        const prevState = config.dcaStates[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
-        const dcaOffset = String(rule.dcaOffset ?? '').trim() || defaultOffsetFor(pos.symbol);
-        const evalDca = evaluateDcaState({
-            state: prevState,
-            position: pos,
-            refPrice,
-            unrealizedPnl: pnlStr,
-            dcaLoss: String(rule.dcaLoss ?? '50'),
-            dcaOffset,
-            dcaUnit: rule.dcaUnit || defaultUnitFor(pos.symbol),
-            slPct: rule.slPct,
-            slLoss: rule.slLoss,
-            slEnabled: rule.slEnabled,
-            dcaMaxCount: rule.dcaMaxCount,
-        });
-
-        let stateChanged = false;
-        let onlyPeakChanged = false;
-        if (evalDca.action === 'DISARM' || evalDca.action === 'DISARM_FOR_SL') {
-            if (prevState.armed || prevState.peakPrice) {
-                config.dcaStates[key] = { ...prevState, armed: false, peakPrice: null };
-                stateChanged = true;
-            }
-        } else if (evalDca.armed !== undefined) {
-            if (Boolean(prevState.armed) !== Boolean(evalDca.armed)) {
-                config.dcaStates[key] = { ...prevState, armed: Boolean(evalDca.armed), peakPrice: evalDca.peakPrice || null };
-                stateChanged = true;
-            } else if (evalDca.peakUpdated && evalDca.peakPrice && evalDca.peakPrice !== prevState.peakPrice) {
-                config.dcaStates[key] = { ...prevState, peakPrice: evalDca.peakPrice };
-                onlyPeakChanged = true;
-            }
-        }
-
-        dcaDiag.set(key, {
-            at: Date.now(),
-            basis: dcaBasis,
-            refPrice: String(refPrice),
-            peakPrice: evalDca.peakPrice || config.dcaStates[key]?.peakPrice || null,
-            triggerPrice: evalDca.triggerPrice || null,
-            action: evalDca.action,
-            reason: evalDca.reason || null,
-        });
-
-        if (stateChanged) {
-            await persistConfig();
-            onMutatedCallback?.();
-        } else if (onlyPeakChanged) {
-            markPeakDirty();
-        }
-
-        if (evalDca.action === 'TRIGGER' && Date.now() >= (cooldowns.get(key) || 0)) {
-            await startDcaOrder({ key, rule });
-        }
-    }
 }
 
 async function handleOrderEvent(order) {
@@ -1267,82 +965,32 @@ async function handleOrderEvent(order) {
             break;
         }
     }
-    if (!matchedKey && !isManagedReentryOrder({ c: cid }) && !isManagedDcaOrder({ c: cid })) return;
+    if (!matchedKey && !isManagedReentryOrder({ c: cid })) return;
+    if (!matchedKey) {
+        matchedKey = order?.s ? keyFor(order.s, order.ps || 'BOTH') : null;
+    }
     if (!matchedKey) return;
 
-    const active = activeOrders.get(matchedKey);
+    const active = activeOrders.get(matchedKey) || null;
     const statusText = order?.X;
-    if (order?.p) active.price = String(order.p);
-    if (order?.z !== undefined) active.executedQty = String(order.z);
-    if (statusText) active.status = statusText;
-
-    if (statusText === 'FILLED') {
-        activeOrders.delete(matchedKey);
-        const fillPrice = Number(order?.ap) > 0 ? String(order.ap) : active.price;
-        if (active.kind === 'DCA') {
-            const prev = config.dcaStates[matchedKey] || { count: 0 };
-            config.dcaStates[matchedKey] = {
-                count: Number(prev.count || 0) + 1,
-                armed: false,
-                peakPrice: null,
-                lastDcaPrice: fillPrice,
-            };
-            lastStatus = {
-                at: Date.now(),
-                message: `${active.symbol} 물 먼저 타기 체결 완료 (${active.executedQty} @ ${fillPrice})`,
-            };
-        } else {
-            const list = config.slots[matchedKey] || [];
-            config.slots[matchedKey] = list.filter((item) => item.id !== active.slot?.id);
-            if (!config.slots[matchedKey].length) delete config.slots[matchedKey];
-            config.cycleCounts[matchedKey] = Number(config.cycleCounts[matchedKey] || 0) + 1;
-            lastStatus = {
-                at: Date.now(),
-                message: `${active.symbol} 회귀 재진입 체결 완료 (${active.executedQty} @ ${fillPrice})`,
-            };
-        }
-        await persistConfig();
-        api.clearAccountCache();
-        onMutatedCallback?.();
-        await watchService.syncStreams();
-        return;
+    if (active) {
+        if (order?.p) active.price = String(order.p);
+        if (order?.z !== undefined) active.executedQty = String(order.z);
+        if (statusText) active.status = statusText;
     }
 
-    if (statusText === 'CANCELED' || statusText === 'EXPIRED' || statusText === 'REJECTED') {
-        if (selfCancelingOrderIds.has(orderId)) {
-            selfCancelingOrderIds.delete(orderId);
-            return;
-        }
-        activeOrders.delete(matchedKey);
-        if (active.kind === 'DCA') {
-            const prev = config.dcaStates[matchedKey] || { count: 0 };
-            const partialFilled = Number(active.executedQty || 0) > 0;
-            const fillPrice = Number(order?.ap) > 0 ? String(order.ap) : active.price;
-            config.dcaStates[matchedKey] = {
-                count: Number(prev.count || 0) + (partialFilled ? 1 : 0),
-                armed: false,
-                peakPrice: null,
-                lastDcaPrice: partialFilled ? fillPrice : (prev.lastDcaPrice || null),
-            };
-            lastStatus = {
-                at: Date.now(),
-                message: `${active.symbol} 물 먼저 타기 주문 종료(${statusText})`,
-            };
-        } else {
-            const list = config.slots[matchedKey] || [];
-            config.slots[matchedKey] = list.filter((item) => item.id !== active.slot?.id);
-            if (!config.slots[matchedKey].length) delete config.slots[matchedKey];
-            if (Number(active.executedQty || 0) > 0) {
-                config.cycleCounts[matchedKey] = Number(config.cycleCounts[matchedKey] || 0) + 1;
-            }
-            lastStatus = {
-                at: Date.now(),
-                message: `${active.symbol} 재진입 주문 종료(${statusText})로 대기 슬롯 정리`,
-            };
-        }
-        await persistConfig();
-        onMutatedCallback?.();
-        await watchService.syncStreams();
+    if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(statusText)) {
+        await settleTerminalReentry({
+            key: matchedKey,
+            symbol: active?.symbol || order?.s || splitKey(matchedKey).symbol,
+            orderId,
+            status: statusText,
+            price: order?.p ?? active?.price,
+            avgPrice: order?.ap,
+            lastPrice: order?.L,
+            executedQty: order?.z ?? active?.executedQty,
+            slotId: active?.slot?.id,
+        });
     }
 }
 
@@ -1353,8 +1001,8 @@ async function handleAccountEvent(rawPositions) {
     for (const u of updates) {
         if (u.closed) {
             positions.delete(u.key);
-            if (config.slots[u.key]?.length || config.cycleCounts[u.key] !== undefined || config.dcaStates[u.key] !== undefined || activeOrders.has(u.key)) {
-                await cancelAndClearPosition(u.key, `${u.symbol} 포지션 종료로 자동 물타기/재진입 초기화`);
+            if (config.slots[u.key]?.length || config.cycleCounts[u.key] !== undefined || activeOrders.has(u.key)) {
+                await cancelAndClearPosition(u.key, `${u.symbol} 포지션 종료로 회귀 재진입 초기화`);
             }
             continue;
         }
@@ -1370,7 +1018,7 @@ async function handleAccountEvent(rawPositions) {
             entryPrice: u.entryPrice,
         });
         const rule = resolveRuleForPosition(config.rules, u)?.rule;
-        if (isNewOpen && rule && !isFullSlMode(rule.slPct) && (rule.reentryEnabled || rule.dcaEnabled)) {
+        if (isNewOpen && rule && !isFullSlMode(rule.slPct) && rule.reentryEnabled) {
             streamNeedsRefresh = true;
         }
     }
@@ -1420,7 +1068,6 @@ async function reconcileState() {
         const staleKeys = new Set([
             ...Object.keys(config.slots || {}),
             ...Object.keys(config.cycleCounts || {}),
-            ...Object.keys(config.dcaStates || {}),
         ]);
         for (const k of staleKeys) {
             if (!positions.has(k)) {
@@ -1512,11 +1159,9 @@ watchService.registerStreamConsumer('auto-reentry', {
             if (splitKey(key).symbol !== symbol) continue;
             const { positionSide } = splitKey(key);
             const rule = resolveRuleForPosition(config.rules, { key, symbol, positionSide })?.rule;
-            const matchReentry = Boolean(config.slots?.[key]?.length || activeOrders.get(key)?.kind === 'REENTRY')
+            const matchReentry = Boolean(config.slots?.[key]?.length || activeOrders.has(key))
                 && shouldUpdatePriceByBasis(streamBasis, rule?.reentryBasis);
-            const matchDca = Boolean(rule?.dcaEnabled || activeOrders.get(key)?.kind === 'DCA')
-                && shouldUpdatePriceByBasis(streamBasis, rule?.dcaBasis);
-            if (!matchReentry && !matchDca) continue;
+            if (!matchReentry) continue;
             if (pendingEvalKeys.has(key)) continue;
             pendingEvalKeys.add(key);
             enqueue(async () => {
@@ -1526,7 +1171,6 @@ watchService.registerStreamConsumer('auto-reentry', {
         }
     },
     onBook: (symbol, book) => {
-        latestBooks.set(symbol, { ...book, updatedAt: Date.now() });
         for (const [key, active] of activeOrders.entries()) {
             if (active.symbol === symbol) {
                 enqueue(() => chaseOrderForKey(key, book));

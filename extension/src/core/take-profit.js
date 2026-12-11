@@ -11,6 +11,116 @@ const SL_PREFIX = 'chs-sl-';
 export const GLOBAL_BTC_RULE_KEY = '__GLOBAL_BTC__:ANY';
 export const GLOBAL_ALT_RULE_KEY = '__GLOBAL_ALT__:ANY';
 
+export const DEFAULT_AUTO_RULE = Object.freeze({
+    tpDelta: '200',
+    tpUnit: 'USD',
+    autoTp: false,
+    tpExceededChase: false,
+    slEnabled: false,
+    slLoss: '400',
+    slPct: '10',
+    slBasis: 'MARK',
+    slCooldown: '10',
+    dcaEnabled: false,
+    dcaGap: '400',
+    dcaGapUnit: 'USD',
+    dcaQtyPct: '100',
+    dcaOffset: '100',
+    dcaUnit: 'USD',
+    dcaBasis: 'LAST',
+    dcaMaxCount: '4',
+    reentryEnabled: false,
+    reentryOffset: '100',
+    reentryUnit: 'USD',
+    reentryBasis: 'LAST',
+    reentryMaxCount: '3',
+    reentryOnlyBetter: true,
+});
+
+export const AUTO_VALUE_KEYS = Object.freeze([
+    'tpDelta',
+    'tpUnit',
+    'tpExceededChase',
+    'slLoss',
+    'slPct',
+    'slBasis',
+    'slCooldown',
+    'dcaGap',
+    'dcaGapUnit',
+    'dcaQtyPct',
+    'dcaOffset',
+    'dcaUnit',
+    'dcaBasis',
+    'dcaMaxCount',
+    'reentryOffset',
+    'reentryUnit',
+    'reentryBasis',
+    'reentryMaxCount',
+    'reentryOnlyBetter',
+]);
+
+export const SHARED_AUTO_KEYS = Object.freeze([
+    'autoTp',
+    'tpExceededChase',
+    'slEnabled',
+    'reentryEnabled',
+    'slLoss',
+    'slPct',
+    'slBasis',
+    'slCooldown',
+    'reentryBasis',
+    'reentryMaxCount',
+    'reentryOnlyBetter',
+]);
+
+export const GROUP_UNIT_KEYS = Object.freeze([
+    'tpDelta',
+    'tpUnit',
+    'reentryOffset',
+    'reentryUnit',
+]);
+
+export function autoGroupForSymbol(symbol) {
+    const upper = String(symbol || '').toUpperCase();
+    return (upper === '__GLOBAL_BTC__' || upper.startsWith('BTC')) ? 'BTC' : 'ALT';
+}
+
+export function defaultAutoRuleFor(symbol) {
+    if (autoGroupForSymbol(symbol) === 'BTC') return { ...DEFAULT_AUTO_RULE };
+    return {
+        ...DEFAULT_AUTO_RULE,
+        tpDelta: '1',
+        tpUnit: 'PCT',
+        dcaGap: '1',
+        dcaGapUnit: 'PCT',
+        dcaOffset: '0.3',
+        dcaUnit: 'PCT',
+        reentryOffset: '0.3',
+        reentryUnit: 'PCT',
+    };
+}
+
+export function autoRuleSchema() {
+    return {
+        GLOBAL_BTC_RULE_KEY,
+        GLOBAL_ALT_RULE_KEY,
+        DEFAULT_AUTO_RULE,
+        AUTO_VALUE_KEYS,
+        SHARED_AUTO_KEYS,
+        GROUP_UNIT_KEYS,
+        ALT_DEFAULT_OVERRIDES: {
+            tpDelta: '1',
+            tpUnit: 'PCT',
+            dcaGap: '1',
+            dcaGapUnit: 'PCT',
+            dcaOffset: '0.3',
+            dcaUnit: 'PCT',
+            reentryOffset: '0.3',
+            reentryUnit: 'PCT',
+        },
+    };
+}
+
 export function isGlobalRuleKey(key) {
     return key === GLOBAL_BTC_RULE_KEY || key === GLOBAL_ALT_RULE_KEY;
 }
@@ -30,6 +140,63 @@ export function resolveRuleForPosition(rules, { key, symbol, positionSide }) {
     return null;
 }
 
+function parsePriceOrNull(raw) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    try {
+        const parsed = D.fromString(String(raw).trim());
+        return parsed > 0n ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function evaluateTakeProfitExceeded({
+    direction,
+    targetPrice,
+    lastPrice,
+    bidPrice = null,
+    askPrice = null,
+}) {
+    const target = parsePriceOrNull(targetPrice);
+    const last = parsePriceOrNull(lastPrice);
+    if (!target || !last || !['LONG', 'SHORT'].includes(direction)) {
+        return { exceeded: false };
+    }
+    if (direction === 'LONG') {
+        const bid = parsePriceOrNull(bidPrice);
+        return { exceeded: last >= target || (bid !== null && bid >= target) };
+    }
+    const ask = parsePriceOrNull(askPrice);
+    return { exceeded: last <= target || (ask !== null && ask <= target) };
+}
+
+export function evaluateTakeProfitReturn({
+    direction,
+    targetPrice,
+    lastPrice,
+    bidPrice = null,
+    askPrice = null,
+    chaseOnReturn = false,
+}) {
+    const target = parsePriceOrNull(targetPrice);
+    const last = parsePriceOrNull(lastPrice);
+    if (!target || !last || !['LONG', 'SHORT'].includes(direction)) {
+        return { action: 'WAIT' };
+    }
+    if (chaseOnReturn) {
+        const reached = direction === 'LONG' ? last <= target : last >= target;
+        return { action: reached ? 'TRIGGER_CHASE' : 'WAIT' };
+    }
+    if (direction === 'LONG') {
+        const bid = parsePriceOrNull(bidPrice);
+        const safe = last < target && (bid === null || bid < target);
+        return { action: safe ? 'TRIGGER_LIMIT' : 'WAIT' };
+    }
+    const ask = parsePriceOrNull(askPrice);
+    const safe = last > target && (ask === null || ask > target);
+    return { action: safe ? 'TRIGGER_LIMIT' : 'WAIT' };
+}
+
 export function isManagedTakeProfitOrder(order) {
     return typeof order?.clientOrderId === 'string' && order.clientOrderId.startsWith(TP_PREFIX);
 }
@@ -40,12 +207,6 @@ export function tpClientOrderId(seq = 0, now = Date.now()) {
     return `${TP_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
 }
 
-function trimDecimalText(value, decimals) {
-    const raw = D.format(value, decimals);
-    if (!raw.includes('.')) return raw;
-    return raw.replace(/0+$/, '').replace(/\.$/, '');
-}
-
 export function buildTakeProfitPlan({
     position,
     delta,
@@ -54,6 +215,7 @@ export function buildTakeProfitPlan({
     markPrice = null,
     clientOrderId = null,
     targetQty = null,
+    timeInForce = 'GTC',
 }) {
     if (!position?.symbol || !position?.direction) {
         return { ok: false, reason: '보유 포지션 정보가 올바르지 않습니다' };
@@ -115,7 +277,7 @@ export function buildTakeProfitPlan({
 
     const priceStr = D.format(targetPrice, priceDecimals);
     const quantityStr = D.format(quantity, qtyDecimals);
-    const actualNotionalStr = trimDecimalText(D.mul(targetPrice, quantity), D.SCALE);
+    const actualNotionalStr = D.trimDecimalText(D.mul(targetPrice, quantity), D.SCALE);
 
     // reduceOnly 청산 주문도 minQty/maxQty/minPrice/maxPrice/step 배수는 맞아야 한다.
     const levelReason = checkLevel(
@@ -129,11 +291,14 @@ export function buildTakeProfitPlan({
     const percentReason = checkPercentPrice(priceStr, markPrice ? String(markPrice) : null, rules, percentSide);
     if (percentReason) return { ok: false, reason: `목표가가 거래소 허용범위 밖입니다 (${percentReason})` };
 
+    const resolvedTif = timeInForce === 'GTX' && rules.timeInForce?.length && !rules.timeInForce.includes('GTX')
+        ? 'GTC'
+        : (timeInForce || 'GTC');
     const params = {
         symbol: position.symbol,
         side: orderSide,
         type: 'LIMIT',
-        timeInForce: 'GTC',
+        timeInForce: resolvedTif,
         quantity: quantityStr,
         price: priceStr,
         newClientOrderId: clientOrderId || tpClientOrderId(),
@@ -350,7 +515,7 @@ export function parseAccountUpdatePositions(positions) {
             positionSide,
             closed: false,
             direction,
-            sizeAbs: trimDecimalText(abs, D.SCALE),
+            sizeAbs: D.trimDecimalText(abs, D.SCALE),
             entryPrice: String(entryRaw),
         });
     }

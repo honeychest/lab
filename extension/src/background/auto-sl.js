@@ -1,13 +1,14 @@
 import * as api from './binance.js';
-import * as autoReentry from './auto-reentry.js';
+import * as autoDca from './auto-dca.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
+import { cancelOrdersSafe, executeChaseModify, placeGtxCloseWithRetry } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
-import { chaseParamsOf, classifyModifyResponse, createModifyIdGenerator } from '../core/chase.js';
-import { pickPosition, shouldModify } from '../core/watch.js';
+import { STALE_PRICE_MS, createModifyIdGenerator, positionKeyOf, splitPositionKey } from '../core/chase.js';
+import { pickPosition } from '../core/watch.js';
 import { isGlobalRuleKey, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
 import {
     buildStopLossOrderParams,
@@ -15,14 +16,12 @@ import {
     findOpenStopLossOrders,
     findTpOrdersToCancelForSl,
     isManagedStopLossOrder,
-    makerClosePrice,
     shouldTriggerStopLoss,
     slClientOrderId,
     updateBaselineQty,
 } from '../core/stop-loss.js';
 
 const STORAGE_KEY = 'autoSlConfig';
-const DEFAULT_SL_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20 });
 
 let config = { rules: {}, baselines: {} };
 let loaded = false;
@@ -37,7 +36,18 @@ const latestPrices = new Map();
 const activeOrders = new Map();
 const cooldowns = new Map();
 const cooldownTimers = new Map();
+const settledOrderIds = new Set();
 let lastStatus = null;
+
+function markSettledOrder(orderId) {
+    const id = String(orderId ?? '');
+    if (!id) return;
+    settledOrderIds.add(id);
+    if (settledOrderIds.size > 200) {
+        const oldest = settledOrderIds.values().next().value;
+        if (oldest !== undefined) settledOrderIds.delete(oldest);
+    }
+}
 
 export function setOnMutated(cb) {
     onMutatedCallback = cb;
@@ -47,11 +57,6 @@ function enqueue(task) {
     const run = queue.then(task, task);
     queue = run.catch(() => { });
     return run;
-}
-
-function splitKey(key) {
-    const [symbol, positionSide = 'BOTH'] = String(key || '').split(':');
-    return { symbol, positionSide };
 }
 
 function saveConfig() {
@@ -64,7 +69,6 @@ function wantsPrivate() {
 }
 
 const ENTRY_GRACE_MS = 2_000;
-const STALE_PRICE_MS = 10_000;
 const positionOpenedAt = new Map();
 
 function marketStreams() {
@@ -79,7 +83,7 @@ function marketStreams() {
     if (positions.size === 0) {
         for (const [key, rule] of Object.entries(config.rules || {})) {
             if (!rule?.slEnabled || isGlobalRuleKey(key)) continue;
-            const { symbol } = splitKey(key);
+            const { symbol } = splitPositionKey(key);
             if (!symbol) continue;
             const streamSymbol = symbol.toLowerCase();
             streams.add(rule.slBasis === 'LAST' ? `${streamSymbol}@aggTrade` : `${streamSymbol}@markPrice@1s`);
@@ -94,14 +98,6 @@ function publicStreams() {
         if (active?.symbol) streams.add(`${active.symbol.toLowerCase()}@bookTicker`);
     }
     return [...streams];
-}
-
-function isOrderAlreadyGoneError(error) {
-    return error?.code === -2011 || error?.code === -2013;
-}
-
-function isPostOnlyRejectError(error) {
-    return error?.code === -5022;
 }
 
 function setBaselineFor(key, currentSize) {
@@ -142,54 +138,6 @@ function scheduleCooldownRecheck(key, cooldownSec) {
     }, ms + 50));
 }
 
-async function cancelOrdersList(symbol, orders) {
-    for (const order of orders) {
-        try {
-            await api.cancelOrder(symbol, String(order.orderId));
-        } catch (error) {
-            if (!isOrderAlreadyGoneError(error)) throw error;
-        }
-    }
-}
-
-async function placeGtxWithRetry({ position, quantity, rules, clientOrderId }) {
-    const offsets = [0, 0, 1];
-    let lastError = null;
-    for (let i = 0; i < offsets.length; i += 1) {
-        const book = await api.bookTicker(position.symbol);
-        const priced = makerClosePrice({
-            direction: position.direction,
-            bidPrice: book.bidPrice,
-            askPrice: book.askPrice,
-            rules,
-            tickOffset: offsets[i],
-        });
-        if (!priced.ok) return { ok: false, reason: priced.reason };
-
-        const built = buildStopLossOrderParams({
-            position,
-            quantity,
-            price: priced.price,
-            rules,
-            clientOrderId,
-        });
-        if (!built.ok) return { ok: false, reason: built.reason };
-
-        try {
-            const order = await api.placeOrder(built.params, { test: false });
-            return { ok: true, order, price: priced.price, orderSide: built.orderSide };
-        } catch (error) {
-            lastError = error;
-            if (isPostOnlyRejectError(error) && i < offsets.length - 1) {
-                await new Promise((resolve) => setTimeout(resolve, 120));
-                continue;
-            }
-            throw error;
-        }
-    }
-    throw lastError || new Error('GTX 주문 발주에 실패했습니다');
-}
-
 function registerActiveSlOrder(key, order, fallbackSide) {
     activeOrders.set(key, {
         key,
@@ -197,7 +145,7 @@ function registerActiveSlOrder(key, order, fallbackSide) {
         orderId: String(order.orderId),
         clientOrderId: String(order.clientOrderId || ''),
         side: order.side || fallbackSide,
-        positionSide: order.positionSide || splitKey(key).positionSide,
+        positionSide: order.positionSide || splitPositionKey(key).positionSide,
         type: order.type || 'LIMIT',
         price: String(order.price),
         origQty: String(order.origQty),
@@ -245,11 +193,11 @@ async function runStopLossOrder({ position, rule }) {
         slQty: slice.quantity,
     });
     if (tpToCancel.length) {
-        await cancelOrdersList(position.symbol, tpToCancel);
+        await cancelOrdersSafe(position.symbol, tpToCancel);
         autoTp.invalidateKey(key);
     }
 
-    const placed = await placeGtxWithRetry({
+    const placed = await placeGtxCloseWithRetry({
         position,
         quantity: slice.quantity,
         rules,
@@ -274,85 +222,113 @@ async function runStopLossOrder({ position, rule }) {
     };
 }
 
-async function sendChaseModify(key, bestSameSide) {
+async function settleTerminalSlOrder({
+    key,
+    symbol,
+    positionSide,
+    side = null,
+    orderId,
+    status,
+    price = null,
+    avgPrice = null,
+    lastPrice = null,
+    executedQty = '0',
+}) {
+    const cleanId = String(orderId ?? '');
+    if (cleanId && settledOrderIds.has(cleanId)) return false;
+
     const active = activeOrders.get(key);
-    if (!active) return;
+    if (active && (!cleanId || active.orderId === cleanId)) {
+        activeOrders.delete(key);
+    }
+    if (cleanId) markSettledOrder(cleanId);
 
-    const now = Date.now();
-    const watchShape = {
-        state: 'CHASING',
-        orderId: active.orderId,
-        side: active.side,
-        known: { price: active.price },
-        modifyTimes: active.modifyTimes,
-        expectedAmendments: active.expectedAmendments,
-    };
-    if (!shouldModify(watchShape, bestSameSide, now, DEFAULT_SL_SETTINGS)) return;
+    const rule = resolveRuleForPosition(config.rules, {
+        key,
+        symbol,
+        positionSide,
+    })?.rule || {};
+    const effectiveQty = executedQty ?? active?.executedQty ?? '0';
+    const effectiveSide = side || active?.side || (positions.get(key)?.direction === 'LONG' ? 'SELL' : 'BUY');
+    const posDirection = effectiveSide === 'SELL' ? 'LONG' : 'SHORT';
+    const fillPrice = Number(avgPrice) > 0
+        ? String(avgPrice)
+        : (Number(lastPrice) > 0 ? String(lastPrice) : String(price ?? active?.price ?? ''));
 
-    const modifyId = modifyIdGen.next(now);
-    const params = chaseParamsOf({
-        type: 'LIMIT',
-        status: active.status,
-        symbol: active.symbol,
-        orderId: active.orderId,
-        side: active.side,
-        origQty: active.origQty,
-        executedQty: active.executedQty,
-    }, modifyId);
-    if (!params.ok) return;
+    if (status === 'FILLED') {
+        lastStatus = { at: Date.now(), message: `${symbol} 손절 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})` };
+        api.clearAccountCache();
+        onMutatedCallback?.();
+        if (Number(rule.slPct) < 100 && cleanId && Number(effectiveQty || 0) > 0 && Number(fillPrice) > 0) {
+            await autoReentry.recordStopLossFill({
+                symbol,
+                positionSide,
+                direction: posDirection,
+                orderId: cleanId,
+                executedQty: effectiveQty,
+                fillPrice,
+            });
+        }
+        await watchService.syncStreams();
+        if (rule.slEnabled) {
+            scheduleCooldownRecheck(key, rule.slCooldown);
+        }
+        return true;
+    }
 
-    active.expectedAmendments.push({ orderId: active.orderId, modifyId, sentAt: now });
-    active.modifyTimes = active.modifyTimes.filter((t) => now - t < 60_000).concat(now);
+    if ((status === 'CANCELED' || status === 'EXPIRED') && Number(effectiveQty || 0) > 0 && Number(rule.slPct) < 100 && cleanId && Number(fillPrice) > 0) {
+        await autoReentry.recordStopLossFill({
+            symbol,
+            positionSide,
+            direction: posDirection,
+            orderId: cleanId,
+            executedQty: effectiveQty,
+            fillPrice,
+        });
+    }
+    lastStatus = { at: Date.now(), message: `${symbol} 손절 주문 종료(${status})` };
+    onMutatedCallback?.();
+    await watchService.syncStreams();
+    if (rule.slEnabled && status !== 'CANCELED') {
+        scheduleCooldownRecheck(key, rule.slCooldown);
+    }
+    return true;
+}
 
-    try {
-        await exec.operationLock.run('sl-chase', async () => {
-            const current = activeOrders.get(key);
-            if (!current || current.orderId !== active.orderId) return;
-            try {
-                const response = await api.modifyOrder(params.params);
-                const classified = classifyModifyResponse(params.params, response);
-                if (classified.kind === 'CHASED') {
-                    current.price = String(classified.price);
-                    current.status = classified.status;
-                    lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${classified.price}` };
-                    onMutatedCallback?.();
-                }
-            } catch (error) {
-                if (isOrderAlreadyGoneError(error)) {
-                    activeOrders.delete(key);
-                    await watchService.syncStreams();
+async function sendChaseModify(key, bestSameSide) {
+    return executeChaseModify({
+        lockName: 'sl-chase',
+        getCurrent: () => activeOrders.get(key),
+        modifyIdGen,
+        bestSameSide,
+        onChased: ({ current, price }) => {
+            lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${price}` };
+            onMutatedCallback?.();
+        },
+        onGone: async (current, finalOrder) => {
+            await enqueue(async () => {
+                const finalStatus = finalOrder?.status;
+                if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(finalStatus)) {
+                    await settleTerminalSlOrder({
+                        key,
+                        symbol: current.symbol,
+                        positionSide: current.positionSide,
+                        side: current.side,
+                        orderId: current.orderId,
+                        status: finalStatus,
+                        price: finalOrder?.price ?? current.price,
+                        avgPrice: finalOrder?.avgPrice,
+                        executedQty: finalOrder?.executedQty ?? current.executedQty,
+                    });
                     return;
                 }
-                if (error?.kind === 'REJECTED') {
-                    // priceMatch=QUEUE 가 GTX 와 충돌할 경우 명시적 Maker 호가 수정으로 폴백한다.
-                    const fallbackParams = {
-                        symbol: current.symbol,
-                        orderId: current.orderId,
-                        side: current.side,
-                        quantity: current.origQty,
-                        price: String(bestSameSide),
-                        modifyId: modifyIdGen.next(Date.now()),
-                    };
-                    const response = await api.modifyOrder(fallbackParams).catch(() => null);
-                    if (response && String(response.orderId) === current.orderId && response.price) {
-                        current.price = String(response.price);
-                        current.status = response.status || current.status;
-                        lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${response.price}` };
-                        onMutatedCallback?.();
-                    }
+                if (activeOrders.get(key)?.orderId === String(current.orderId)) {
+                    activeOrders.delete(key);
+                    await watchService.syncStreams();
                 }
-            } finally {
-                const latest = activeOrders.get(key);
-                if (latest) {
-                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
-                }
-            }
-        });
-    } catch (error) {
-        if (!(error instanceof MutexBusyError)) {
-            active.expectedAmendments = active.expectedAmendments.filter((item) => item.modifyId !== modifyId);
-        }
-    }
+            });
+        },
+    });
 }
 
 async function evaluateKey(key) {
@@ -397,7 +373,7 @@ async function evaluateKey(key) {
         const result = await exec.operationLock.run('sl-auto', async () => {
             if (activeOrders.has(key)) return null;
             const rawPositions = await api.positionRiskFresh();
-            const { symbol, positionSide } = splitKey(key);
+            const { symbol, positionSide } = splitPositionKey(key);
             const fresh = pickPosition(rawPositions, symbol, positionSide);
             if (!fresh) {
                 positions.delete(key);
@@ -420,7 +396,7 @@ async function evaluateKey(key) {
             });
             if (!recheck.triggered) return null;
 
-            await autoReentry.abortDcaForStopLoss(key);
+            await autoDca.abortDcaForStopLoss(key);
             const placed = await runStopLossOrder({ position: freshPos, rule });
             if (placed?.kind === 'SL_PLACED') {
                 placed.message = `${placed.message} [진입 ${freshPos.entryPrice} · ${rule.slBasis} ${confirmPrice} · PnL ${recheck.pnl}$ ≤ -${rule.slLoss}$]`;
@@ -451,69 +427,32 @@ async function handleOrderEvent(order) {
         }
     }
     if (!matchedKey && !isManagedStopLossOrder({ c: cid })) return;
+    if (!matchedKey) {
+        matchedKey = order?.s ? positionKeyOf(order.s, order.ps || 'BOTH') : null;
+    }
     if (!matchedKey) return;
 
-    const active = activeOrders.get(matchedKey);
+    const active = activeOrders.get(matchedKey) || null;
     const status = order?.X;
-    if (order?.p) active.price = String(order.p);
-    if (order?.z !== undefined) active.executedQty = String(order.z);
-    if (status) active.status = status;
+    if (active) {
+        if (order?.p) active.price = String(order.p);
+        if (order?.z !== undefined) active.executedQty = String(order.z);
+        if (status) active.status = status;
+    }
 
-    if (status === 'FILLED') {
-        activeOrders.delete(matchedKey);
-        const rule = resolveRuleForPosition(config.rules, {
+    if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(status)) {
+        await settleTerminalSlOrder({
             key: matchedKey,
-            symbol: active.symbol,
-            positionSide: active.positionSide,
-        })?.rule || {};
-        const fillPrice = Number(order?.ap) > 0
-            ? String(order.ap)
-            : (Number(order?.L) > 0 ? String(order.L) : active.price);
-        const posDirection = active.side === 'SELL' ? 'LONG' : 'SHORT';
-        lastStatus = { at: Date.now(), message: `${active.symbol} 손절 체결 완료 (${active.executedQty} @ ${fillPrice})` };
-        api.clearAccountCache();
-        onMutatedCallback?.();
-        if (Number(rule.slPct) < 100) {
-            await autoReentry.recordStopLossFill({
-                symbol: active.symbol,
-                positionSide: active.positionSide,
-                direction: posDirection,
-                orderId: active.orderId,
-                executedQty: active.executedQty,
-                fillPrice,
-            });
-        }
-        await watchService.syncStreams();
-        if (rule.slEnabled) {
-            scheduleCooldownRecheck(matchedKey, rule.slCooldown);
-        }
-    } else if (status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED') {
-        activeOrders.delete(matchedKey);
-        const rule = resolveRuleForPosition(config.rules, {
-            key: matchedKey,
-            symbol: active.symbol,
-            positionSide: active.positionSide,
-        })?.rule || {};
-        if ((status === 'CANCELED' || status === 'EXPIRED') && Number(active.executedQty || 0) > 0 && Number(rule.slPct) < 100) {
-            const fillPrice = Number(order?.ap) > 0
-                ? String(order.ap)
-                : (Number(order?.L) > 0 ? String(order.L) : active.price);
-            const posDirection = active.side === 'SELL' ? 'LONG' : 'SHORT';
-            await autoReentry.recordStopLossFill({
-                symbol: active.symbol,
-                positionSide: active.positionSide,
-                direction: posDirection,
-                orderId: active.orderId,
-                executedQty: active.executedQty,
-                fillPrice,
-            });
-        }
-        lastStatus = { at: Date.now(), message: `${active.symbol} 손절 주문 종료(${status})` };
-        onMutatedCallback?.();
-        await watchService.syncStreams();
-        if (rule.slEnabled && status !== 'CANCELED') {
-            scheduleCooldownRecheck(matchedKey, rule.slCooldown);
-        }
+            symbol: active?.symbol || order?.s || splitPositionKey(matchedKey).symbol,
+            positionSide: active?.positionSide || order?.ps || splitPositionKey(matchedKey).positionSide || 'BOTH',
+            side: active?.side || order?.S || null,
+            orderId,
+            status,
+            price: order?.p ?? active?.price,
+            avgPrice: order?.ap,
+            lastPrice: order?.L,
+            executedQty: order?.z ?? active?.executedQty,
+        });
     }
 }
 
@@ -732,7 +671,7 @@ export function status() {
 export async function executeStopLossNow({ key, rule }) {
     await ensureReady();
     if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
-    const { symbol, positionSide } = splitKey(key);
+    const { symbol, positionSide } = splitPositionKey(key);
     if (!symbol) return { kind: 'REJECTED', message: '선택된 포지션이 없습니다' };
 
     return exec.operationLock.run('sl-place', async () => {
