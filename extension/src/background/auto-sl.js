@@ -7,8 +7,15 @@ import * as autoTp from './auto-tp.js';
 import { cancelOrdersSafe, executeChaseModify, placeGtxCloseWithRetry } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
-import { STALE_PRICE_MS, createModifyIdGenerator, positionKeyOf, splitPositionKey } from '../core/chase.js';
-import { pickPosition } from '../core/watch.js';
+import {
+    STALE_PRICE_MS,
+    createModifyIdGenerator,
+    createSettledOrderTracker,
+    isTerminalOrderStatus,
+    positionKeyOf,
+    splitPositionKey,
+} from '../core/chase.js';
+import { createSerialQueue, pickPosition } from '../core/watch.js';
 import { isGlobalRuleKey, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
 import {
     buildStopLossOrderParams,
@@ -27,7 +34,7 @@ let config = { rules: {}, baselines: {} };
 let loaded = false;
 let loadPromise = null;
 let slSequence = 0;
-let queue = Promise.resolve();
+const enqueue = createSerialQueue();
 let onMutatedCallback = null;
 
 const modifyIdGen = createModifyIdGenerator();
@@ -36,27 +43,11 @@ const latestPrices = new Map();
 const activeOrders = new Map();
 const cooldowns = new Map();
 const cooldownTimers = new Map();
-const settledOrderIds = new Set();
+const settledOrders = createSettledOrderTracker(200);
 let lastStatus = null;
-
-function markSettledOrder(orderId) {
-    const id = String(orderId ?? '');
-    if (!id) return;
-    settledOrderIds.add(id);
-    if (settledOrderIds.size > 200) {
-        const oldest = settledOrderIds.values().next().value;
-        if (oldest !== undefined) settledOrderIds.delete(oldest);
-    }
-}
 
 export function setOnMutated(cb) {
     onMutatedCallback = cb;
-}
-
-function enqueue(task) {
-    const run = queue.then(task, task);
-    queue = run.catch(() => { });
-    return run;
 }
 
 function saveConfig() {
@@ -235,13 +226,13 @@ async function settleTerminalSlOrder({
     executedQty = '0',
 }) {
     const cleanId = String(orderId ?? '');
-    if (cleanId && settledOrderIds.has(cleanId)) return false;
+    if (settledOrders.has(cleanId)) return false;
 
     const active = activeOrders.get(key);
     if (active && (!cleanId || active.orderId === cleanId)) {
         activeOrders.delete(key);
     }
-    if (cleanId) markSettledOrder(cleanId);
+    settledOrders.mark(cleanId);
 
     const rule = resolveRuleForPosition(config.rules, {
         key,
@@ -308,7 +299,7 @@ async function sendChaseModify(key, bestSameSide) {
         onGone: async (current, finalOrder) => {
             await enqueue(async () => {
                 const finalStatus = finalOrder?.status;
-                if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(finalStatus)) {
+                if (isTerminalOrderStatus(finalStatus)) {
                     await settleTerminalSlOrder({
                         key,
                         symbol: current.symbol,
@@ -440,7 +431,7 @@ async function handleOrderEvent(order) {
         if (status) active.status = status;
     }
 
-    if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(status)) {
+    if (isTerminalOrderStatus(status)) {
         await settleTerminalSlOrder({
             key: matchedKey,
             symbol: active?.symbol || order?.s || splitPositionKey(matchedKey).symbol,
@@ -495,25 +486,27 @@ async function reconcileState() {
         .map(([key]) => key);
     if (!enabledKeys.length && activeOrders.size === 0) return;
 
-    const rawPositions = await api.positionRiskFresh();
+    const rawPositions = await api.positionRiskFresh().catch(() => null);
     const activeMatchedKeys = [];
-    const seenKeys = new Set();
-    for (const raw of Array.isArray(rawPositions) ? rawPositions : []) {
-        const found = pickPosition([raw], raw?.symbol, raw?.positionSide);
-        if (!found) continue;
-        const key = `${raw.symbol}:${found.positionSide}`;
-        seenKeys.add(key);
-        const resolved = resolveRuleForPosition(config.rules, { key, symbol: raw.symbol, positionSide: found.positionSide });
-        if (!resolved?.rule?.slEnabled) continue;
-        const enriched = { ...found, key, symbol: raw.symbol };
-        positions.set(key, enriched);
-        setBaselineFor(key, enriched.sizeAbs);
-        activeMatchedKeys.push(key);
-    }
-    for (const key of [...positions.keys()]) {
-        if (!seenKeys.has(key)) {
-            positions.delete(key);
-            setBaselineFor(key, '0');
+    if (Array.isArray(rawPositions)) {
+        const seenKeys = new Set();
+        for (const raw of rawPositions) {
+            const found = pickPosition([raw], raw?.symbol, raw?.positionSide);
+            if (!found) continue;
+            const key = `${raw.symbol}:${found.positionSide}`;
+            seenKeys.add(key);
+            const resolved = resolveRuleForPosition(config.rules, { key, symbol: raw.symbol, positionSide: found.positionSide });
+            if (!resolved?.rule?.slEnabled) continue;
+            const enriched = { ...found, key, symbol: raw.symbol };
+            positions.set(key, enriched);
+            setBaselineFor(key, enriched.sizeAbs);
+            activeMatchedKeys.push(key);
+        }
+        for (const key of [...positions.keys()]) {
+            if (!seenKeys.has(key)) {
+                positions.delete(key);
+                setBaselineFor(key, '0');
+            }
         }
     }
 

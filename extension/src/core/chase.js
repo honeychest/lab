@@ -4,6 +4,41 @@ export const DEFAULT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPe
 export const CHASE_RETRY_OFFSETS = Object.freeze([0, 0, 1, 2]);
 export const CHASE_RETRY_DELAY_MS = 120;
 export const STALE_PRICE_MS = 15_000;
+export const TERMINAL_ORDER_STATUSES = Object.freeze(new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']));
+
+export function isTerminalOrderStatus(status) {
+    return TERMINAL_ORDER_STATUSES.has(status);
+}
+
+/** 중복 체결 정산을 막기 위해 최근 종결된 주문 번호를 제한 개수까지 추적한다. */
+export function createSettledOrderTracker(limit = 200) {
+    const ids = new Set();
+    const max = Math.max(1, Math.floor(Number(limit) || 200));
+    return {
+        has(orderId) {
+            const id = String(orderId ?? '');
+            return Boolean(id) && ids.has(id);
+        },
+        mark(orderId) {
+            const id = String(orderId ?? '');
+            if (!id) return;
+            ids.add(id);
+            if (ids.size > max) {
+                const oldest = ids.values().next().value;
+                if (oldest !== undefined) ids.delete(oldest);
+            }
+        },
+    };
+}
+
+/** 1 이상의 최대 횟수 입력을 파싱한다(미지정만 fallback, 0·빈 문자열은 0 반환으로 안전 대기). */
+export function parsePositiveCount(raw, { fallback = 4, cap = 20 } = {}) {
+    if (raw === undefined || raw === null) return fallback;
+    const text = String(raw).trim();
+    const num = Math.floor(Number(text));
+    if (!text || !Number.isFinite(num) || num <= 0) return 0;
+    return Math.min(cap, num);
+}
 
 export function positionKeyOf(symbol, positionSide = 'BOTH') {
     return `${symbol}:${positionSide}`;

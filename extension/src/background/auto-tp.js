@@ -8,11 +8,13 @@ import { toSymbolRules } from '../core/filters.js';
 import {
     STALE_PRICE_MS,
     createModifyIdGenerator,
+    createSettledOrderTracker,
     isPostOnlyRejectError,
+    isTerminalOrderStatus,
     positionKeyOf,
     splitPositionKey,
 } from '../core/chase.js';
-import { pickPosition } from '../core/watch.js';
+import { createSerialQueue, pickPosition } from '../core/watch.js';
 import {
     buildTakeProfitPlan,
     evaluateTakeProfitExceeded,
@@ -32,7 +34,7 @@ let config = { rules: {}, placedOrders: {} };
 let loaded = false;
 let loadPromise = null;
 let tpSequence = 0;
-let queue = Promise.resolve();
+const enqueue = createSerialQueue();
 let onMutatedCallback = null;
 const modifyIdGen = createModifyIdGenerator();
 const positions = new Map();
@@ -42,6 +44,7 @@ const activeChaseOrders = new Map();
 const pendingWaitEvalKeys = new Set();
 const lastSynced = new Map();
 const selfCancelingOrderIds = new Set();
+const settledChaseOrders = createSettledOrderTracker(200);
 const cancelGraceTimers = new Map();
 const cancelGraceUntil = new Map();
 let lastStatus = null;
@@ -52,12 +55,6 @@ export function invalidateKey(key) {
 
 export function setOnMutated(cb) {
     onMutatedCallback = cb;
-}
-
-function enqueue(task) {
-    const run = queue.then(task, task);
-    queue = run.catch(() => {});
-    return run;
 }
 
 function wantsPrivate() {
@@ -104,6 +101,42 @@ function registerActiveTpChase(key, order, fallbackSide) {
     });
 }
 
+async function settleTerminalTpChase({ key, symbol, positionSide, orderId, status, price }) {
+    const id = String(orderId ?? '');
+    if (settledChaseOrders.has(id)) return;
+    settledChaseOrders.mark(id);
+    activeChaseOrders.delete(key);
+    if (config.placedOrders?.[id]) {
+        delete config.placedOrders[id];
+        await saveConfig().catch(() => {});
+    }
+    if (status === 'FILLED') {
+        clearCancelGrace(key);
+        lastSynced.delete(key);
+        await clearExceededWait(key);
+        api.clearAccountCache();
+        await watchService.syncStreams().catch(() => {});
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} 익절 Chase 체결 완료 (${price})`,
+        };
+        onMutatedCallback?.();
+        return;
+    }
+    await watchService.syncStreams().catch(() => {});
+    if (selfCancelingOrderIds.delete(id)) return;
+    const resolved = resolveRuleForPosition(config.rules, { key, symbol, positionSide });
+    if (resolved?.rule?.autoTp && status === 'CANCELED') {
+        lastSynced.delete(key);
+        scheduleCancelGraceRecheck(key, CANCEL_GRACE_MS);
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} 익절 Chase 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
+        };
+        onMutatedCallback?.();
+    }
+}
+
 async function sendTpChaseModify(key, bestSameSide) {
     return executeChaseModify({
         lockName: 'tp-chase',
@@ -117,9 +150,25 @@ async function sendTpChaseModify(key, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 익절 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async () => {
-            activeChaseOrders.delete(key);
-            await watchService.syncStreams();
+        onGone: async (current, finalOrder) => {
+            await enqueue(async () => {
+                if (isTerminalOrderStatus(finalOrder?.status)) {
+                    const fillPrice = Number(finalOrder?.avgPrice) > 0
+                        ? String(finalOrder.avgPrice)
+                        : String(finalOrder?.price ?? current.price);
+                    await settleTerminalTpChase({
+                        key,
+                        symbol: current.symbol,
+                        positionSide: current.positionSide,
+                        orderId: current.orderId,
+                        status: finalOrder.status,
+                        price: fillPrice,
+                    });
+                    return;
+                }
+                activeChaseOrders.delete(key);
+                await watchService.syncStreams();
+            });
         },
     });
 }
@@ -819,40 +868,15 @@ async function handleOrderEvent(order) {
         if (order?.z !== undefined) active.executedQty = String(order.z);
         if (status) active.status = status;
 
-        if (status === 'FILLED') {
-            activeChaseOrders.delete(chaseKey);
-            if (config.placedOrders?.[orderId]) {
-                delete config.placedOrders[orderId];
-                await saveConfig().catch(() => {});
-            }
-            clearCancelGrace(chaseKey);
-            lastSynced.delete(chaseKey);
-            await watchService.syncStreams().catch(() => {});
-            lastStatus = {
-                at: Date.now(),
-                message: `${symbol} 익절 Chase 체결 완료 (${order.p})`,
-            };
-            onMutatedCallback?.();
-            return;
-        }
-        if (status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED') {
-            activeChaseOrders.delete(chaseKey);
-            if (config.placedOrders?.[orderId]) {
-                delete config.placedOrders[orderId];
-                await saveConfig().catch(() => {});
-            }
-            await watchService.syncStreams().catch(() => {});
-            if (selfCancelingOrderIds.delete(orderId)) return;
-            const resolved = resolveRuleForPosition(config.rules, { key: chaseKey, symbol, positionSide });
-            if (resolved?.rule?.autoTp && status === 'CANCELED') {
-                lastSynced.delete(chaseKey);
-                scheduleCancelGraceRecheck(chaseKey, CANCEL_GRACE_MS);
-                lastStatus = {
-                    at: Date.now(),
-                    message: `${symbol} 익절 Chase 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
-                };
-                onMutatedCallback?.();
-            }
+        if (isTerminalOrderStatus(status)) {
+            await settleTerminalTpChase({
+                key: chaseKey,
+                symbol,
+                positionSide,
+                orderId,
+                status,
+                price: order?.p ?? active.price,
+            });
             return;
         }
         if (order?.x === 'AMENDMENT' && !hasAutoTpQtyChanged(order, config.placedOrders)) {
@@ -861,6 +885,8 @@ async function handleOrderEvent(order) {
     }
 
     if (status === 'FILLED') {
+        if (settledChaseOrders.has(orderId)) return;
+        settledChaseOrders.mark(orderId);
         if (isTp || config.placedOrders?.[orderId]) {
             if (config.placedOrders?.[orderId]) {
                 delete config.placedOrders[orderId];

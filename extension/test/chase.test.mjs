@@ -7,10 +7,13 @@ import {
     chaseParamsOf,
     classifyModifyResponse,
     createModifyIdGenerator,
+    createSettledOrderTracker,
     formatPrice,
     formatQuantity,
     isOrderAlreadyGoneError,
     isPostOnlyRejectError,
+    isTerminalOrderStatus,
+    parsePositiveCount,
     positionKeyOf,
     sameOrder,
     splitPositionKey,
@@ -226,4 +229,21 @@ test('공통 Chase 상수, 포지션 키 분리/조합 및 오류 코드 판별�
     assert.equal(isOrderAlreadyGoneError({ code: -5022 }), false);
     assert.equal(isPostOnlyRejectError({ code: -5022 }), true);
     assert.equal(isPostOnlyRejectError({ code: -2011 }), false);
+    assert.equal(isTerminalOrderStatus('FILLED'), true);
+    assert.equal(isTerminalOrderStatus('CANCELED'), true);
+    assert.equal(isTerminalOrderStatus('NEW'), false);
+
+    assert.equal(parsePositiveCount(undefined, { fallback: 4, cap: 10 }), 4);
+    assert.equal(parsePositiveCount('', { fallback: 4, cap: 10 }), 0);
+    assert.equal(parsePositiveCount('0', { fallback: 4, cap: 10 }), 0);
+    assert.equal(parsePositiveCount('15', { fallback: 4, cap: 10 }), 10);
+
+    const tracker = createSettledOrderTracker(2);
+    tracker.mark('101');
+    tracker.mark('102');
+    assert.equal(tracker.has('101'), true);
+    tracker.mark('103');
+    assert.equal(tracker.has('101'), false);
+    assert.equal(tracker.has('102'), true);
+    assert.equal(tracker.has('103'), true);
 });

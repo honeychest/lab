@@ -8,9 +8,22 @@ import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
 import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
-import { STALE_PRICE_MS, createModifyIdGenerator, positionKeyOf, splitPositionKey } from '../core/chase.js';
-import { createSerialQueue, pickPosition, pnlAt } from '../core/watch.js';
-import { isGlobalRuleKey, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
+import {
+    STALE_PRICE_MS,
+    createModifyIdGenerator,
+    createSettledOrderTracker,
+    isTerminalOrderStatus,
+    parsePositiveCount,
+    positionKeyOf,
+    splitPositionKey,
+} from '../core/chase.js';
+import { computePnlText, createSerialQueue, pickPosition } from '../core/watch.js';
+import {
+    defaultAutoRuleFor,
+    isGlobalRuleKey,
+    parseAccountUpdatePositions,
+    resolveRuleForPosition,
+} from '../core/take-profit.js';
 import {
     DCA_MAX_COUNT_CAP,
     buildReentryEntryParams,
@@ -26,7 +39,6 @@ import {
 const STORAGE_KEY = 'autoDcaConfig';
 const ERROR_COOLDOWN_MS = 5_000;
 const PEAK_PERSIST_INTERVAL_MS = 1_000;
-const TERMINAL_ORDER_STATUSES = new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']);
 
 const enqueue = createSerialQueue();
 const modifyIdGen = createModifyIdGenerator();
@@ -37,18 +49,8 @@ const activeOrders = new Map();
 const cooldowns = new Map();
 const diagMap = new Map();
 const selfCancelingOrderIds = new Set();
-const settledOrderIds = new Set();
+const settledOrders = createSettledOrderTracker(200);
 const pendingEvalKeys = new Set();
-
-function markSettledOrder(orderId) {
-    const id = String(orderId ?? '');
-    if (!id) return;
-    settledOrderIds.add(id);
-    if (settledOrderIds.size > 200) {
-        const oldest = settledOrderIds.values().next().value;
-        if (oldest !== undefined) settledOrderIds.delete(oldest);
-    }
-}
 
 let config = { rules: {}, states: {} };
 let readyPromise = null;
@@ -58,29 +60,20 @@ let orderSeq = 0;
 let lastPeakPersistAt = 0;
 let dirty = false;
 
-function isBtcGroupSymbol(symbol) {
-    const upper = String(symbol || '').toUpperCase();
-    return upper === '__GLOBAL_BTC__' || upper.startsWith('BTC');
-}
-
 function defaultGapFor(symbol) {
-    return isBtcGroupSymbol(symbol) ? '400' : '1';
+    return defaultAutoRuleFor(symbol).dcaGap;
 }
 
 function defaultOffsetFor(symbol) {
-    return isBtcGroupSymbol(symbol) ? '100' : '0.3';
+    return defaultAutoRuleFor(symbol).dcaOffset;
 }
 
 function defaultUnitFor(symbol) {
-    return isBtcGroupSymbol(symbol) ? 'USD' : 'PCT';
+    return defaultAutoRuleFor(symbol).dcaUnit;
 }
 
 function maxCountFor(raw, fallback = 4, cap = DCA_MAX_COUNT_CAP) {
-    if (raw === undefined || raw === null) return fallback;
-    const text = String(raw).trim();
-    const num = Math.floor(Number(text));
-    if (!text || !Number.isFinite(num) || num <= 0) return 0;
-    return Math.min(cap, num);
+    return parsePositiveCount(raw, { fallback, cap });
 }
 
 function qtyPctFor(raw, fallback = '100') {
@@ -92,11 +85,7 @@ function qtyPctFor(raw, fallback = '100') {
 }
 
 function computePnlString(position, refPrice) {
-    try {
-        return D.trimDecimalText(pnlAt(position, refPrice), 8);
-    } catch {
-        return null;
-    }
+    return computePnlText(position, refPrice);
 }
 
 async function persistConfig() {
@@ -527,7 +516,7 @@ async function settleTerminalOrder({
     executedQty = '0',
 }) {
     const cleanId = String(orderId ?? '');
-    if (cleanId && settledOrderIds.has(cleanId)) return false;
+    if (settledOrders.has(cleanId)) return false;
 
     const active = activeOrders.get(key);
     if (active && (!cleanId || active.orderId === cleanId)) {
@@ -540,7 +529,7 @@ async function settleTerminalOrder({
         return false;
     }
 
-    if (cleanId) markSettledOrder(cleanId);
+    settledOrders.mark(cleanId);
     const prev = config.states[key] || { count: 0 };
     const settled = settleDcaFillState({
         prevState: prev,
@@ -580,7 +569,7 @@ async function chaseOrderForKey(key, book) {
         onGone: async (current, finalOrder) => {
             await enqueue(async () => {
                 const finalStatus = finalOrder?.status;
-                if (TERMINAL_ORDER_STATUSES.has(finalStatus)) {
+                if (isTerminalOrderStatus(finalStatus)) {
                     await settleTerminalOrder({
                         key,
                         symbol: current.symbol,
@@ -620,7 +609,7 @@ async function abortChaseOrder(key, refPrice, reason) {
             const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
             const prev = config.states[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
             if (finalOrder?.status === 'FILLED' || Number(execQty) > 0) {
-                markSettledOrder(orderId);
+                settledOrders.mark(orderId);
                 const settled = settleDcaFillState({
                     prevState: prev,
                     status: finalOrder?.status || 'FILLED',
@@ -787,7 +776,7 @@ async function handleOrderEvent(order) {
         if (statusText) active.status = statusText;
     }
 
-    if (TERMINAL_ORDER_STATUSES.has(statusText)) {
+    if (isTerminalOrderStatus(statusText)) {
         await settleTerminalOrder({
             key: matchedKey,
             symbol: active?.symbol || order?.s || splitPositionKey(matchedKey).symbol,
@@ -873,7 +862,7 @@ async function reconcileState() {
 
     if (Array.isArray(openOrderLists) && openOrderLists.length) {
         for (const o of openOrderLists.flat()) {
-            if (!isManagedDcaOrder(o) || TERMINAL_ORDER_STATUSES.has(o.status)) continue;
+            if (!isManagedDcaOrder(o) || isTerminalOrderStatus(o.status)) continue;
             const k = positionKeyOf(o.symbol, o.positionSide || 'BOTH');
             if (!activeOrders.has(k) && positions.has(k)) {
                 const pos = positions.get(k);

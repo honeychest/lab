@@ -7,7 +7,14 @@ import * as watchService from './watch.js';
 import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
-import { createModifyIdGenerator, isOrderAlreadyGoneError, isPostOnlyRejectError } from '../core/chase.js';
+import {
+    createModifyIdGenerator,
+    createSettledOrderTracker,
+    isOrderAlreadyGoneError,
+    isPostOnlyRejectError,
+    isTerminalOrderStatus,
+} from '../core/chase.js';
+import { createSerialQueue } from '../core/watch.js';
 import {
     alignEntryQuantity,
     buildCandleEntryParams,
@@ -16,24 +23,17 @@ import {
     makerEntryPrice,
 } from '../core/candle-order.js';
 
-const TERMINAL_ORDER_STATUSES = new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']);
-
 const activeChases = new Map();
+const settledOrders = createSettledOrderTracker(200);
 const modifyIdGen = createModifyIdGenerator();
 let ceSequence = 0;
-let queue = Promise.resolve();
+const enqueue = createSerialQueue();
 let onMutatedCallback = null;
 let lastStatus = null;
 let initialized = false;
 
 export function setOnMutated(cb) {
     onMutatedCallback = cb;
-}
-
-function enqueue(task) {
-    const run = queue.then(task, task);
-    queue = run.catch(() => {});
-    return run;
 }
 
 function wantsPrivate() {
@@ -62,6 +62,22 @@ function registerActiveChase(order, direction) {
     });
 }
 
+async function settleTerminalCandleChase({ orderId, symbol, direction, status, origQty, price, avgPrice }) {
+    const id = String(orderId ?? '');
+    if (settledOrders.has(id)) return;
+    settledOrders.mark(id);
+    activeChases.delete(id);
+    await watchService.syncStreams();
+    const fillPrice = Number(avgPrice) > 0 ? String(avgPrice) : String(price ?? '-');
+    if (status === 'FILLED') {
+        api.clearAccountCache();
+        lastStatus = { at: Date.now(), message: `${symbol} ${direction} Chase 체결 완료 (${origQty} @ ${fillPrice})` };
+    } else {
+        lastStatus = { at: Date.now(), message: `${symbol} ${direction} Chase 종료 (${status})` };
+    }
+    onMutatedCallback?.();
+}
+
 async function sendChaseModify(orderId, bestSameSide) {
     return executeChaseModify({
         lockName: 'candle-chase',
@@ -72,10 +88,24 @@ async function sendChaseModify(orderId, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async () => {
-            activeChases.delete(orderId);
-            await watchService.syncStreams();
-            onMutatedCallback?.();
+        onGone: async (current, finalOrder) => {
+            await enqueue(async () => {
+                if (isTerminalOrderStatus(finalOrder?.status)) {
+                    await settleTerminalCandleChase({
+                        orderId,
+                        symbol: current.symbol,
+                        direction: current.direction,
+                        status: finalOrder.status,
+                        origQty: finalOrder.origQty ?? current.origQty,
+                        price: finalOrder.price ?? current.price,
+                        avgPrice: finalOrder.avgPrice,
+                    });
+                    return;
+                }
+                activeChases.delete(orderId);
+                await watchService.syncStreams();
+                onMutatedCallback?.();
+            });
         },
     });
 }
@@ -89,15 +119,17 @@ async function handleOrderEvent(order) {
     if (order.z !== undefined) entry.executedQty = String(order.z);
     if (order.X) entry.status = order.X;
 
-    if (TERMINAL_ORDER_STATUSES.has(order.X)) {
-        activeChases.delete(id);
-        await watchService.syncStreams();
-        if (order.X === 'FILLED') {
-            api.clearAccountCache();
-            lastStatus = { at: Date.now(), message: `${entry.symbol} ${entry.direction} Chase 체결 완료 (${entry.origQty} @ ${entry.price})` };
-        } else {
-            lastStatus = { at: Date.now(), message: `${entry.symbol} ${entry.direction} Chase 종료 (${order.X})` };
-        }
+    if (isTerminalOrderStatus(order.X)) {
+        await settleTerminalCandleChase({
+            orderId: id,
+            symbol: entry.symbol,
+            direction: entry.direction,
+            status: order.X,
+            origQty: entry.origQty,
+            price: entry.price,
+            avgPrice: order.ap,
+        });
+        return;
     }
     onMutatedCallback?.();
 }
@@ -108,9 +140,19 @@ async function reconcileActive() {
     for (const [id, entry] of [...activeChases.entries()]) {
         try {
             const actual = await api.orderById(entry.symbol, id);
-            if (!actual || TERMINAL_ORDER_STATUSES.has(actual.status)) {
+            if (!actual) {
                 activeChases.delete(id);
                 changed = true;
+            } else if (isTerminalOrderStatus(actual.status)) {
+                await settleTerminalCandleChase({
+                    orderId: id,
+                    symbol: entry.symbol,
+                    direction: entry.direction,
+                    status: actual.status,
+                    origQty: actual.origQty ?? entry.origQty,
+                    price: actual.price ?? entry.price,
+                    avgPrice: actual.avgPrice,
+                });
             } else {
                 entry.price = String(actual.price);
                 entry.executedQty = String(actual.executedQty ?? '0');

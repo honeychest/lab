@@ -641,3 +641,12 @@ export function restNeeds(watches = [], connectionStates = {}) {
 }
 
 export const requiredRest = restNeeds;
+
+/** 포지션과 기준가격으로 미실현 손익 문자열을 안전하게 계산한다. */
+export function computePnlText(position, refPrice, maxDecimals = 8) {
+    try {
+        return D.trimDecimalText(pnlAt(position, refPrice), maxDecimals);
+    } catch {
+        return null;
+    }
+}

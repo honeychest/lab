@@ -8,9 +8,17 @@ import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
 import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
-import { STALE_PRICE_MS, createModifyIdGenerator, positionKeyOf, splitPositionKey } from '../core/chase.js';
+import {
+    STALE_PRICE_MS,
+    createModifyIdGenerator,
+    createSettledOrderTracker,
+    isTerminalOrderStatus,
+    parsePositiveCount,
+    positionKeyOf,
+    splitPositionKey,
+} from '../core/chase.js';
 import { createSerialQueue, pickPosition } from '../core/watch.js';
-import { parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
+import { defaultAutoRuleFor, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
 import {
     buildReentryEntryParams,
     evaluateReentrySlot,
@@ -36,18 +44,8 @@ const activeOrders = new Map();    // key -> active REENTRY chase record
 const cooldowns = new Map();       // key -> timestamp ms
 const slotDiag = new Map();        // key -> reentry diagnostic
 const selfCancelingOrderIds = new Set();
-const settledOrderIds = new Set();
+const settledOrders = createSettledOrderTracker(200);
 const pendingEvalKeys = new Set();
-
-function markSettledOrder(orderId) {
-    const id = String(orderId ?? '');
-    if (!id) return;
-    settledOrderIds.add(id);
-    if (settledOrderIds.size > 200) {
-        const oldest = settledOrderIds.values().next().value;
-        if (oldest !== undefined) settledOrderIds.delete(oldest);
-    }
-}
 
 let config = {
     rules: {},
@@ -65,43 +63,24 @@ let dirty = false;
 const keyFor = positionKeyOf;
 const splitKey = splitPositionKey;
 
-function isBtcGroupSymbol(symbol) {
-    const upper = String(symbol || '').toUpperCase();
-    return upper === '__GLOBAL_BTC__' || upper.startsWith('BTC');
-}
-
 function defaultOffsetFor(symbol) {
-    return isBtcGroupSymbol(symbol) ? '100' : '0.3';
+    return defaultAutoRuleFor(symbol).reentryOffset;
 }
 
 function defaultUnitFor(symbol) {
-    return isBtcGroupSymbol(symbol) ? 'USD' : 'PCT';
+    return defaultAutoRuleFor(symbol).reentryUnit;
 }
 
 function maxCountFor(raw, fallback = 3, cap = 20) {
-    const num = Math.floor(Number(raw) || fallback);
-    return Math.max(1, Math.min(cap, num));
-}
-
-function formatScaled(value, decimals = 8) {
-    const raw = D.format(value, decimals);
-    return raw.includes('.') ? raw.replace(/0+$/, '').replace(/\.$/, '') : raw;
+    return parsePositiveCount(raw, { fallback, cap });
 }
 
 function formatDecimalDiff(a, b) {
     try {
         const diff = D.fromString(String(a)) - D.fromString(String(b));
-        return diff <= 0n ? '0' : formatScaled(diff, 8);
+        return diff <= 0n ? '0' : D.trimDecimalText(diff, 8);
     } catch {
         return '0';
-    }
-}
-
-function computePnlString(position, refPrice) {
-    try {
-        return formatScaled(pnlAt(position, refPrice), 8);
-    } catch {
-        return null;
     }
 }
 
@@ -669,7 +648,7 @@ async function settleTerminalReentry({
     slotId = null,
 }) {
     const cleanId = String(orderId ?? '');
-    if (cleanId && settledOrderIds.has(cleanId)) return false;
+    if (settledOrders.has(cleanId)) return false;
 
     const active = activeOrders.get(key);
     if (active && (!cleanId || active.orderId === cleanId)) {
@@ -682,7 +661,7 @@ async function settleTerminalReentry({
         return false;
     }
 
-    if (cleanId) markSettledOrder(cleanId);
+    settledOrders.mark(cleanId);
     const list = config.slots[key] || [];
     const targetSlotId = slotId ?? active?.slot?.id;
     const nextSlots = targetSlotId
@@ -730,7 +709,7 @@ async function chaseOrderForKey(key, book) {
         onGone: async (current, finalOrder) => {
             await enqueue(async () => {
                 const finalStatus = finalOrder?.status;
-                if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(finalStatus)) {
+                if (isTerminalOrderStatus(finalStatus)) {
                     await settleTerminalReentry({
                         key,
                         symbol: current.symbol,
@@ -772,7 +751,7 @@ async function abortChaseOrder(key, refPrice, reason) {
             const slot = list.find((item) => item.id === active.slot?.id);
             const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
             if (finalOrder?.status === 'FILLED') {
-                markSettledOrder(orderId);
+                settledOrders.mark(orderId);
                 config.slots[key] = list.filter((item) => item.id !== active.slot?.id);
                 if (!config.slots[key].length) delete config.slots[key];
                 config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
@@ -979,7 +958,7 @@ async function handleOrderEvent(order) {
         if (statusText) active.status = statusText;
     }
 
-    if (['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'].includes(statusText)) {
+    if (isTerminalOrderStatus(statusText)) {
         await settleTerminalReentry({
             key: matchedKey,
             symbol: active?.symbol || order?.s || splitKey(matchedKey).symbol,
@@ -1138,6 +1117,7 @@ async function reconcileState() {
         if (changed) await persistConfig();
     }
 
+    onMutatedCallback?.();
     await watchService.syncStreams();
 }
 
