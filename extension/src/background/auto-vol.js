@@ -4,14 +4,20 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
-import { cancelOrdersSafe, executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
+import {
+    cancelOrdersSafe,
+    placeGtxWithOffsets,
+    reconcileTrackedOrder,
+    runTrackedChaseModify,
+    syncActiveOrderEvent,
+} from './chase-runner.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
     createModifyIdGenerator,
     createSettledOrderTracker,
-    isOrderAlreadyGoneError,
     isTerminalOrderStatus,
+    normalizeSymbol,
     positionKeyOf,
 } from '../core/chase.js';
 import { parseAccountUpdatePositions } from '../core/take-profit.js';
@@ -26,6 +32,7 @@ import {
     normalizeVolConfig,
     volClientOrderId,
     volEntryPrice,
+    volJobKey,
 } from '../core/volume-dca.js';
 
 const STORAGE_KEY = 'autoVolState';
@@ -50,11 +57,6 @@ export function setOnMutated(cb) {
     onMutatedCallback = cb;
 }
 
-function normalizeSymbol(symbol) {
-    const clean = String(symbol || '').trim().toUpperCase();
-    return /^[A-Z0-9]{4,20}$/.test(clean) ? clean : null;
-}
-
 function notifyUi({ force = false } = {}) {
     const now = Date.now();
     if (!force && (now - lastUiNotifyAt) < UI_NOTIFY_THROTTLE_MS) return;
@@ -64,8 +66,8 @@ function notifyUi({ force = false } = {}) {
 
 async function persistState() {
     const serializedJobs = {};
-    for (const [symbol, job] of jobs.entries()) {
-        serializedJobs[symbol] = job;
+    for (const [jobKey, job] of jobs.entries()) {
+        serializedJobs[jobKey] = job;
     }
     await chrome.storage.local.set({
         [STORAGE_KEY]: {
@@ -75,32 +77,8 @@ async function persistState() {
     }).catch(() => {});
 }
 
-function wantsPrivate() {
-    return jobs.size > 0;
-}
-
-function marketStreams() {
-    const streams = new Set();
-    for (const job of jobs.values()) {
-        const signalSym = (job.config.signalSymbol || job.config.symbol).toLowerCase();
-        streams.add(`${signalSym}@kline_${job.config.interval}`);
-        if (job.config.lossOnly) {
-            streams.add(`${job.config.symbol.toLowerCase()}@aggTrade`);
-        }
-    }
-    return [...streams];
-}
-
-function publicStreams() {
-    return [...new Set(
-        [...jobs.values()]
-            .filter((job) => Boolean(job.activeOrder))
-            .map((job) => `${job.config.symbol.toLowerCase()}@bookTicker`),
-    )];
-}
-
-function finishJob(symbol, message) {
-    jobs.delete(symbol);
+function finishJob(jobKey, message) {
+    jobs.delete(jobKey);
     lastStatus = { at: Date.now(), message };
     persistState();
     watchService.syncStreams().catch(() => {});
@@ -108,9 +86,17 @@ function finishJob(symbol, message) {
 }
 
 function positionForJob(job) {
-    const direct = positions.get(positionKeyOf(job.config.symbol, job.positionSide));
+    const symbol = job.config.symbol;
+    const dir = job.config.direction;
+    const direct = positions.get(positionKeyOf(symbol, job.positionSide));
     if (direct) return direct;
-    return [...positions.values()].find((p) => p?.symbol === job.config.symbol) || null;
+    return [...positions.values()].find((p) => {
+        if (p?.symbol !== symbol) return false;
+        const amt = Number(p.positionAmt || 0);
+        if (p.positionSide === dir) return true;
+        if (p.positionSide === 'BOTH') return dir === 'LONG' ? amt > 0 : amt < 0;
+        return false;
+    }) || null;
 }
 
 function computeJobEvaluation(job) {
@@ -142,17 +128,18 @@ function computeJobEvaluation(job) {
     return result;
 }
 
-async function placeVolEntryOrder(symbol, triggerOpenTime) {
-    const job = jobs.get(symbol);
+async function placeVolEntryOrder(jobKey, triggerOpenTime) {
+    const job = jobs.get(jobKey);
     if (!job || job.activeOrder || job.triggeredOpenTime === triggerOpenTime) return;
     if (job.executedCount >= job.config.maxCount) return;
+    const symbol = job.config.symbol;
     if (!(await hasCredentials())) {
-        finishJob(symbol, `${symbol} 거래량 진입 중단: API 키가 없습니다`);
+        finishJob(jobKey, `${symbol} ${job.config.direction} 거래량 진입 중단: API 키가 없습니다`);
         return;
     }
 
     await exec.operationLock.run('vol-place', async () => {
-        const latestJob = jobs.get(symbol);
+        const latestJob = jobs.get(jobKey);
         if (!latestJob || latestJob.activeOrder || latestJob.triggeredOpenTime === triggerOpenTime) return;
         if (latestJob.executedCount >= latestJob.config.maxCount) return;
 
@@ -207,7 +194,7 @@ async function placeVolEntryOrder(symbol, triggerOpenTime) {
         });
 
         if (!placed.ok) {
-            lastStatus = { at: Date.now(), message: `${symbol} 거래량 신호 발주 실패: ${placed.reason}` };
+            lastStatus = { at: Date.now(), message: `${symbol} ${latestJob.config.direction} 거래량 발주 실패: ${placed.reason}` };
             latestJob.triggeredOpenTime = triggerOpenTime;
             await persistState();
             notifyUi({ force: true });
@@ -231,8 +218,8 @@ async function placeVolEntryOrder(symbol, triggerOpenTime) {
         };
         api.clearAccountCache();
         const signalTag = latestJob.config.signalSymbol && latestJob.config.signalSymbol !== symbol
-            ? `[${latestJob.config.signalSymbol}→${symbol}] `
-            : `${symbol} `;
+            ? `[${latestJob.config.signalSymbol}→${symbol} ${latestJob.config.direction}] `
+            : `${symbol} ${latestJob.config.direction} `;
         lastStatus = {
             at: Date.now(),
             message: `${signalTag}거래량 급증(${latestJob.lastEval?.metrics?.volumeRatio?.toFixed(1) || '?'}x) → ${latestJob.executedCount + 1}/${latestJob.config.maxCount}회 Chase 시작 @ ${latestJob.activeOrder.price}`,
@@ -242,7 +229,7 @@ async function placeVolEntryOrder(symbol, triggerOpenTime) {
         notifyUi({ force: true });
 
         if (isTerminalOrderStatus(latestJob.activeOrder.status)) {
-            await settleTerminalVolOrder(symbol, {
+            await settleTerminalVolOrder(jobKey, {
                 orderId: latestJob.activeOrder.orderId,
                 status: latestJob.activeOrder.status,
                 executedQty: latestJob.activeOrder.executedQty || latestJob.activeOrder.origQty,
@@ -256,13 +243,14 @@ async function placeVolEntryOrder(symbol, triggerOpenTime) {
     });
 }
 
-async function settleTerminalVolOrder(symbol, { orderId, status, executedQty, avgPrice, price }) {
+async function settleTerminalVolOrder(jobKey, { orderId, status, executedQty, avgPrice, price }) {
     const id = String(orderId ?? '');
     if (settledOrders.has(id)) return;
     settledOrders.mark(id);
 
-    const job = jobs.get(symbol);
+    const job = jobs.get(jobKey);
     if (!job) return;
+    const symbol = job.config.symbol;
     const active = job.activeOrder;
     if (active && id && active.orderId !== id) return;
 
@@ -280,13 +268,13 @@ async function settleTerminalVolOrder(symbol, { orderId, status, executedQty, av
         const fillPrice = Number(avgPrice) > 0 ? String(avgPrice) : String(price ?? active?.price ?? '-');
 
         if (job.executedCount >= job.config.maxCount) {
-            finishJob(symbol, `${symbol} 거래량 분할 진입 완료 (${job.executedCount}/${job.config.maxCount}회 · 총 ${job.executedQty} @ ~${fillPrice})`);
+            finishJob(jobKey, `${symbol} ${job.config.direction} 거래량 분할 진입 완료 (${job.executedCount}/${job.config.maxCount}회 · 총 ${job.executedQty} @ ~${fillPrice})`);
             return;
         }
 
         lastStatus = {
             at: Date.now(),
-            message: `${symbol} 거래량 ${job.executedCount}/${job.config.maxCount}회 체결 (${added} @ ${fillPrice})`,
+            message: `${symbol} ${job.config.direction} 거래량 ${job.executedCount}/${job.config.maxCount}회 체결 (${added} @ ${fillPrice})`,
         };
         await persistState();
         await watchService.syncStreams();
@@ -301,40 +289,36 @@ async function settleTerminalVolOrder(symbol, { orderId, status, executedQty, av
         return;
     }
 
-    finishJob(symbol, `${symbol} 거래량 진입 중단됨 (${status})`);
+    finishJob(jobKey, `${symbol} ${job.config.direction} 거래량 진입 중단됨 (${status})`);
 }
 
-async function sendVolChaseModify(symbol, bestSameSide) {
-    return executeChaseModify({
+async function sendVolChaseModify(jobKey, bestSameSide) {
+    return runTrackedChaseModify({
         lockName: 'vol-chase',
-        getCurrent: () => jobs.get(symbol)?.activeOrder || null,
+        enqueue,
+        getCurrent: () => jobs.get(jobKey)?.activeOrder || null,
         modifyIdGen,
         bestSameSide,
         onChased: ({ current, price }) => {
-            lastStatus = { at: Date.now(), message: `${current.symbol} 거래량 Chase: → ${price}` };
+            lastStatus = { at: Date.now(), message: `${current.symbol} ${jobs.get(jobKey)?.config?.direction || ''} 거래량 Chase: → ${price}` };
             persistState();
             notifyUi({ force: true });
         },
-        onGone: (current, finalOrder) => {
-            void enqueue(async () => {
-                if (isTerminalOrderStatus(finalOrder?.status)) {
-                    await settleTerminalVolOrder(symbol, {
-                        orderId: current.orderId,
-                        status: finalOrder.status,
-                        executedQty: finalOrder.executedQty ?? current.origQty,
-                        avgPrice: finalOrder.avgPrice,
-                        price: finalOrder.price ?? current.price,
-                    });
-                    return;
-                }
-                const job = jobs.get(symbol);
-                if (job?.activeOrder?.orderId === current.orderId) {
-                    job.activeOrder = null;
-                    await persistState();
-                    await watchService.syncStreams();
-                    notifyUi({ force: true });
-                }
-            });
+        onTerminal: (current, finalOrder) => settleTerminalVolOrder(jobKey, {
+            orderId: current.orderId,
+            status: finalOrder.status,
+            executedQty: finalOrder.executedQty ?? current.origQty,
+            avgPrice: finalOrder.avgPrice,
+            price: finalOrder.price ?? current.price,
+        }),
+        onMissing: async (current) => {
+            const job = jobs.get(jobKey);
+            if (job?.activeOrder?.orderId === current.orderId) {
+                job.activeOrder = null;
+                await persistState();
+                await watchService.syncStreams();
+                notifyUi({ force: true });
+            }
         },
     });
 }
@@ -345,7 +329,7 @@ async function handleKline(symbol, kline) {
     const eventInterval = String(kline?.i || '');
     const openTime = Number(kline.t);
 
-    for (const [orderSymbol, job] of [...jobs.entries()]) {
+    for (const [jobKey, job] of [...jobs.entries()]) {
         const targetSignalSym = job.config.signalSymbol || job.config.symbol;
         if (targetSignalSym !== cleanSymbol || eventInterval !== job.config.interval) continue;
 
@@ -378,7 +362,7 @@ async function handleKline(symbol, kline) {
         notifyUi({ force: prevOpenTime !== openTime || shouldFire || Boolean(kline.x) });
 
         if (shouldFire) {
-            await placeVolEntryOrder(orderSymbol, openTime);
+            await placeVolEntryOrder(jobKey, openTime);
         }
     }
 }
@@ -388,53 +372,53 @@ function handlePrice(symbol, prices) {
     const lastPrice = Number(prices?.LAST);
     if (!cleanSymbol || !(lastPrice > 0)) return;
     orderPrices.set(cleanSymbol, lastPrice);
-    const job = jobs.get(cleanSymbol);
-    if (!job || !job.config.lossOnly || !job.liveCandle) return;
-    const result = computeJobEvaluation(job);
-    const shouldFire = !job.activeOrder && result.matched && job.triggeredOpenTime !== job.liveCandle.openTime;
-    if (shouldFire) {
-        placeVolEntryOrder(cleanSymbol, job.liveCandle.openTime);
+    for (const [jobKey, job] of [...jobs.entries()]) {
+        if (job.config.symbol !== cleanSymbol || !job.config.lossOnly || !job.liveCandle) continue;
+        const result = computeJobEvaluation(job);
+        const shouldFire = !job.activeOrder && result.matched && job.triggeredOpenTime !== job.liveCandle.openTime;
+        if (shouldFire) {
+            void enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime));
+        }
     }
 }
 
 async function handleBook(symbol, book) {
-    const job = jobs.get(symbol);
-    if (!job?.activeOrder) return;
-    const best = job.activeOrder.side === 'BUY' ? book.bid : book.ask;
-    await sendVolChaseModify(symbol, best);
+    for (const [jobKey, job] of [...jobs.entries()]) {
+        if (job.config.symbol !== symbol || !job.activeOrder) continue;
+        const best = job.activeOrder.side === 'BUY' ? book.bid : book.ask;
+        await sendVolChaseModify(jobKey, best);
+    }
 }
 
 async function handleOrderEvent(order) {
     const symbol = normalizeSymbol(order?.s);
     if (!symbol) return;
-    const job = jobs.get(symbol);
-    if (!job?.activeOrder) return;
     const id = String(order.i || '');
-    if (job.activeOrder.orderId !== id && !isManagedVolOrder({ clientOrderId: order.c })) return;
-    if (job.activeOrder.orderId !== id) return;
+    for (const [jobKey, job] of [...jobs.entries()]) {
+        if (job.config.symbol !== symbol || !job.activeOrder) continue;
+        if (job.activeOrder.orderId !== id) continue;
 
-    if (order.p) job.activeOrder.price = String(order.p);
-    if (order.z !== undefined) job.activeOrder.executedQty = String(order.z);
-    if (order.X) job.activeOrder.status = order.X;
-
-    if (isTerminalOrderStatus(order.X)) {
-        await settleTerminalVolOrder(symbol, {
-            orderId: id,
-            status: order.X,
-            executedQty: order.z ?? job.activeOrder.executedQty,
-            avgPrice: order.ap,
-            price: order.p ?? job.activeOrder.price,
-        });
+        if (syncActiveOrderEvent(job.activeOrder, order)) {
+            await settleTerminalVolOrder(jobKey, {
+                orderId: id,
+                status: order.X,
+                executedQty: order.z ?? job.activeOrder.executedQty,
+                avgPrice: order.ap,
+                price: order.p ?? job.activeOrder.price,
+            });
+            return;
+        }
+        notifyUi({ force: true });
         return;
     }
-    notifyUi({ force: true });
 }
 
 function handleAccountUpdate(account) {
     const parsed = parseAccountUpdatePositions(account);
     if (!parsed.length) return;
+    const activeSymbols = new Set([...jobs.values()].map((j) => j.config.symbol));
     for (const pos of parsed) {
-        if (!jobs.has(pos.symbol)) continue;
+        if (!activeSymbols.has(pos.symbol)) continue;
         const key = positionKeyOf(pos.symbol, pos.positionSide || 'BOTH');
         if (Math.abs(Number(pos.positionAmt || 0)) > 0) {
             const prev = positions.get(key) || {};
@@ -449,10 +433,33 @@ function handleAccountUpdate(account) {
         } else {
             positions.delete(key);
         }
-        const job = jobs.get(pos.symbol);
-        if (job) computeJobEvaluation(job);
+        for (const job of jobs.values()) {
+            if (job.config.symbol === pos.symbol) computeJobEvaluation(job);
+        }
     }
     notifyUi();
+}
+
+function parseKlinesSnapshot(klines) {
+    if (!Array.isArray(klines) || !klines.length) return null;
+    const last = klines[klines.length - 1];
+    const closed = klines.slice(0, -1).slice(-DEFAULT_VOL_BASELINE_BARS);
+    return {
+        closedBars: closed.map((bar) => ({
+            openTime: Number(bar[0]),
+            volume: Number(bar[5]),
+        })),
+        liveCandle: {
+            openTime: Number(last[0]),
+            open: Number(last[1]),
+            high: Number(last[2]),
+            low: Number(last[3]),
+            close: Number(last[4]),
+            volume: Number(last[5]),
+            isClosed: false,
+            updatedAt: Date.now(),
+        },
+    };
 }
 
 async function seedJobMarketAndPosition(job) {
@@ -467,23 +474,10 @@ async function seedJobMarketAndPosition(job) {
         orderPrices.set(job.config.symbol, Number(ticker.price));
     }
 
-    if (Array.isArray(klines) && klines.length) {
-        const last = klines[klines.length - 1];
-        const closed = klines.slice(0, -1).slice(-DEFAULT_VOL_BASELINE_BARS);
-        job.closedBars = closed.map((bar) => ({
-            openTime: Number(bar[0]),
-            volume: Number(bar[5]),
-        }));
-        job.liveCandle = {
-            openTime: Number(last[0]),
-            open: Number(last[1]),
-            high: Number(last[2]),
-            low: Number(last[3]),
-            close: Number(last[4]),
-            volume: Number(last[5]),
-            isClosed: false,
-            updatedAt: Date.now(),
-        };
+    const parsed = parseKlinesSnapshot(klines);
+    if (parsed) {
+        job.closedBars = parsed.closedBars;
+        job.liveCandle = parsed.liveCandle;
     }
 
     if (job.config.lossOnly && Array.isArray(posRisk)) {
@@ -500,32 +494,23 @@ async function seedJobMarketAndPosition(job) {
 
 async function reconcileActiveJobs() {
     if (!jobs.size || !(await hasCredentials())) return;
-    for (const [symbol, job] of [...jobs.entries()]) {
+    for (const [jobKey, job] of [...jobs.entries()]) {
+        const symbol = job.config.symbol;
         if (job.activeOrder) {
-            try {
-                const actual = await api.orderById(symbol, job.activeOrder.orderId);
-                if (!actual) {
-                    job.activeOrder = null;
-                } else if (isTerminalOrderStatus(actual.status)) {
-                    await settleTerminalVolOrder(symbol, {
-                        orderId: actual.orderId,
-                        status: actual.status,
-                        executedQty: actual.executedQty,
-                        avgPrice: actual.avgPrice,
-                        price: actual.price,
-                    });
-                } else {
-                    job.activeOrder.price = String(actual.price);
-                    job.activeOrder.executedQty = String(actual.executedQty ?? '0');
-                    job.activeOrder.status = actual.status;
-                }
-            } catch (error) {
-                if (isOrderAlreadyGoneError(error)) {
-                    job.activeOrder = null;
-                }
-            }
+            await reconcileTrackedOrder({
+                symbol,
+                entry: job.activeOrder,
+                onTerminal: (entry, actual) => settleTerminalVolOrder(jobKey, {
+                    orderId: actual.orderId ?? entry.orderId,
+                    status: actual.status,
+                    executedQty: actual.executedQty,
+                    avgPrice: actual.avgPrice,
+                    price: actual.price,
+                }),
+                onMissing: () => { job.activeOrder = null; },
+            });
         }
-        if (jobs.has(symbol)) {
+        if (jobs.has(jobKey)) {
             await seedJobMarketAndPosition(job).catch(() => {});
         }
     }
@@ -537,12 +522,23 @@ async function reconcileActiveJobs() {
 async function initialize() {
     const stored = await chrome.storage.local.get(STORAGE_KEY).catch(() => ({}));
     const saved = stored?.[STORAGE_KEY] || {};
-    savedConfigs = saved.configs && typeof saved.configs === 'object' ? { ...saved.configs } : {};
+    savedConfigs = {};
+    if (saved.configs && typeof saved.configs === 'object') {
+        for (const [rawKey, cfg] of Object.entries(saved.configs)) {
+            if (!cfg) continue;
+            const sym = cfg.symbol || String(rawKey).split(':')[0];
+            const dir = cfg.direction || (String(rawKey).split(':')[1] === 'SHORT' ? 'SHORT' : 'LONG');
+            const jobKey = volJobKey(sym, dir);
+            if (jobKey) savedConfigs[jobKey] = normalizeVolConfig({ ...cfg, symbol: sym, direction: dir });
+        }
+    }
     if (saved.jobs && typeof saved.jobs === 'object') {
-        for (const [sym, job] of Object.entries(saved.jobs)) {
-            const cleanSym = normalizeSymbol(sym);
-            if (!cleanSym || !job) continue;
-            jobs.set(cleanSym, job);
+        for (const [rawKey, job] of Object.entries(saved.jobs)) {
+            if (!job?.config) continue;
+            const sym = job.config.symbol || String(rawKey).split(':')[0];
+            const dir = job.config.direction || (String(rawKey).split(':')[1] === 'SHORT' ? 'SHORT' : 'LONG');
+            const jobKey = volJobKey(sym, dir);
+            if (jobKey) jobs.set(jobKey, job);
         }
     }
 
@@ -588,17 +584,24 @@ export async function start(rawConfig = {}) {
     cfg.symbol = symbol;
     cfg.signalSymbol = signalSymbol;
     if (!(cfg.quantity > 0)) return { kind: 'REJECTED', message: '1회 진입 수량을 0보다 크게 입력하세요' };
-    if (jobs.has(symbol)) {
-        return { kind: 'REJECTED', message: `${symbol}에서 이미 거래량 감시가 실행 중입니다` };
+    const jobKey = volJobKey(symbol, cfg.direction);
+    const otherDirKey = volJobKey(symbol, cfg.direction === 'LONG' ? 'SHORT' : 'LONG');
+    if (jobs.has(jobKey)) {
+        return { kind: 'REJECTED', message: `${symbol} ${cfg.direction} 거래량 감시가 이미 실행 중입니다` };
     }
-
-    savedConfigs[symbol] = cfg;
-    await persistState();
 
     const [info, mode] = await Promise.all([
         api.symbolInfo(symbol),
         api.positionMode(),
     ]);
+    if (mode !== 'HEDGE' && jobs.has(otherDirKey)) {
+        return {
+            kind: 'REJECTED',
+            message: '단방향(One-Way) 모드에서는 같은 심볼의 롱/숏 동시 감시가 불가능합니다',
+        };
+    }
+    savedConfigs[jobKey] = cfg;
+    await persistState();
     const rules = toSymbolRules(info);
     const qtyCheck = alignEntryQuantity({ quantity: cfg.quantity, rules });
     if (!qtyCheck.ok) {
@@ -631,7 +634,7 @@ export async function start(rawConfig = {}) {
     if (!job.baseline?.sampleCount) {
         return { kind: 'REJECTED', message: `기준 심볼(${cfg.signalSymbol}) 캔들 데이터가 부족합니다` };
     }
-    jobs.set(symbol, job);
+    jobs.set(jobKey, job);
     lastStatus = {
         at: Date.now(),
         message: `${cfg.signalSymbol} ${cfg.interval} 거래량 ${cfg.volumeMultiplier}x 감시 시작 → 주문 ${symbol} (${cfg.direction})`,
@@ -641,7 +644,7 @@ export async function start(rawConfig = {}) {
     notifyUi({ force: true });
 
     if (initialEval.matched && job.liveCandle?.openTime) {
-        enqueue(() => placeVolEntryOrder(symbol, job.liveCandle.openTime));
+        enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime));
     }
 
     return {
@@ -650,30 +653,150 @@ export async function start(rawConfig = {}) {
     };
 }
 
-export async function stop(symbolInput) {
+export async function updateConfig(rawConfig = {}) {
     await ensureReady();
-    const symbol = normalizeSymbol(symbolInput);
+    const cfg = normalizeVolConfig(rawConfig);
+    const symbol = normalizeSymbol(cfg.symbol);
+    const signalSymbol = normalizeSymbol(cfg.signalSymbol);
     if (!symbol) return { kind: 'REJECTED', message: '유효하지 않은 심볼입니다' };
+    if (!signalSymbol) return { kind: 'REJECTED', message: '유효하지 않은 기준 거래량 심볼입니다' };
+    cfg.symbol = symbol;
+    cfg.signalSymbol = signalSymbol;
+    if (!(cfg.quantity > 0)) return { kind: 'REJECTED', message: '1회 진입 수량을 0보다 크게 입력하세요' };
+    const jobKey = volJobKey(symbol, cfg.direction);
 
     return enqueue(async () => {
-        const job = jobs.get(symbol);
+        const job = jobs.get(jobKey);
         if (!job) {
-            return { kind: 'VOL_STOPPED', status: status(symbol) };
+            savedConfigs[jobKey] = cfg;
+            await persistState();
+            return { kind: 'VOL_CONFIG_UPDATED', status: status(symbol) };
         }
-        const active = job.activeOrder;
-        jobs.delete(symbol);
-        let cancelWarn = '';
-        if (active?.orderId) {
-            selfCancelingOrderIds.add(active.orderId);
+
+        const qtyCheck = alignEntryQuantity({ quantity: cfg.quantity, rules: job.rules });
+        if (!qtyCheck.ok) {
+            return { kind: 'REJECTED', message: qtyCheck.reason };
+        }
+        if (cfg.maxCount < job.executedCount) {
+            return {
+                kind: 'REJECTED',
+                message: `이미 ${job.executedCount}회 체결되어 최대 횟수는 ${job.executedCount} 이상이어야 합니다`,
+            };
+        }
+
+        const signalChanged = cfg.signalSymbol !== job.config.signalSymbol || cfg.interval !== job.config.interval;
+        const prevLossOnly = Boolean(job.config.lossOnly);
+        let nextClosedBars = job.closedBars;
+        let nextLiveCandle = job.liveCandle;
+        let nextTriggeredOpenTime = job.triggeredOpenTime;
+
+        if (signalChanged) {
+            if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
+            let klines;
             try {
-                await cancelOrdersSafe(symbol, [active]);
+                klines = await api.recentKlines(cfg.signalSymbol, cfg.interval, DEFAULT_VOL_BASELINE_BARS + 1);
             } catch (error) {
-                cancelWarn = ` (미체결 취소 실패: ${error?.message || '오류'})`;
+                return {
+                    kind: 'REJECTED',
+                    message: `기준 심볼(${cfg.signalSymbol}) 캔들 조회 실패: ${error?.message || '심볼을 확인하세요'}`,
+                };
+            }
+            const parsed = parseKlinesSnapshot(klines);
+            if (!parsed || klines.length < 2) {
+                return { kind: 'REJECTED', message: `기준 심볼(${cfg.signalSymbol}) 캔들 데이터가 부족합니다` };
+            }
+            nextClosedBars = parsed.closedBars;
+            nextLiveCandle = parsed.liveCandle;
+            nextTriggeredOpenTime = null;
+        }
+
+        if (cfg.lossOnly && !prevLossOnly) {
+            const [posRisk, ticker] = await Promise.all([
+                api.positionRiskFresh().catch(() => null),
+                api.tickerPrice(symbol).catch(() => null),
+            ]);
+            if (Number(ticker?.price) > 0) orderPrices.set(symbol, Number(ticker.price));
+            if (Array.isArray(posRisk)) {
+                for (const p of posRisk) {
+                    if (String(p?.symbol || '').toUpperCase() !== symbol) continue;
+                    const key = positionKeyOf(symbol, p.positionSide || 'BOTH');
+                    if (Math.abs(Number(p.positionAmt || 0)) > 0) positions.set(key, p);
+                    else positions.delete(key);
+                }
             }
         }
+
+        savedConfigs[jobKey] = cfg;
+        job.config = cfg;
+        job.alignedQty = qtyCheck.quantity;
+        job.closedBars = nextClosedBars;
+        job.liveCandle = nextLiveCandle;
+        job.triggeredOpenTime = nextTriggeredOpenTime;
+
+        const evalResult = computeJobEvaluation(job);
+        if (!job.activeOrder && job.executedCount >= job.config.maxCount) {
+            finishJob(jobKey, `${symbol} ${cfg.direction} 거래량 분할 진입 완료 (${job.executedCount}/${job.config.maxCount}회 · 총 ${job.executedQty})`);
+            return { kind: 'VOL_CONFIG_UPDATED', status: status(symbol) };
+        }
+
+        const unitText = cfg.moveUnit === 'USD' ? '$' : '%';
         lastStatus = {
             at: Date.now(),
-            message: `${symbol} 거래량 감시 정지 (${job.executedCount}/${job.config.maxCount}회 · 누적 ${job.executedQty} 체결 완료)${cancelWarn}`,
+            message: `${symbol} ${cfg.direction} 감시 설정 변경 (${cfg.signalSymbol} ${cfg.interval} · ${cfg.volumeMultiplier}x · ${cfg.moveThreshold}${unitText} · 최대 ${cfg.maxCount}회)`,
+        };
+        await persistState();
+        if (signalChanged || prevLossOnly !== Boolean(cfg.lossOnly)) {
+            await watchService.syncStreams();
+        }
+        notifyUi({ force: true });
+
+        if (!job.activeOrder && evalResult.matched && job.liveCandle?.openTime) {
+            void enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime));
+        }
+        return { kind: 'VOL_CONFIG_UPDATED', status: status(symbol) };
+    });
+}
+
+export async function stop(symbolOrInput, directionInput = null) {
+    await ensureReady();
+    const rawSym = typeof symbolOrInput === 'object' && symbolOrInput !== null
+        ? symbolOrInput.symbol
+        : symbolOrInput;
+    const rawDir = typeof symbolOrInput === 'object' && symbolOrInput !== null
+        ? symbolOrInput.direction
+        : directionInput;
+    const symbol = normalizeSymbol(rawSym);
+    if (!symbol) return { kind: 'REJECTED', message: '유효하지 않은 심볼입니다' };
+    const cleanDir = rawDir ? (String(rawDir).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG') : null;
+
+    return enqueue(async () => {
+        const targetKeys = cleanDir
+            ? [volJobKey(symbol, cleanDir)]
+            : [...jobs.keys()].filter((k) => jobs.get(k)?.config?.symbol === symbol);
+        const stoppedLabels = [];
+        const cancelWarns = [];
+        for (const jobKey of targetKeys) {
+            const job = jobs.get(jobKey);
+            if (!job) continue;
+            const active = job.activeOrder;
+            jobs.delete(jobKey);
+            if (active?.orderId) {
+                selfCancelingOrderIds.add(active.orderId);
+                try {
+                    await cancelOrdersSafe(symbol, [active]);
+                } catch (error) {
+                    cancelWarns.push(error?.message || '오류');
+                }
+            }
+            stoppedLabels.push(`${job.config.direction}(${job.executedCount}/${job.config.maxCount}회 · 누적 ${job.executedQty})`);
+        }
+        if (!stoppedLabels.length) {
+            return { kind: 'VOL_STOPPED', status: status(symbol) };
+        }
+        const warnText = cancelWarns.length ? ` (미체결 취소 실패: ${cancelWarns.join(', ')})` : '';
+        lastStatus = {
+            at: Date.now(),
+            message: `${symbol} ${stoppedLabels.join(' · ')} 거래량 감시 정지 완료${warnText}`,
         };
         await persistState();
         await watchService.syncStreams();
@@ -684,8 +807,10 @@ export async function stop(symbolInput) {
 
 export function status(symbolInput = null) {
     const symbol = normalizeSymbol(symbolInput);
-    const activeJobs = [...jobs.values()].map((job) => ({
+    const activeJobs = [...jobs.entries()].map(([jobKey, job]) => ({
+        key: jobKey,
         symbol: job.config.symbol,
+        direction: job.config.direction,
         config: { ...job.config },
         alignedQty: job.alignedQty,
         executedCount: job.executedCount,
@@ -697,12 +822,20 @@ export function status(symbolInput = null) {
         lastEval: job.lastEval ? { ...job.lastEval } : null,
         startedAt: job.startedAt,
     }));
-    const currentJob = symbol ? (activeJobs.find((j) => j.symbol === symbol) || null) : null;
-    const savedConfig = symbol && savedConfigs[symbol] ? { ...savedConfigs[symbol] } : null;
+    const currentJobs = {
+        LONG: symbol ? (activeJobs.find((j) => j.symbol === symbol && j.direction === 'LONG') || null) : null,
+        SHORT: symbol ? (activeJobs.find((j) => j.symbol === symbol && j.direction === 'SHORT') || null) : null,
+    };
+    const savedConfigsByDir = {
+        LONG: symbol && savedConfigs[`${symbol}:LONG`] ? { ...savedConfigs[`${symbol}:LONG`] } : null,
+        SHORT: symbol && savedConfigs[`${symbol}:SHORT`] ? { ...savedConfigs[`${symbol}:SHORT`] } : null,
+    };
     return {
         activeJobs,
-        currentJob,
-        savedConfig,
+        currentJobs,
+        savedConfigsByDir,
+        currentJob: currentJobs.LONG || currentJobs.SHORT || null,
+        savedConfig: savedConfigsByDir.LONG || savedConfigsByDir.SHORT || null,
         lastStatus,
     };
 }

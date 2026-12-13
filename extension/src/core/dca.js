@@ -3,11 +3,10 @@
 
 import * as D from './decimal.js';
 import { alignEntryQuantity } from './candle-order.js';
+import { buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
 import {
-    buildPrefixedOrderId,
     computeOffsetDelta,
     computeReentryTriggerPrice,
-    hasOrderPrefix,
     isPriceImprovingEntry,
     readPositionIdentity,
     updateSlotPeak,

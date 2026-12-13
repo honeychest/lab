@@ -11,6 +11,7 @@ import {
     isManagedVolOrder,
     normalizeVolConfig,
     volClientOrderId,
+    volJobKey,
 } from '../src/core/volume-dca.js';
 
 const BTC_RULES = toSymbolRules({
@@ -168,10 +169,13 @@ test('동일 봉 1회 제한, 최대 횟수 제한, 손실중 물타기 조건�
     );
 });
 
-test('USDC 주문 심볼은 USDT 기준 심볼을 기본값으로 자동 매핑하고 0 변동폭을 보존한다', () => {
+test('USDC 주문 심볼은 USDT 기준 심볼을 기본값으로 자동 매핑하고 0 변동폭·방향별 키를 보존한다', () => {
     assert.equal(defaultSignalSymbolFor('BTCUSDC'), 'BTCUSDT');
     assert.equal(defaultSignalSymbolFor('ethusdc'), 'ETHUSDT');
     assert.equal(defaultSignalSymbolFor('BTCUSDT'), 'BTCUSDT');
+    assert.equal(volJobKey('btcusdc', 'LONG'), 'BTCUSDC:LONG');
+    assert.equal(volJobKey('BTCUSDC', 'short'), 'BTCUSDC:SHORT');
+    assert.equal(volJobKey('', 'LONG'), null);
 
     const withDefaultSignal = normalizeVolConfig({ symbol: 'BTCUSDC', quantity: 0.02 });
     assert.equal(withDefaultSignal.signalSymbol, 'BTCUSDT');

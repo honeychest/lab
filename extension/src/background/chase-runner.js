@@ -13,6 +13,7 @@ import {
     classifyModifyResponse,
     isOrderAlreadyGoneError,
     isPostOnlyRejectError,
+    isTerminalOrderStatus,
 } from '../core/chase.js';
 
 function sleep(ms) {
@@ -227,5 +228,74 @@ export async function cancelOrdersSafe(symbol, orders, { selfCancelingOrderIds =
             }
         }
         onRemovedOrderId?.(orderId);
+    }
+}
+
+/**
+ * 직렬 큐 데드락 없이 executeChaseModify + 종결/유실 후속 처리를 수행한다.
+ * onGone 콜백은 외부 큐 완료 이후 다음 순번으로 비동기 예약된다.
+ */
+export function runTrackedChaseModify({
+    lockName,
+    enqueue,
+    getCurrent,
+    modifyIdGen,
+    bestSameSide,
+    settings = DEFAULT_CHASE_SETTINGS,
+    onChased,
+    onTerminal,
+    onMissing,
+}) {
+    return executeChaseModify({
+        lockName,
+        getCurrent,
+        modifyIdGen,
+        bestSameSide,
+        settings,
+        onChased,
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
+                if (isTerminalOrderStatus(finalOrder?.status)) {
+                    await onTerminal?.(current, finalOrder);
+                    return;
+                }
+                await onMissing?.(current);
+            });
+        },
+    });
+}
+
+/** 웹소켓 ORDER_TRADE_UPDATE 필드를 활성 추적 주문 객체에 동기화하고 종결 여부를 반환한다. */
+export function syncActiveOrderEvent(activeOrder, order) {
+    if (!activeOrder || !order) return false;
+    if (order.p) activeOrder.price = String(order.p);
+    if (order.z !== undefined) activeOrder.executedQty = String(order.z);
+    if (order.X) activeOrder.status = order.X;
+    return isTerminalOrderStatus(order.X);
+}
+
+/** 재연결 시 REST orderById 조회로 활성 추적 주문을 종결·유실·유지 동기화한다. */
+export async function reconcileTrackedOrder({ symbol, entry, onTerminal, onMissing }) {
+    if (!entry?.orderId) return false;
+    try {
+        const actual = await api.orderById(symbol, String(entry.orderId));
+        if (!actual) {
+            await onMissing?.(entry);
+            return true;
+        }
+        if (isTerminalOrderStatus(actual.status)) {
+            await onTerminal?.(entry, actual);
+            return true;
+        }
+        entry.price = String(actual.price);
+        entry.executedQty = String(actual.executedQty ?? '0');
+        entry.status = actual.status;
+        return false;
+    } catch (error) {
+        if (isOrderAlreadyGoneError(error)) {
+            await onMissing?.(entry);
+            return true;
+        }
+        return false;
     }
 }

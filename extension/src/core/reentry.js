@@ -8,18 +8,11 @@ import {
     makerEntryPrice,
 } from './candle-order.js';
 
+import { buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
+
 export const REENTRY_PREFIX = 'chs-re-';
 
-export function hasOrderPrefix(order, prefix) {
-    const cid = order?.clientOrderId ?? order?.c;
-    return typeof cid === 'string' && cid.startsWith(prefix);
-}
-
-export function buildPrefixedOrderId(prefix, seq = 0, now = Date.now()) {
-    const timePart = Number(now).toString(36);
-    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
-    return `${prefix}${timePart}-${seqPart}`.slice(0, 36);
-}
+export { buildPrefixedOrderId, hasOrderPrefix };
 
 export function isManagedReentryOrder(order) {
     return hasOrderPrefix(order, REENTRY_PREFIX);

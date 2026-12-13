@@ -4,15 +4,18 @@ import {
     DEFAULT_CHASE_SETTINGS,
     STALE_PRICE_MS,
     amendmentTraced,
+    buildPrefixedOrderId,
     chaseParamsOf,
     classifyModifyResponse,
     createModifyIdGenerator,
     createSettledOrderTracker,
     formatPrice,
     formatQuantity,
+    hasOrderPrefix,
     isOrderAlreadyGoneError,
     isPostOnlyRejectError,
     isTerminalOrderStatus,
+    normalizeSymbol,
     parsePositiveCount,
     positionKeyOf,
     sameOrder,
@@ -246,4 +249,12 @@ test('공통 Chase 상수, 포지션 키 분리/조합 및 오류 코드 판별�
     assert.equal(tracker.has('101'), false);
     assert.equal(tracker.has('102'), true);
     assert.equal(tracker.has('103'), true);
+
+    assert.equal(normalizeSymbol(' btcusdc '), 'BTCUSDC');
+    assert.equal(normalizeSymbol('BTC-USD'), null);
+    assert.equal(normalizeSymbol('ABC'), null);
+
+    const cid = buildPrefixedOrderId('chs-twap-', 12, 1700000000000);
+    assert.equal(hasOrderPrefix({ clientOrderId: cid }, 'chs-twap-'), true);
+    assert.equal(hasOrderPrefix({ c: cid }, 'chs-vol-'), false);
 });

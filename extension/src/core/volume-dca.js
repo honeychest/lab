@@ -1,5 +1,5 @@
 import { buildCandleEntryParams, makerEntryPrice } from './candle-order.js';
-import { buildPrefixedOrderId, hasOrderPrefix } from './reentry.js';
+import { buildPrefixedOrderId, hasOrderPrefix, normalizeSymbol } from './chase.js';
 
 export const VOL_PREFIX = 'chs-vol-';
 export const VALID_VOL_INTERVALS = ['1m', '5m', '15m'];
@@ -12,6 +12,13 @@ export function volClientOrderId(seq, now = Date.now()) {
 
 export function isManagedVolOrder(order) {
     return hasOrderPrefix(order, VOL_PREFIX);
+}
+
+export function volJobKey(symbol, direction) {
+    const clean = normalizeSymbol(symbol);
+    if (!clean) return null;
+    const dir = String(direction || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+    return `${clean}:${dir}`;
 }
 
 export function defaultSignalSymbolFor(symbol) {

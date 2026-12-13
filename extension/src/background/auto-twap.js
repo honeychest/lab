@@ -4,14 +4,20 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
-import { cancelOrdersSafe, executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
+import {
+    cancelOrdersSafe,
+    placeGtxWithOffsets,
+    reconcileTrackedOrder,
+    runTrackedChaseModify,
+    syncActiveOrderEvent,
+} from './chase-runner.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
     createModifyIdGenerator,
     createSettledOrderTracker,
-    isOrderAlreadyGoneError,
     isTerminalOrderStatus,
+    normalizeSymbol,
 } from '../core/chase.js';
 import { createSerialQueue, pickPosition } from '../core/watch.js';
 import {
@@ -44,11 +50,6 @@ let orderSeq = 0;
 
 export function setOnMutated(cb) {
     onMutatedCallback = cb;
-}
-
-function normalizeSymbol(symbol) {
-    const clean = String(symbol || '').trim().toUpperCase();
-    return /^[A-Z0-9]{4,20}$/.test(clean) ? clean : null;
 }
 
 async function persistState() {
@@ -364,8 +365,9 @@ async function cancelActiveOrderForLimit(symbol, reason) {
 }
 
 async function sendTwapChaseModify(symbol, bestSameSide) {
-    return executeChaseModify({
+    return runTrackedChaseModify({
         lockName: 'twap-chase',
+        enqueue,
         getCurrent: () => jobs.get(symbol)?.activeOrder || null,
         modifyIdGen,
         bestSameSide,
@@ -374,25 +376,20 @@ async function sendTwapChaseModify(symbol, bestSameSide) {
             persistState();
             onMutatedCallback?.();
         },
-        onGone: (current, finalOrder) => {
-            void enqueue(async () => {
-                if (isTerminalOrderStatus(finalOrder?.status)) {
-                    await settleTerminalTwapOrder(symbol, {
-                        orderId: current.orderId,
-                        status: finalOrder.status,
-                        executedQty: finalOrder.executedQty ?? current.origQty,
-                        avgPrice: finalOrder.avgPrice,
-                        price: finalOrder.price ?? current.price,
-                    });
-                    return;
-                }
-                const job = jobs.get(symbol);
-                if (job?.activeOrder?.orderId === current.orderId) {
-                    job.activeOrder = null;
-                    await persistState();
-                    onMutatedCallback?.();
-                }
-            });
+        onTerminal: (current, finalOrder) => settleTerminalTwapOrder(symbol, {
+            orderId: current.orderId,
+            status: finalOrder.status,
+            executedQty: finalOrder.executedQty ?? current.origQty,
+            avgPrice: finalOrder.avgPrice,
+            price: finalOrder.price ?? current.price,
+        }),
+        onMissing: async (current) => {
+            const job = jobs.get(symbol);
+            if (job?.activeOrder?.orderId === current.orderId) {
+                job.activeOrder = null;
+                await persistState();
+                onMutatedCallback?.();
+            }
         },
     });
 }
@@ -436,11 +433,7 @@ async function handleOrderEvent(order) {
     if (job.activeOrder.orderId !== id && !isManagedTwapOrder({ clientOrderId: order.c })) return;
     if (job.activeOrder.orderId !== id) return;
 
-    if (order.p) job.activeOrder.price = String(order.p);
-    if (order.z !== undefined) job.activeOrder.executedQty = String(order.z);
-    if (order.X) job.activeOrder.status = order.X;
-
-    if (isTerminalOrderStatus(order.X)) {
+    if (syncActiveOrderEvent(job.activeOrder, order)) {
         await settleTerminalTwapOrder(symbol, {
             orderId: id,
             status: order.X,
@@ -457,32 +450,22 @@ async function reconcileActiveJobs() {
     if (!jobs.size || !(await hasCredentials())) return;
     for (const [symbol, job] of [...jobs.entries()]) {
         if (job.activeOrder) {
-            try {
-                const actual = await api.orderById(symbol, job.activeOrder.orderId);
-                if (!actual) {
+            await reconcileTrackedOrder({
+                symbol,
+                entry: job.activeOrder,
+                onTerminal: (entry, actual) => settleTerminalTwapOrder(symbol, {
+                    orderId: actual.orderId ?? entry.orderId,
+                    status: actual.status,
+                    executedQty: actual.executedQty,
+                    avgPrice: actual.avgPrice,
+                    price: actual.price,
+                }),
+                onMissing: () => {
                     job.activeOrder = null;
                     job.nextRunAt = Date.now() + 1_000;
                     scheduleSliceTimer(symbol);
-                } else if (isTerminalOrderStatus(actual.status)) {
-                    await settleTerminalTwapOrder(symbol, {
-                        orderId: actual.orderId,
-                        status: actual.status,
-                        executedQty: actual.executedQty,
-                        avgPrice: actual.avgPrice,
-                        price: actual.price,
-                    });
-                } else {
-                    job.activeOrder.price = String(actual.price);
-                    job.activeOrder.executedQty = String(actual.executedQty ?? '0');
-                    job.activeOrder.status = actual.status;
-                }
-            } catch (error) {
-                if (isOrderAlreadyGoneError(error)) {
-                    job.activeOrder = null;
-                    job.nextRunAt = Date.now() + 1_000;
-                    scheduleSliceTimer(symbol);
-                }
-            }
+                },
+            });
         } else {
             await tickSymbol(symbol);
         }

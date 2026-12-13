@@ -185,6 +185,22 @@ export function createModifyIdGenerator(state = {}) {
     };
 }
 
+export function normalizeSymbol(symbol) {
+    const clean = String(symbol || '').trim().toUpperCase();
+    return /^[A-Z0-9]{4,20}$/.test(clean) ? clean : null;
+}
+
+export function hasOrderPrefix(order, prefix) {
+    const cid = order?.clientOrderId ?? order?.c;
+    return typeof cid === 'string' && cid.startsWith(prefix);
+}
+
+export function buildPrefixedOrderId(prefix, seq = 0, now = Date.now()) {
+    const timePart = Number(now).toString(36);
+    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
+    return `${prefix}${timePart}-${seqPart}`.slice(0, 36);
+}
+
 export function symbolFromPageUrl(url) {
     let parsed;
     try {
@@ -196,8 +212,7 @@ export function symbolFromPageUrl(url) {
 
     const match = parsed.pathname.match(/^\/(?:[A-Za-z-]+\/)?futures\/([A-Za-z0-9]+)$/);
     if (!match) return null;
-    const symbol = match[1].toUpperCase();
-    return /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
+    return normalizeSymbol(match[1]);
 }
 
 export function classifyModifyResponse(sent, response) {

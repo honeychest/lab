@@ -4,7 +4,12 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
-import { executeChaseModify, placeGtxWithOffsets } from './chase-runner.js';
+import {
+    placeGtxWithOffsets,
+    reconcileTrackedOrder,
+    runTrackedChaseModify,
+    syncActiveOrderEvent,
+} from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -79,8 +84,9 @@ async function settleTerminalCandleChase({ orderId, symbol, direction, status, o
 }
 
 async function sendChaseModify(orderId, bestSameSide) {
-    return executeChaseModify({
+    return runTrackedChaseModify({
         lockName: 'candle-chase',
+        enqueue,
         getCurrent: () => activeChases.get(orderId),
         modifyIdGen,
         bestSameSide,
@@ -88,24 +94,19 @@ async function sendChaseModify(orderId, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: (current, finalOrder) => {
-            void enqueue(async () => {
-                if (isTerminalOrderStatus(finalOrder?.status)) {
-                    await settleTerminalCandleChase({
-                        orderId,
-                        symbol: current.symbol,
-                        direction: current.direction,
-                        status: finalOrder.status,
-                        origQty: finalOrder.origQty ?? current.origQty,
-                        price: finalOrder.price ?? current.price,
-                        avgPrice: finalOrder.avgPrice,
-                    });
-                    return;
-                }
-                activeChases.delete(orderId);
-                await watchService.syncStreams();
-                onMutatedCallback?.();
-            });
+        onTerminal: (current, finalOrder) => settleTerminalCandleChase({
+            orderId,
+            symbol: current.symbol,
+            direction: current.direction,
+            status: finalOrder.status,
+            origQty: finalOrder.origQty ?? current.origQty,
+            price: finalOrder.price ?? current.price,
+            avgPrice: finalOrder.avgPrice,
+        }),
+        onMissing: async () => {
+            activeChases.delete(orderId);
+            await watchService.syncStreams();
+            onMutatedCallback?.();
         },
     });
 }
@@ -115,11 +116,7 @@ async function handleOrderEvent(order) {
     const entry = activeChases.get(id);
     if (!entry) return;
 
-    if (order.p) entry.price = String(order.p);
-    if (order.z !== undefined) entry.executedQty = String(order.z);
-    if (order.X) entry.status = order.X;
-
-    if (isTerminalOrderStatus(order.X)) {
+    if (syncActiveOrderEvent(entry, order)) {
         await settleTerminalCandleChase({
             orderId: id,
             symbol: entry.symbol,
@@ -138,32 +135,24 @@ async function reconcileActive() {
     if (!activeChases.size || !(await hasCredentials())) return;
     let changed = false;
     for (const [id, entry] of [...activeChases.entries()]) {
-        try {
-            const actual = await api.orderById(entry.symbol, id);
-            if (!actual) {
+        const done = await reconcileTrackedOrder({
+            symbol: entry.symbol,
+            entry,
+            onTerminal: (cur, actual) => settleTerminalCandleChase({
+                orderId: id,
+                symbol: cur.symbol,
+                direction: cur.direction,
+                status: actual.status,
+                origQty: actual.origQty ?? cur.origQty,
+                price: actual.price ?? cur.price,
+                avgPrice: actual.avgPrice,
+            }),
+            onMissing: () => {
                 activeChases.delete(id);
                 changed = true;
-            } else if (isTerminalOrderStatus(actual.status)) {
-                await settleTerminalCandleChase({
-                    orderId: id,
-                    symbol: entry.symbol,
-                    direction: entry.direction,
-                    status: actual.status,
-                    origQty: actual.origQty ?? entry.origQty,
-                    price: actual.price ?? entry.price,
-                    avgPrice: actual.avgPrice,
-                });
-            } else {
-                entry.price = String(actual.price);
-                entry.executedQty = String(actual.executedQty ?? '0');
-                entry.status = actual.status;
-            }
-        } catch (error) {
-            if (isOrderAlreadyGoneError(error)) {
-                activeChases.delete(id);
-                changed = true;
-            }
-        }
+            },
+        });
+        if (done) changed = true;
     }
     if (changed) {
         await watchService.syncStreams();

@@ -1,5 +1,5 @@
 import { alignEntryQuantity, buildCandleEntryParams, makerEntryPrice } from './candle-order.js';
-import { buildPrefixedOrderId, hasOrderPrefix } from './reentry.js';
+import { buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
 import { buildStopLossOrderParams, makerClosePrice } from './stop-loss.js';
 
 export const TWAP_PREFIX = 'chs-twap-';

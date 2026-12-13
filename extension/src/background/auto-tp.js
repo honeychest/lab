@@ -2,7 +2,7 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
-import { cancelOrdersSafe, executeChaseModify, placeGtxCloseWithRetry } from './chase-runner.js';
+import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -138,8 +138,9 @@ async function settleTerminalTpChase({ key, symbol, positionSide, orderId, statu
 }
 
 async function sendTpChaseModify(key, bestSameSide) {
-    return executeChaseModify({
+    return runTrackedChaseModify({
         lockName: 'tp-chase',
+        enqueue,
         getCurrent: () => activeChaseOrders.get(key),
         modifyIdGen,
         bestSameSide,
@@ -150,25 +151,22 @@ async function sendTpChaseModify(key, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 익절 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: (current, finalOrder) => {
-            void enqueue(async () => {
-                if (isTerminalOrderStatus(finalOrder?.status)) {
-                    const fillPrice = Number(finalOrder?.avgPrice) > 0
-                        ? String(finalOrder.avgPrice)
-                        : String(finalOrder?.price ?? current.price);
-                    await settleTerminalTpChase({
-                        key,
-                        symbol: current.symbol,
-                        positionSide: current.positionSide,
-                        orderId: current.orderId,
-                        status: finalOrder.status,
-                        price: fillPrice,
-                    });
-                    return;
-                }
-                activeChaseOrders.delete(key);
-                await watchService.syncStreams();
+        onTerminal: (current, finalOrder) => {
+            const fillPrice = Number(finalOrder?.avgPrice) > 0
+                ? String(finalOrder.avgPrice)
+                : String(finalOrder?.price ?? current.price);
+            return settleTerminalTpChase({
+                key,
+                symbol: current.symbol,
+                positionSide: current.positionSide,
+                orderId: current.orderId,
+                status: finalOrder.status,
+                price: fillPrice,
             });
+        },
+        onMissing: async () => {
+            activeChaseOrders.delete(key);
+            await watchService.syncStreams();
         },
     });
 }

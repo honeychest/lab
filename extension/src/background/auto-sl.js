@@ -4,7 +4,7 @@ import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
-import { cancelOrdersSafe, executeChaseModify, placeGtxCloseWithRetry } from './chase-runner.js';
+import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -293,8 +293,9 @@ async function settleTerminalSlOrder({
 }
 
 async function sendChaseModify(key, bestSameSide) {
-    return executeChaseModify({
+    return runTrackedChaseModify({
         lockName: 'sl-chase',
+        enqueue,
         getCurrent: () => activeOrders.get(key),
         modifyIdGen,
         bestSameSide,
@@ -302,28 +303,22 @@ async function sendChaseModify(key, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: (current, finalOrder) => {
-            void enqueue(async () => {
-                const finalStatus = finalOrder?.status;
-                if (isTerminalOrderStatus(finalStatus)) {
-                    await settleTerminalSlOrder({
-                        key,
-                        symbol: current.symbol,
-                        positionSide: current.positionSide,
-                        side: current.side,
-                        orderId: current.orderId,
-                        status: finalStatus,
-                        price: finalOrder?.price ?? current.price,
-                        avgPrice: finalOrder?.avgPrice,
-                        executedQty: finalOrder?.executedQty ?? current.executedQty,
-                    });
-                    return;
-                }
-                if (activeOrders.get(key)?.orderId === String(current.orderId)) {
-                    activeOrders.delete(key);
-                    await watchService.syncStreams();
-                }
-            });
+        onTerminal: (current, finalOrder) => settleTerminalSlOrder({
+            key,
+            symbol: current.symbol,
+            positionSide: current.positionSide,
+            side: current.side,
+            orderId: current.orderId,
+            status: finalOrder.status,
+            price: finalOrder?.price ?? current.price,
+            avgPrice: finalOrder?.avgPrice,
+            executedQty: finalOrder?.executedQty ?? current.executedQty,
+        }),
+        onMissing: async (current) => {
+            if (activeOrders.get(key)?.orderId === String(current.orderId)) {
+                activeOrders.delete(key);
+                await watchService.syncStreams();
+            }
         },
     });
 }
