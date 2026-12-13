@@ -88,8 +88,8 @@ async function sendChaseModify(orderId, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} ${current.direction} Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 if (isTerminalOrderStatus(finalOrder?.status)) {
                     await settleTerminalCandleChase({
                         orderId,

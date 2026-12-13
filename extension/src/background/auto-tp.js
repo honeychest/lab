@@ -150,8 +150,8 @@ async function sendTpChaseModify(key, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 익절 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 if (isTerminalOrderStatus(finalOrder?.status)) {
                     const fillPrice = Number(finalOrder?.avgPrice) > 0
                         ? String(finalOrder.avgPrice)

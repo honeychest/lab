@@ -315,8 +315,8 @@ async function sendVolChaseModify(symbol, bestSameSide) {
             persistState();
             notifyUi({ force: true });
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 if (isTerminalOrderStatus(finalOrder?.status)) {
                     await settleTerminalVolOrder(symbol, {
                         orderId: current.orderId,
@@ -662,13 +662,18 @@ export async function stop(symbolInput) {
         }
         const active = job.activeOrder;
         jobs.delete(symbol);
+        let cancelWarn = '';
         if (active?.orderId) {
             selfCancelingOrderIds.add(active.orderId);
-            await cancelOrdersSafe(symbol, [active]);
+            try {
+                await cancelOrdersSafe(symbol, [active]);
+            } catch (error) {
+                cancelWarn = ` (미체결 취소 실패: ${error?.message || '오류'})`;
+            }
         }
         lastStatus = {
             at: Date.now(),
-            message: `${symbol} 거래량 감시 정지 (${job.executedCount}/${job.config.maxCount}회 · 누적 ${job.executedQty} 체결 완료)`,
+            message: `${symbol} 거래량 감시 정지 (${job.executedCount}/${job.config.maxCount}회 · 누적 ${job.executedQty} 체결 완료)${cancelWarn}`,
         };
         await persistState();
         await watchService.syncStreams();

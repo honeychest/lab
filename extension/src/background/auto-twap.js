@@ -374,8 +374,8 @@ async function sendTwapChaseModify(symbol, bestSameSide) {
             persistState();
             onMutatedCallback?.();
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 if (isTerminalOrderStatus(finalOrder?.status)) {
                     await settleTerminalTwapOrder(symbol, {
                         orderId: current.orderId,
@@ -633,13 +633,18 @@ export async function stop(symbolInput) {
         clearSliceTimer(symbol);
         const active = job.activeOrder;
         jobs.delete(symbol);
+        let cancelWarn = '';
         if (active?.orderId) {
             selfCancelingOrderIds.add(active.orderId);
-            await cancelOrdersSafe(symbol, [active]);
+            try {
+                await cancelOrdersSafe(symbol, [active]);
+            } catch (error) {
+                cancelWarn = ` (미체결 취소 실패: ${error?.message || '오류'})`;
+            }
         }
         lastStatus = {
             at: Date.now(),
-            message: `${symbol} TWAP 정지 (${job.executedCount}/${job.splitCount}회 체결 완료)`,
+            message: `${symbol} TWAP 정지 (${job.executedCount}/${job.splitCount}회 체결 완료)${cancelWarn}`,
         };
         await persistState();
         await watchService.syncStreams();

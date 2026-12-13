@@ -566,8 +566,8 @@ async function chaseOrderForKey(key, book) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 물타기 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 const finalStatus = finalOrder?.status;
                 if (isTerminalOrderStatus(finalStatus)) {
                     await settleTerminalOrder({

@@ -302,8 +302,8 @@ async function sendChaseModify(key, bestSameSide) {
             lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${price}` };
             onMutatedCallback?.();
         },
-        onGone: async (current, finalOrder) => {
-            await enqueue(async () => {
+        onGone: (current, finalOrder) => {
+            void enqueue(async () => {
                 const finalStatus = finalOrder?.status;
                 if (isTerminalOrderStatus(finalStatus)) {
                     await settleTerminalSlOrder({

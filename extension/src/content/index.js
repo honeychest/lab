@@ -4855,27 +4855,29 @@
             const activeJob = state.accumSnapshot?.twap?.currentJob;
             state.busy = true;
             renderData();
-            if (activeJob) {
-                const res = await send({ kind: 'TWAP_STOP', symbol: state.symbol });
+            try {
+                if (activeJob) {
+                    const res = await send({ kind: 'TWAP_STOP', symbol: state.symbol });
+                    state.message = res?.status?.lastStatus?.message || res?.message || 'TWAP 정지 완료';
+                } else {
+                    const res = await send({
+                        kind: 'TWAP_START',
+                        config: {
+                            symbol: state.symbol,
+                            direction: twapDir.value,
+                            mode: twapMode.value,
+                            totalQty: Number(twapTotalQty.value),
+                            splitCount: Number(twapSplitCount.value),
+                            totalMinutes: Number(twapMinutes.value),
+                            limitPrice: twapLimit.value.trim() ? Number(twapLimit.value) : null,
+                        },
+                    });
+                    if (res?.kind === 'NEED_KEY') state.needKey = true;
+                    else if (res?.kind === 'TWAP_STARTED') state.message = `${state.symbol} TWAP 시작 (1회차 즉시 발주)`;
+                    else state.message = res?.message || 'TWAP 시작 실패';
+                }
+            } finally {
                 state.busy = false;
-                state.message = res?.status?.lastStatus?.message || res?.message || 'TWAP 정지 완료';
-            } else {
-                const res = await send({
-                    kind: 'TWAP_START',
-                    config: {
-                        symbol: state.symbol,
-                        direction: twapDir.value,
-                        mode: twapMode.value,
-                        totalQty: Number(twapTotalQty.value),
-                        splitCount: Number(twapSplitCount.value),
-                        totalMinutes: Number(twapMinutes.value),
-                        limitPrice: twapLimit.value.trim() ? Number(twapLimit.value) : null,
-                    },
-                });
-                state.busy = false;
-                if (res?.kind === 'NEED_KEY') state.needKey = true;
-                else if (res?.kind === 'TWAP_STARTED') state.message = `${state.symbol} TWAP 시작 (1회차 즉시 발주)`;
-                else state.message = res?.message || 'TWAP 시작 실패';
             }
             await refreshAccumSnapshot({ silent: true });
         });
@@ -5015,31 +5017,33 @@
             const activeJob = state.accumSnapshot?.vol?.currentJob;
             state.busy = true;
             renderData();
-            if (activeJob) {
-                const res = await send({ kind: 'VOL_STOP', symbol: state.symbol });
+            try {
+                if (activeJob) {
+                    const res = await send({ kind: 'VOL_STOP', symbol: state.symbol });
+                    state.message = res?.status?.lastStatus?.message || res?.message || '거래량 감시 정지 완료';
+                } else {
+                    const res = await send({
+                        kind: 'VOL_START',
+                        config: {
+                            symbol: state.symbol,
+                            signalSymbol: volSignalSymbol.value.trim().toUpperCase(),
+                            direction: volDir.value,
+                            interval: volInterval.value,
+                            quantity: Number(volQty.value),
+                            volumeMultiplier: Number(volMult.value),
+                            moveMode: volMoveMode.value,
+                            moveThreshold: volMoveVal.value === '' ? 0.1 : Number(volMoveVal.value),
+                            moveUnit: volMoveUnit.value,
+                            maxCount: Number(volMaxCount.value),
+                            lossOnly: volLossOnly.checked,
+                        },
+                    });
+                    if (res?.kind === 'NEED_KEY') state.needKey = true;
+                    else if (res?.kind === 'VOL_STARTED') state.message = `${state.symbol} 거래량 급증 감시 시작`;
+                    else state.message = res?.message || '거래량 감시 시작 실패';
+                }
+            } finally {
                 state.busy = false;
-                state.message = res?.status?.lastStatus?.message || res?.message || '거래량 감시 정지 완료';
-            } else {
-                const res = await send({
-                    kind: 'VOL_START',
-                    config: {
-                        symbol: state.symbol,
-                        signalSymbol: volSignalSymbol.value.trim().toUpperCase(),
-                        direction: volDir.value,
-                        interval: volInterval.value,
-                        quantity: Number(volQty.value),
-                        volumeMultiplier: Number(volMult.value),
-                        moveMode: volMoveMode.value,
-                        moveThreshold: volMoveVal.value === '' ? 0.1 : Number(volMoveVal.value),
-                        moveUnit: volMoveUnit.value,
-                        maxCount: Number(volMaxCount.value),
-                        lossOnly: volLossOnly.checked,
-                    },
-                });
-                state.busy = false;
-                if (res?.kind === 'NEED_KEY') state.needKey = true;
-                else if (res?.kind === 'VOL_STARTED') state.message = `${state.symbol} 거래량 급증 감시 시작`;
-                else state.message = res?.message || '거래량 감시 시작 실패';
             }
             await refreshAccumSnapshot({ silent: true });
         });
