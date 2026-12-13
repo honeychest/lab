@@ -16,7 +16,13 @@ import {
     splitPositionKey,
 } from '../core/chase.js';
 import { createSerialQueue, pickPosition } from '../core/watch.js';
-import { isGlobalRuleKey, parseAccountUpdatePositions, resolveRuleForPosition } from '../core/take-profit.js';
+import {
+    GLOBAL_ALT_RULE_KEY,
+    GLOBAL_BTC_RULE_KEY,
+    isGlobalRuleKey,
+    parseAccountUpdatePositions,
+    resolveRuleForPosition,
+} from '../core/take-profit.js';
 import {
     buildStopLossOrderParams,
     computeSliceQuantity,
@@ -30,7 +36,7 @@ import {
 
 const STORAGE_KEY = 'autoSlConfig';
 
-let config = { rules: {}, baselines: {} };
+let config = { rules: {}, baselines: {}, lastTrigger: null };
 let loaded = false;
 let loadPromise = null;
 let slSequence = 0;
@@ -390,6 +396,19 @@ async function evaluateKey(key) {
             await autoDca.abortDcaForStopLoss(key);
             const placed = await runStopLossOrder({ position: freshPos, rule });
             if (placed?.kind === 'SL_PLACED') {
+                config.lastTrigger = {
+                    at: Date.now(),
+                    key,
+                    symbol: freshPos.symbol,
+                    ruleKey: resolved?.ruleKey || null,
+                    entryPrice: freshPos.entryPrice,
+                    basis: rule.slBasis || 'MARK',
+                    refPrice: String(confirmPrice),
+                    pnl: recheck.pnl,
+                    slLoss: String(rule.slLoss),
+                    slPct: String(rule.slPct),
+                };
+                await saveConfig().catch(() => {});
                 placed.message = `${placed.message} [진입 ${freshPos.entryPrice} · ${rule.slBasis} ${confirmPrice} · PnL ${recheck.pnl}$ ≤ -${rule.slLoss}$]`;
             }
             return placed;
@@ -538,6 +557,7 @@ export async function ensureReady() {
                     config = {
                         rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
                         baselines: saved.baselines && typeof saved.baselines === 'object' ? saved.baselines : {},
+                        lastTrigger: saved.lastTrigger && typeof saved.lastTrigger === 'object' ? saved.lastTrigger : null,
                     };
                 }
                 watchService.registerStreamConsumer('auto-sl', {
@@ -651,11 +671,31 @@ export function status() {
     for (const [key, until] of cooldowns.entries()) {
         if (until > now) cooldownEntries[key] = until;
     }
+    const resolvedRules = {};
+    for (const [key, pos] of positions.entries()) {
+        const resolved = resolveRuleForPosition(config.rules, pos);
+        if (resolved?.rule) {
+            resolvedRules[key] = {
+                ruleKey: resolved.ruleKey,
+                slEnabled: Boolean(resolved.rule.slEnabled),
+                slLoss: String(resolved.rule.slLoss ?? ''),
+                slPct: String(resolved.rule.slPct ?? ''),
+                slBasis: String(resolved.rule.slBasis ?? 'MARK'),
+            };
+        }
+    }
+    const globalSlLosses = {
+        BTC: config.rules?.[GLOBAL_BTC_RULE_KEY]?.slLoss !== undefined ? String(config.rules[GLOBAL_BTC_RULE_KEY].slLoss) : null,
+        ALT: config.rules?.[GLOBAL_ALT_RULE_KEY]?.slLoss !== undefined ? String(config.rules[GLOBAL_ALT_RULE_KEY].slLoss) : null,
+    };
     return {
         activeCount: Object.values(config.rules || {}).filter((r) => Boolean(r?.slEnabled)).length,
         baselines: { ...config.baselines },
         activeOrders: activeEntries,
         cooldowns: cooldownEntries,
+        resolvedRules,
+        globalSlLosses,
+        lastTrigger: config.lastTrigger ? { ...config.lastTrigger } : null,
         streams: watchService.streamStates(),
         lastStatus,
     };

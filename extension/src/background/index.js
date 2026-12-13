@@ -35,6 +35,8 @@ import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
 import * as autoDca from './auto-dca.js';
 import * as autoReentry from './auto-reentry.js';
+import * as autoTwap from './auto-twap.js';
+import * as autoVol from './auto-vol.js';
 import * as candleChase from './candle-chase.js';
 
 const PLAN_PREFIX = 'plan:';
@@ -54,6 +56,7 @@ const panelPorts = new Set();
 const portCandleWatch = new Map();
 let notifyDirtyTimer = null;
 let notifyCandleChaseTimer = null;
+let notifyAccumTimer = null;
 
 function setPortCandleWatch(port, symbol, interval) {
     const cleanSymbol = typeof symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
@@ -157,16 +160,48 @@ function notifyCandleChaseDirty() {
     }, 150);
 }
 
+function notifyAccumDirty() {
+    if (notifyAccumTimer !== null) return;
+    notifyAccumTimer = setTimeout(() => {
+        notifyAccumTimer = null;
+        for (const port of panelPorts) {
+            try { port.postMessage({ kind: 'ACCUM_DIRTY' }); } catch {}
+        }
+    }, 150);
+}
+
 autoTp.setOnMutated(invalidateSnapshots);
 autoSl.setOnMutated(invalidateSnapshots);
 autoDca.setOnMutated(invalidateSnapshots);
 autoReentry.setOnMutated(invalidateSnapshots);
+autoTwap.setOnMutated(() => {
+    notifyAccumDirty();
+    invalidateSnapshots();
+});
+autoVol.setOnMutated(() => {
+    notifyAccumDirty();
+    invalidateSnapshots();
+});
 candleChase.setOnMutated(() => {
     notifyCandleChaseDirty();
     invalidateSnapshots();
 });
 
-Promise.all([autoTp.ensureReady(), autoSl.ensureReady(), autoDca.ensureReady(), autoReentry.ensureReady()])
+if (chrome.alarms?.onAlarm) {
+    chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === 'chs-twap-tick') autoTwap.onAlarm();
+    });
+    chrome.alarms.create('chs-twap-tick', { periodInMinutes: 0.5 });
+}
+
+Promise.all([
+    autoTp.ensureReady(),
+    autoSl.ensureReady(),
+    autoDca.ensureReady(),
+    autoReentry.ensureReady(),
+    autoTwap.ensureReady(),
+    autoVol.ensureReady(),
+])
     .then(() => {
         candleChase.ensureReady();
         return watchService.syncStreams();
@@ -187,6 +222,8 @@ async function handle(message, sender) {
         await autoSl.ensureReady();
         await autoDca.ensureReady();
         await autoReentry.ensureReady();
+        await autoTwap.ensureReady();
+        await autoVol.ensureReady();
         candleChase.ensureReady();
     } catch (error) {
         return { kind: 'FAILED', message: `확장 초기화 실패: ${error?.message || '알 수 없는 오류'}` };
@@ -275,6 +312,22 @@ async function handle(message, sender) {
             return candleChase.cancelCandleChase(message.orderId);
         case 'CANDLE_CHASE_STATUS':
             return { kind: 'CANDLE_CHASE_STATUS', status: candleChase.status() };
+        case 'ACCUM_SNAPSHOT':
+            return {
+                kind: 'ACCUM_SNAPSHOT',
+                symbol: message.symbol || null,
+                twap: autoTwap.status(message.symbol),
+                vol: autoVol.status(message.symbol),
+                streams: watchService.streamStates(),
+            };
+        case 'TWAP_START':
+            return autoTwap.start(message.config || message);
+        case 'TWAP_STOP':
+            return autoTwap.stop(message.symbol);
+        case 'VOL_START':
+            return autoVol.start(message.config || message);
+        case 'VOL_STOP':
+            return autoVol.stop(message.symbol);
         default:
             return { kind: 'FAILED', message: `알 수 없는 요청입니다: ${message?.kind}` };
     }

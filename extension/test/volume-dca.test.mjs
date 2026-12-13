@@ -1,0 +1,250 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { toSymbolRules } from '../src/core/filters.js';
+import {
+    VOL_PREFIX,
+    buildVolOrderParams,
+    computeBaselineAvgVolume,
+    defaultSignalSymbolFor,
+    evaluateVolumeCandleSignal,
+    isManagedVolOrder,
+    normalizeVolConfig,
+    volClientOrderId,
+} from '../src/core/volume-dca.js';
+
+const BTC_RULES = toSymbolRules({
+    symbol: 'BTCUSDC',
+    status: 'TRADING',
+    orderTypes: ['LIMIT', 'MARKET'],
+    timeInForce: ['GTC', 'GTX'],
+    filters: [
+        { filterType: 'PRICE_FILTER', tickSize: '0.1', minPrice: '1', maxPrice: '1000000' },
+        { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100' },
+        { filterType: 'MIN_NOTIONAL', notional: '5' },
+    ],
+});
+
+test('거래량 clientOrderId 와 20봉 기준 평균 거래량 계산 시 현재 봉을 제외한다', () => {
+    const id = volClientOrderId(1, 1700000000000);
+    assert.equal(id.startsWith(VOL_PREFIX), true);
+    assert.equal(isManagedVolOrder({ clientOrderId: id }), true);
+
+    const bars = [];
+    for (let i = 1; i <= 25; i += 1) {
+        bars.push([i * 60_000, '50000', '50100', '49900', '50010', String(i <= 24 ? 100 : 9999)]);
+    }
+    const base = computeBaselineAvgVolume(bars, 25 * 60_000, 20);
+    assert.equal(base.sampleCount, 20);
+    assert.equal(base.avgVolume, 100);
+});
+
+test('거래량 배수 및 하락/상승/무관 캔들 변동폭(% / $) 조건을 판정한다', () => {
+    const baseConfig = {
+        symbol: 'BTCUSDC',
+        direction: 'LONG',
+        interval: '1m',
+        quantity: 0.02,
+        maxCount: 5,
+        volumeMultiplier: 2.5,
+        moveMode: 'DROP',
+        moveUnit: 'PCT',
+        moveThreshold: 0.3,
+        lossOnly: false,
+    };
+
+    const dropSpike = { openTime: 1000, open: 50000, close: 49800, volume: 300 }; // -0.4%, 3.0x
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: dropSpike,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: baseConfig,
+        }).matched,
+        true,
+    );
+
+    const riseSpike = { openTime: 1000, open: 50000, close: 50300, volume: 300 }; // +0.6% 상승봉
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: riseSpike,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: baseConfig,
+        }).matched,
+        false,
+    );
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: riseSpike,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: { ...baseConfig, moveMode: 'ANY', moveUnit: 'USD', moveThreshold: 250 },
+        }).matched,
+        true,
+    );
+
+    const weakVol = { openTime: 2000, open: 50000, close: 49500, volume: 200 }; // 2.0x < 2.5x
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: weakVol,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: baseConfig,
+        }).matched,
+        false,
+    );
+});
+
+test('동일 봉 1회 제한, 최대 횟수 제한, 손실중 물타기 조건을 정확히 적용한다', () => {
+    const candle = { openTime: 1000, open: 50000, close: 49800, volume: 400 };
+    const cfg = {
+        symbol: 'BTCUSDC',
+        direction: 'LONG',
+        interval: '1m',
+        quantity: 0.02,
+        maxCount: 3,
+        volumeMultiplier: 2.5,
+        moveMode: 'DROP',
+        moveUnit: 'PCT',
+        moveThreshold: 0.3,
+        lossOnly: true,
+    };
+
+    // 동일 봉 재발동 차단
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: { ...cfg, lossOnly: false },
+            triggeredOpenTime: 1000,
+        }).matched,
+        false,
+    );
+
+    // 최대 횟수 도달 차단
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: { ...cfg, lossOnly: false },
+            executedCount: 3,
+        }).matched,
+        false,
+    );
+
+    // 손실중일 때만 물타기: 포지션 없음 / 수익 중 차단, 손실 중 허용
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: null,
+        }).matched,
+        false,
+    );
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: { positionAmt: '0.05', entryPrice: '49000' },
+        }).matched,
+        false,
+    );
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: { positionAmt: '0.05', entryPrice: '50200' },
+        }).matched,
+        true,
+    );
+});
+
+test('USDC 주문 심볼은 USDT 기준 심볼을 기본값으로 자동 매핑하고 0 변동폭을 보존한다', () => {
+    assert.equal(defaultSignalSymbolFor('BTCUSDC'), 'BTCUSDT');
+    assert.equal(defaultSignalSymbolFor('ethusdc'), 'ETHUSDT');
+    assert.equal(defaultSignalSymbolFor('BTCUSDT'), 'BTCUSDT');
+
+    const withDefaultSignal = normalizeVolConfig({ symbol: 'BTCUSDC', quantity: 0.02 });
+    assert.equal(withDefaultSignal.signalSymbol, 'BTCUSDT');
+    assert.equal(withDefaultSignal.moveThreshold, 0.1);
+
+    const withZeroMove = normalizeVolConfig({
+        symbol: 'BTCUSDC',
+        signalSymbol: 'ETHUSDT',
+        quantity: 0.02,
+        moveThreshold: 0,
+        maxCount: 1500,
+    });
+    assert.equal(withZeroMove.signalSymbol, 'ETHUSDT');
+    assert.equal(withZeroMove.moveThreshold, 0);
+    assert.equal(withZeroMove.maxCount, 1000);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', quantity: 0.02, maxCount: 1000 }).maxCount, 1000);
+});
+
+test('신호 심볼과 주문 심볼이 다를 때 손실 조건은 주문 심볼 현재가(orderPrice)를 기준으로 판정한다', () => {
+    const candle = { openTime: 1000, open: 50000, close: 49900, volume: 400 };
+    const cfg = {
+        symbol: 'BTCUSDC',
+        signalSymbol: 'BTCUSDT',
+        direction: 'LONG',
+        interval: '1m',
+        quantity: 0.02,
+        maxCount: 3,
+        volumeMultiplier: 2.5,
+        moveMode: 'DROP',
+        moveUnit: 'PCT',
+        moveThreshold: 0.1,
+        lossOnly: true,
+    };
+
+    // BTCUSDT 캔들은 49900 이지만 BTCUSDC 포지션 평단 49950 대비 BTCUSDC 현재가(orderPrice) 49980 이면 수익 상태 -> 차단
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: { positionAmt: '0.05', entryPrice: '49950' },
+            orderPrice: 49980,
+        }).matched,
+        false,
+    );
+
+    // BTCUSDC 현재가가 49940 으로 손실이면 통과
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: { positionAmt: '0.05', entryPrice: '49950' },
+            orderPrice: 49940,
+        }).matched,
+        true,
+    );
+});
+
+test('거래량 분할 진입 주문 파라미터는 GTX Post-Only 로 생성한다', () => {
+    const built = buildVolOrderParams({
+        symbol: 'BTCUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        quantity: '0.020',
+        price: '49800.0',
+        rules: BTC_RULES,
+        clientOrderId: volClientOrderId(1),
+    });
+    assert.equal(built.ok, true);
+    assert.equal(built.params.side, 'BUY');
+    assert.equal(built.params.timeInForce, 'GTX');
+    assert.equal(built.params.positionSide, 'LONG');
+});

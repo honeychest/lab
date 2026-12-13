@@ -91,6 +91,9 @@
         candleOffset: '0',
         candleQty: '0.1',
         candleChaseStatus: null,
+        accumSnapshot: null,
+        accumLoading: false,
+        accumLoadedSymbol: null,
         transientErrorMessage: null,
     };
 
@@ -366,7 +369,7 @@
         const prefs = stored[PREFS_KEY];
         if (!prefs) return;
         Object.assign(state.input, prefs.input ?? {});
-        if (['auto', 'candle', 'scale', 'chase'].includes(prefs.tab)) state.tab = prefs.tab;
+        if (['auto', 'candle', 'accum', 'scale', 'chase'].includes(prefs.tab)) state.tab = prefs.tab;
         if (typeof prefs.collapsed === 'boolean') state.collapsed = prefs.collapsed;
         if (prefs.position) state.position = prefs.position;
         if (typeof prefs.pickFromBook === 'boolean') state.pickFromBook = prefs.pickFromBook;
@@ -485,14 +488,17 @@
     let chaseRequestGeneration = 0;
     let watchPollTimer = null;
     let autoPollTimer = null;
+    let accumPollTimer = null;
     let panelPort = null;
     let panelPortReconnectTimer = null;
     let autoSnapshotSeq = 0;
+    let accumSnapshotSeq = 0;
     let lastCandleWatchSig = '';
     let candleChaseConfirm = null;
     let chaseView = null;
     let autoView = null;
     let candleView = null;
+    let accumView = null;
     let lastConditionPriceInput = null;
     let conditionFormSequence = 0;
 
@@ -506,6 +512,10 @@
 
     function activeCandleView() {
         return state.tab === 'candle' && !state.collapsed && Boolean(state.symbol);
+    }
+
+    function activeAccumView() {
+        return state.tab === 'accum' && !state.collapsed && Boolean(state.symbol);
     }
 
     function clearCandleChaseConfirm({ rerender = false } = {}) {
@@ -591,7 +601,19 @@
             autoPollTimer = null;
         }
 
-        if (activeAutoView() || activeCandleView()) {
+        if (activeAccumView()) {
+            if (!accumPollTimer) {
+                accumPollTimer = setInterval(() => {
+                    if (!activeAccumView() || state.accumLoading || state.busy) return;
+                    refreshAccumSnapshot({ silent: true });
+                }, 2000);
+            }
+        } else if (accumPollTimer) {
+            clearInterval(accumPollTimer);
+            accumPollTimer = null;
+        }
+
+        if (activeAutoView() || activeCandleView() || activeAccumView()) {
             if (!panelPort) {
                 try {
                     panelPort = chrome.runtime.connect({ name: 'chs-panel' });
@@ -605,12 +627,14 @@
                             applyClosedCandleUpdate(msg);
                         } else if (msg?.kind === 'CANDLE_CHASE_DIRTY' && activeCandleView()) {
                             refreshCandleChaseStatus();
+                        } else if (msg?.kind === 'ACCUM_DIRTY' && activeAccumView()) {
+                            refreshAccumSnapshot({ silent: true });
                         }
                     });
                     panelPort.onDisconnect.addListener(() => {
                         panelPort = null;
                         lastCandleWatchSig = '';
-                        if ((activeAutoView() || activeCandleView()) && !panelPortReconnectTimer) {
+                        if ((activeAutoView() || activeCandleView() || activeAccumView()) && !panelPortReconnectTimer) {
                             panelPortReconnectTimer = setTimeout(() => {
                                 panelPortReconnectTimer = null;
                                 updateWatchPolling();
@@ -801,6 +825,7 @@
         chaseRequestGeneration += 1;
         state.input.anchorPrice = '';
         state.message = '';
+        state.accumLoadedSymbol = null;
         clearConfirm();
         if (symbol) {
             const livePos = (state.autoSnapshot?.positions || []).find((p) => p.symbol === symbol);
@@ -822,6 +847,9 @@
                 refreshAutoSnapshot({ silent: Boolean(state.autoSnapshot), keepMessage: true });
             } else if (state.tab === 'candle' && !state.candleData) {
                 refreshCandles();
+            } else if (state.tab === 'accum') {
+                state.accumLoadedSymbol = null;
+                refreshAccumSnapshot();
             }
         }
     }
@@ -1004,6 +1032,7 @@
             else fill(boxes.controls);
             autoView = null;
             candleView = null;
+            accumView = null;
             renderData();
         } else if (!state.collapsed) {
             boxes.tabs.hidden = true;
@@ -1049,6 +1078,13 @@
                 fill(boxes.table, buildCandleView());
             }
             syncCandleView();
+            fill(boxes.footer);
+            boxes.footer.hidden = true;
+        } else if (state.tab === 'accum') {
+            if (!accumView || !boxes.table.contains(accumView.root)) {
+                fill(boxes.table, buildAccumView());
+            }
+            syncAccumView();
             fill(boxes.footer);
             boxes.footer.hidden = true;
         } else {
@@ -1154,6 +1190,7 @@
             if (!state.collapsed && state.symbol) {
                 if (state.tab === 'auto' && !state.autoSnapshot) refreshAutoSnapshot();
                 else if (state.tab === 'candle' && !state.candleData) refreshCandles();
+                else if (state.tab === 'accum' && !state.accumSnapshot) refreshAccumSnapshot();
             }
         });
         if (!state.collapsed && state.symbol && state.tab === 'chase') {
@@ -1171,6 +1208,11 @@
             refresh.disabled = state.candleLoading;
             refresh.addEventListener('click', () => refreshCandles());
             bar.append(refresh);
+        } else if (!state.collapsed && state.symbol && state.tab === 'accum') {
+            const refresh = el('button', 'resume', state.accumLoading ? '읽는 중' : '새로고침');
+            refresh.disabled = state.accumLoading;
+            refresh.addEventListener('click', () => refreshAccumSnapshot());
+            bar.append(refresh);
         }
         bar.append(toggle);
         return bar;
@@ -1181,6 +1223,7 @@
         for (const [tab, label] of [
             ['auto', '자동관리'],
             ['candle', '캔들주문'],
+            ['accum', 'TWAP/거래량'],
             ['scale', '기존:분할'],
             ['chase', '기존:Chase'],
         ]) {
@@ -1205,6 +1248,8 @@
                     if (!state.candleData || Date.now() - (state.candleData.fetchedAt || 0) > 15_000) {
                         refreshCandles({ silent: Boolean(state.candleData) });
                     }
+                } else if (tab === 'accum') {
+                    refreshAccumSnapshot({ silent: Boolean(state.accumSnapshot) });
                 } else if (tab === 'scale') {
                     if (!state.input.anchorPrice) fillAnchorPrice();
                     refreshAccount();
@@ -2692,11 +2737,15 @@
         });
     }
 
-    function syncAutoSlConfig() {
-        return send({
+    async function syncAutoSlConfig() {
+        const res = await send({
             kind: 'AUTO_SL_CONFIG_SET',
             rules: state.autoRules,
         });
+        if (res?.kind === 'FAILED' && res.message) {
+            state.message = res.message;
+        }
+        return res;
     }
 
     function syncAutoDcaConfig() {
@@ -2948,6 +2997,8 @@
 
         const slFoot = el('div', 'auto-card-head');
         const slStatusText = el('span', 'auto-hint', '');
+        const slTriggerText = el('div', 'auto-hint', '');
+        slTriggerText.hidden = true;
         const slBtn = el('button', 'auto-btn', '수동 1회 손절');
         slBtn.type = 'button';
         slBtn.addEventListener('click', async () => {
@@ -2975,7 +3026,7 @@
             }
         });
         slFoot.append(slStatusText, slBtn);
-        slCard.append(slHead, slGrid, slFoot);
+        slCard.append(slHead, slGrid, slFoot, slTriggerText);
 
         const reentryCard = el('div', 'auto-card');
         const reentryHead = el('div', 'auto-card-head');
@@ -3164,28 +3215,22 @@
             dcaSimDirSelect.value = simPref.direction;
         };
 
+        let lastAutoSlResyncAt = 0;
+
         const bindDeferredNumberInput = (
             input,
             field,
             { allowZero = false, min = null, max = null, integer = false, label = field, syncers = [] } = {},
         ) => {
-            input.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter') {
-                    event.preventDefault();
-                    input.blur();
-                } else if (event.key === 'Escape') {
-                    event.preventDefault();
-                    const saved = ruleForKey(state.autoSelectedKey)[field];
-                    input.value = saved !== undefined ? String(saved) : '';
-                    input.blur();
-                    syncAutoView();
+            let idleCommitTimer = null;
+            const clearIdleTimer = () => {
+                if (idleCommitTimer) {
+                    clearTimeout(idleCommitTimer);
+                    idleCommitTimer = null;
                 }
-            });
-            input.addEventListener('input', () => {
-                // 타이핑 중간 숫자('100'->'2'->'200')가 감시에 반영되지 않도록 미리보기만 갱신한다.
-                syncAutoView();
-            });
-            input.addEventListener('change', () => {
+            };
+            const commitValue = ({ silentInvalid = false, keepRawValue = false } = {}) => {
+                clearIdleTimer();
                 const raw = String(input.value ?? '').trim();
                 const prev = ruleForKey(state.autoSelectedKey)[field];
                 const num = Number(raw);
@@ -3194,19 +3239,51 @@
                     : (raw !== '' && Number.isFinite(num) && num > 0);
                 const withinBounds = (min === null || num >= min) && (max === null || num <= max);
                 if (!validValue || !withinBounds) {
+                    if (silentInvalid) return false;
                     input.value = prev !== undefined ? String(prev) : '';
                     state.message = allowZero
                         ? `${label} 입력값이 올바르지 않아 이전 값(${input.value})으로 복원했습니다`
                         : `${label}은(는) 0보다 큰 유효한 숫자여야 해 이전 값(${input.value})으로 복원했습니다`;
                     syncAutoView();
                     renderData();
-                    return;
+                    return false;
                 }
                 const normalized = integer ? String(Math.floor(num)) : raw;
-                input.value = normalized;
+                if (!keepRawValue) input.value = normalized;
+                if (String(prev ?? '') === normalized) {
+                    syncAutoView();
+                    return true;
+                }
                 updateRule(state.autoSelectedKey, { [field]: normalized });
                 syncAutoView();
                 for (const fn of syncers) fn();
+                return true;
+            };
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    commitValue();
+                    input.blur();
+                } else if (event.key === 'Escape') {
+                    clearIdleTimer();
+                    event.preventDefault();
+                    const saved = ruleForKey(state.autoSelectedKey)[field];
+                    input.value = saved !== undefined ? String(saved) : '';
+                    input.blur();
+                    syncAutoView();
+                }
+            });
+            input.addEventListener('input', () => {
+                clearIdleTimer();
+                // 0.7초 동안 추가 입력이 없으면 유효한 값에 한해 자동 저장·백엔드 동기화한다.
+                idleCommitTimer = setTimeout(() => {
+                    idleCommitTimer = null;
+                    commitValue({ silentInvalid: true, keepRawValue: true });
+                }, 700);
+                syncAutoView();
+            });
+            input.addEventListener('change', () => {
+                commitValue();
             });
         };
 
@@ -3423,8 +3500,15 @@
             tpTargetText,
             tpHint,
             tpBtn,
+            slLossInput,
             slStatusText,
+            slTriggerText,
             slBtn,
+            canResyncAutoSl: () => {
+                if (Date.now() - lastAutoSlResyncAt < 5_000) return false;
+                lastAutoSlResyncAt = Date.now();
+                return true;
+            },
             dcaActiveBar,
             dcaSimGrid,
             dcaSimQtyInput,
@@ -3583,6 +3667,17 @@
                     : `${pctNum}%`;
             const activeSl = slStatus?.activeOrders?.[activePos.key];
             const cooldownUntil = slStatus?.cooldowns?.[activePos.key];
+            const backendRule = slStatus?.resolvedRules?.[activePos.key];
+            const editingSlLoss = shadow.activeElement === autoView.slLossInput || String(rule.slLoss ?? '') !== String(committedRule.slLoss ?? '');
+            const slMismatch = !editingSlLoss
+                && backendRule?.slLoss
+                && String(backendRule.slLoss) !== String(committedRule.slLoss ?? '');
+            if (slMismatch && autoView.canResyncAutoSl?.()) {
+                syncAutoSlConfig().then(() => refreshAutoSnapshot({ silent: true, keepMessage: true }));
+            }
+            const slPendingTag = editingSlLoss
+                ? ' (미저장)'
+                : (slMismatch ? ` (백엔드:${backendRule.slLoss}$→재동기화)` : '');
             if (activeSl) {
                 setRichText(autoView.slStatusText, `손절 Chase 중: ${activeSl.origQty} @ ${activeSl.price}`);
             } else if (cooldownUntil && cooldownUntil > Date.now()) {
@@ -3591,7 +3686,7 @@
             } else {
                 setRichText(
                     autoView.slStatusText,
-                    `1회 손절: ${sliceText} (${sliceNote}) · 기준: ${rule.slBasis} ≤ -${rule.slLoss || 0}$`,
+                    `1회 손절: ${sliceText} (${sliceNote}) · 기준: ${rule.slBasis} ≤ -${rule.slLoss || 0}$${slPendingTag}`,
                 );
             }
 
@@ -3648,9 +3743,33 @@
             autoView.tpTargetText.textContent = '목표가: 포지션 없음';
             autoView.tpHint.textContent = '포지션 진입 시 자동 계산됩니다';
             autoView.tpHint.hidden = false;
-            setRichText(autoView.slStatusText, `대기 규칙: 손실 ≥ ${rule.slLoss || 0}$ 시 ${rule.slPct}% (${rule.slBasis})`);
+            const slSym = String(state.autoSelectedKey || '').split(':')[0];
+            const slGroup = autoGroupForSymbol(slSym);
+            const backendGlobalSl = slStatus?.globalSlLosses?.[slGroup];
+            const editingSlLoss = shadow.activeElement === autoView.slLossInput || String(rule.slLoss ?? '') !== String(committedRule.slLoss ?? '');
+            const slMismatch = !editingSlLoss
+                && backendGlobalSl
+                && String(backendGlobalSl) !== String(committedRule.slLoss ?? '');
+            if (slMismatch && autoView.canResyncAutoSl?.()) {
+                syncAutoSlConfig().then(() => refreshAutoSnapshot({ silent: true, keepMessage: true }));
+            }
+            const slPendingTag = editingSlLoss
+                ? ' (미저장)'
+                : (slMismatch ? ` (백엔드:${backendGlobalSl}$→재동기화)` : '');
+            setRichText(autoView.slStatusText, `대기 규칙: 손실 ≥ ${rule.slLoss || 0}$${slPendingTag} 시 ${rule.slPct}% (${rule.slBasis})`);
             autoView.ordersList.textContent = '';
             autoView.ordersList.hidden = true;
+        }
+
+        const trig = slStatus?.lastTrigger;
+        if (trig?.symbol) {
+            autoView.slTriggerText.hidden = false;
+            setRichText(
+                autoView.slTriggerText,
+                `최근 발동: ${trig.symbol} ${trig.basis} ${trig.refPrice} (진입 ${trig.entryPrice}) · PnL ${trig.pnl}$ ≤ -${trig.slLoss}$`,
+            );
+        } else {
+            autoView.slTriggerText.hidden = true;
         }
 
         const modeText = state.autoPositionMode === 'HEDGE'
@@ -4619,6 +4738,561 @@
         candleView.shortBtn.disabled = disabled || lockShort;
         candleView.longWarn.textContent = lockLong ? '고점(H) 봉 — LONG 비활성' : '';
         candleView.shortWarn.textContent = lockShort ? '저점(L) 봉 — SHORT 비활성' : '';
+    }
+
+    function formatCountdownMs(ms) {
+        const sec = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    async function refreshAccumSnapshot({ silent = false } = {}) {
+        if (!activeAccumView()) return;
+        const seq = ++accumSnapshotSeq;
+        if (!silent) {
+            state.accumLoading = true;
+            renderData();
+        }
+        const response = await send({ kind: 'ACCUM_SNAPSHOT', symbol: state.symbol });
+        if (!activeAccumView() || seq !== accumSnapshotSeq) return;
+        state.accumLoading = false;
+        if (response?.kind === 'ACCUM_SNAPSHOT') {
+            state.accumSnapshot = response;
+            const editingInsideAccum = Boolean(shadow.activeElement?.closest?.('.accum-wrap'));
+            if (state.accumLoadedSymbol !== state.symbol && !editingInsideAccum) {
+                accumView?.loadSavedForSymbol?.(state.symbol, response);
+                state.accumLoadedSymbol = state.symbol;
+            }
+        } else if (response?.kind === 'NEED_KEY') {
+            state.needKey = true;
+        }
+        renderData();
+    }
+
+    function buildAccumView() {
+        const rootBox = el('div', 'auto-wrap accum-wrap');
+
+        function makeField(labelText, inputEl, unitText = '') {
+            const box = el('label', 'auto-field');
+            box.append(el('span', 'auto-field-label', labelText), inputEl);
+            if (unitText) box.append(el('span', 'auto-field-unit', unitText));
+            return box;
+        }
+
+        // --- 1. Maker Chase TWAP 카드 ---
+        const twapCard = el('div', 'auto-card');
+        const twapHead = el('div', 'auto-card-head');
+        const twapTitle = el('span', 'auto-title', '1) Maker Chase TWAP (시간 분할)');
+        const twapBadge = el('span', 'auto-badge', '대기');
+        twapHead.append(twapTitle, twapBadge);
+
+        const twapDir = el('select', 'auto-select wide');
+        for (const [val, txt] of [['LONG', 'LONG (매수)'], ['SHORT', 'SHORT (매도)']]) {
+            const opt = el('option', val.toLowerCase(), txt);
+            opt.value = val;
+            twapDir.append(opt);
+        }
+        twapDir.value = 'LONG';
+
+        const twapMode = el('select', 'auto-select wide');
+        for (const [val, txt] of [['OPEN', '신규 진입'], ['CLOSE', '포지션 청산']]) {
+            const opt = el('option', '', txt);
+            opt.value = val;
+            twapMode.append(opt);
+        }
+        twapMode.value = 'OPEN';
+
+        const twapTotalQty = el('input');
+        twapTotalQty.type = 'number';
+        twapTotalQty.step = 'any';
+        twapTotalQty.min = '0';
+        twapTotalQty.value = '0.1';
+
+        const twapSplitCount = el('input');
+        twapSplitCount.type = 'number';
+        twapSplitCount.step = '1';
+        twapSplitCount.min = '1';
+        twapSplitCount.value = '5';
+
+        const twapMinutes = el('input');
+        twapMinutes.type = 'number';
+        twapMinutes.step = 'any';
+        twapMinutes.min = '0';
+        twapMinutes.value = '10';
+
+        const twapLimit = el('input');
+        twapLimit.type = 'number';
+        twapLimit.step = 'any';
+        twapLimit.min = '0';
+        twapLimit.placeholder = '선택';
+        twapLimit.value = '';
+
+        const twapRow1 = el('div', 'auto-grid-3');
+        twapRow1.append(
+            makeField('방향', twapDir),
+            makeField('유형', twapMode),
+            makeField('총수량', twapTotalQty),
+        );
+        const twapRow2 = el('div', 'auto-grid-3');
+        twapRow2.append(
+            makeField('분할', twapSplitCount, '회'),
+            makeField('시간', twapMinutes, '분'),
+            makeField('가격제한', twapLimit, '$'),
+        );
+
+        const twapInfo = el('div', 'auto-hint', '');
+        const twapStatusLine = el('div', 'auto-hint', '');
+        const twapOtherJobs = el('div', 'auto-hint', '');
+
+        const twapActions = el('div', 'auto-inline');
+        const twapBtn = el('button', 'auto-btn primary', 'TWAP 시작');
+        twapBtn.type = 'button';
+        twapActions.append(twapBtn);
+
+        twapBtn.addEventListener('click', async () => {
+            if (state.busy || !state.symbol) return;
+            const activeJob = state.accumSnapshot?.twap?.currentJob;
+            state.busy = true;
+            renderData();
+            if (activeJob) {
+                const res = await send({ kind: 'TWAP_STOP', symbol: state.symbol });
+                state.busy = false;
+                state.message = res?.status?.lastStatus?.message || res?.message || 'TWAP 정지 완료';
+            } else {
+                const res = await send({
+                    kind: 'TWAP_START',
+                    config: {
+                        symbol: state.symbol,
+                        direction: twapDir.value,
+                        mode: twapMode.value,
+                        totalQty: Number(twapTotalQty.value),
+                        splitCount: Number(twapSplitCount.value),
+                        totalMinutes: Number(twapMinutes.value),
+                        limitPrice: twapLimit.value.trim() ? Number(twapLimit.value) : null,
+                    },
+                });
+                state.busy = false;
+                if (res?.kind === 'NEED_KEY') state.needKey = true;
+                else if (res?.kind === 'TWAP_STARTED') state.message = `${state.symbol} TWAP 시작 (1회차 즉시 발주)`;
+                else state.message = res?.message || 'TWAP 시작 실패';
+            }
+            await refreshAccumSnapshot({ silent: true });
+        });
+
+        twapCard.append(twapHead, twapRow1, twapRow2, twapInfo, twapStatusLine, twapOtherJobs, twapActions);
+
+        for (const ctrl of [twapDir, twapMode, twapTotalQty, twapSplitCount, twapMinutes, twapLimit]) {
+            ctrl.addEventListener('input', () => syncAccumView());
+            ctrl.addEventListener('change', () => syncAccumView());
+        }
+
+        // --- 2. 거래량 급증 분할 진입 카드 ---
+        const volCard = el('div', 'auto-card');
+        const volHead = el('div', 'auto-card-head');
+        const volTitle = el('span', 'auto-title', '2) 거래량 급증 분할 진입 (Chase)');
+        const volBadge = el('span', 'auto-badge', '대기');
+        volHead.append(volTitle, volBadge);
+
+        const volDir = el('select', 'auto-select wide');
+        for (const [val, txt] of [['LONG', 'LONG (매수)'], ['SHORT', 'SHORT (매도)']]) {
+            const opt = el('option', val.toLowerCase(), txt);
+            opt.value = val;
+            volDir.append(opt);
+        }
+        volDir.value = 'LONG';
+
+        const volSignalSymbol = el('input');
+        volSignalSymbol.type = 'text';
+        volSignalSymbol.placeholder = 'BTCUSDT';
+        volSignalSymbol.style.textTransform = 'uppercase';
+        volSignalSymbol.value = state.symbol?.endsWith('USDC') && state.symbol.length > 4
+            ? `${state.symbol.slice(0, -4)}USDT`
+            : (state.symbol || 'BTCUSDT');
+
+        const volInterval = el('select', 'auto-select');
+        for (const tf of ['1m', '5m', '15m']) {
+            const opt = el('option', '', tf);
+            opt.value = tf;
+            volInterval.append(opt);
+        }
+        volInterval.value = '1m';
+
+        const volQty = el('input');
+        volQty.type = 'number';
+        volQty.step = 'any';
+        volQty.min = '0';
+        volQty.value = '0.02';
+
+        const volMult = el('input');
+        volMult.type = 'number';
+        volMult.step = '0.1';
+        volMult.min = '0.1';
+        volMult.value = '2.5';
+
+        const volMoveMode = el('select', 'auto-select');
+        for (const [val, txt] of [['DROP', '음봉'], ['RISE', '양봉'], ['ANY', '무관']]) {
+            const opt = el('option', '', txt);
+            opt.value = val;
+            volMoveMode.append(opt);
+        }
+        volMoveMode.value = 'DROP';
+
+        const volMoveVal = el('input');
+        volMoveVal.type = 'number';
+        volMoveVal.step = 'any';
+        volMoveVal.min = '0';
+        volMoveVal.value = '0.1';
+
+        const volMoveUnit = el('select', 'auto-select');
+        for (const [val, txt] of [['PCT', '%'], ['USD', '$']]) {
+            const opt = el('option', '', txt);
+            opt.value = val;
+            volMoveUnit.append(opt);
+        }
+        volMoveUnit.value = 'PCT';
+
+        const volMaxCount = el('input');
+        volMaxCount.type = 'number';
+        volMaxCount.step = '1';
+        volMaxCount.min = '1';
+        volMaxCount.max = '1000';
+        volMaxCount.value = '5';
+
+        const volLossOnly = el('input');
+        volLossOnly.type = 'checkbox';
+        const volLossLabel = el('label', 'auto-check');
+        volLossLabel.append(volLossOnly, el('span', '', '현재 포지션 손실일 때만 물타기'));
+
+        const volRow1 = el('div', 'auto-grid-3');
+        volRow1.append(
+            makeField('방향', volDir),
+            makeField('신호심볼', volSignalSymbol),
+            makeField('봉', volInterval),
+        );
+
+        const moveComboWrap = el('div', 'auto-field-combo');
+        moveComboWrap.append(volMoveVal, volMoveUnit);
+
+        const volRow2 = el('div', 'auto-grid-3');
+        volRow2.append(
+            makeField('1회 수량', volQty),
+            makeField('거래량 배수', volMult, 'x'),
+            makeField('최대 횟수', volMaxCount, '회'),
+        );
+
+        const volRow3 = el('div', 'auto-grid-2');
+        volRow3.append(
+            makeField('캔들', volMoveMode),
+            makeField('변동폭', moveComboWrap),
+        );
+
+        const volRow4 = el('div', 'auto-inline');
+        volRow4.append(volLossLabel);
+
+        const volGauge = el('div', 'accum-gauge');
+        const volGaugeTop = el('div', 'auto-inline');
+        const volGaugeText = el('span', 'auto-hint', '');
+        const volGaugeTrack = el('div', 'accum-gauge-track');
+        const volGaugeFill = el('div', 'accum-gauge-fill');
+        volGaugeTrack.append(volGaugeFill);
+        const volGaugeCond = el('div', 'auto-hint', '');
+        volGaugeTop.append(volGaugeText);
+        volGauge.append(volGaugeTop, volGaugeTrack, volGaugeCond);
+        volGauge.hidden = true;
+
+        const volInfo = el('div', 'auto-hint', '');
+        const volStatusLine = el('div', 'auto-hint', '');
+        const volOtherJobs = el('div', 'auto-hint', '');
+
+        const volActions = el('div', 'auto-inline');
+        const volBtn = el('button', 'auto-btn primary', '거래량 감시 시작');
+        volBtn.type = 'button';
+        volActions.append(volBtn);
+
+        volBtn.addEventListener('click', async () => {
+            if (state.busy || !state.symbol) return;
+            const activeJob = state.accumSnapshot?.vol?.currentJob;
+            state.busy = true;
+            renderData();
+            if (activeJob) {
+                const res = await send({ kind: 'VOL_STOP', symbol: state.symbol });
+                state.busy = false;
+                state.message = res?.status?.lastStatus?.message || res?.message || '거래량 감시 정지 완료';
+            } else {
+                const res = await send({
+                    kind: 'VOL_START',
+                    config: {
+                        symbol: state.symbol,
+                        signalSymbol: volSignalSymbol.value.trim().toUpperCase(),
+                        direction: volDir.value,
+                        interval: volInterval.value,
+                        quantity: Number(volQty.value),
+                        volumeMultiplier: Number(volMult.value),
+                        moveMode: volMoveMode.value,
+                        moveThreshold: volMoveVal.value === '' ? 0.1 : Number(volMoveVal.value),
+                        moveUnit: volMoveUnit.value,
+                        maxCount: Number(volMaxCount.value),
+                        lossOnly: volLossOnly.checked,
+                    },
+                });
+                state.busy = false;
+                if (res?.kind === 'NEED_KEY') state.needKey = true;
+                else if (res?.kind === 'VOL_STARTED') state.message = `${state.symbol} 거래량 급증 감시 시작`;
+                else state.message = res?.message || '거래량 감시 시작 실패';
+            }
+            await refreshAccumSnapshot({ silent: true });
+        });
+
+        volCard.append(volHead, volRow1, volRow2, volRow3, volRow4, volGauge, volInfo, volStatusLine, volOtherJobs, volActions);
+        rootBox.append(twapCard, volCard);
+
+        volSignalSymbol.addEventListener('blur', () => {
+            volSignalSymbol.value = volSignalSymbol.value.trim().toUpperCase();
+        });
+        for (const ctrl of [volDir, volSignalSymbol, volInterval, volQty, volMult, volMoveMode, volMoveVal, volMoveUnit, volMaxCount, volLossOnly]) {
+            ctrl.addEventListener('input', () => syncAccumView());
+            ctrl.addEventListener('change', () => syncAccumView());
+        }
+
+        function loadSavedForSymbol(sym, snapshot) {
+            const twapCfg = snapshot?.twap?.currentJob || snapshot?.twap?.savedConfig;
+            if (twapCfg) {
+                twapDir.value = twapCfg.direction || 'LONG';
+                twapMode.value = twapCfg.mode || 'OPEN';
+                if (twapCfg.totalQty > 0) twapTotalQty.value = String(twapCfg.totalQty);
+                if (twapCfg.splitCount >= 1) twapSplitCount.value = String(twapCfg.splitCount);
+                if (twapCfg.totalMinutes >= 0) twapMinutes.value = String(twapCfg.totalMinutes);
+                twapLimit.value = twapCfg.limitPrice > 0 ? String(twapCfg.limitPrice) : '';
+            }
+            const volJobCfg = snapshot?.vol?.currentJob?.config || snapshot?.vol?.savedConfig;
+            const defaultSigSym = sym && sym.endsWith('USDC') && sym.length > 4
+                ? `${sym.slice(0, -4)}USDT`
+                : (sym || 'BTCUSDT');
+            if (volJobCfg) {
+                volDir.value = volJobCfg.direction || 'LONG';
+                volSignalSymbol.value = volJobCfg.signalSymbol || defaultSigSym;
+                volInterval.value = volJobCfg.interval || '1m';
+                if (volJobCfg.quantity > 0) volQty.value = String(volJobCfg.quantity);
+                if (volJobCfg.volumeMultiplier > 0) volMult.value = String(volJobCfg.volumeMultiplier);
+                volMoveMode.value = volJobCfg.moveMode || 'DROP';
+                if (volJobCfg.moveThreshold >= 0) volMoveVal.value = String(volJobCfg.moveThreshold);
+                volMoveUnit.value = volJobCfg.moveUnit || 'PCT';
+                if (volJobCfg.maxCount >= 1) volMaxCount.value = String(volJobCfg.maxCount);
+                volLossOnly.checked = Boolean(volJobCfg.lossOnly);
+            } else {
+                volSignalSymbol.value = defaultSigSym;
+                volMoveVal.value = '0.1';
+            }
+        }
+
+        accumView = {
+            root: rootBox,
+            twapBadge,
+            twapDir,
+            twapMode,
+            twapTotalQty,
+            twapSplitCount,
+            twapMinutes,
+            twapLimit,
+            twapInfo,
+            twapStatusLine,
+            twapOtherJobs,
+            twapBtn,
+            volBadge,
+            volDir,
+            volSignalSymbol,
+            volInterval,
+            volQty,
+            volMult,
+            volMoveMode,
+            volMoveVal,
+            volMoveUnit,
+            volMaxCount,
+            volLossOnly,
+            volGauge,
+            volGaugeText,
+            volGaugeFill,
+            volGaugeCond,
+            volInfo,
+            volStatusLine,
+            volOtherJobs,
+            volBtn,
+            loadSavedForSymbol,
+        };
+        return rootBox;
+    }
+
+    function syncAccumView() {
+        if (!accumView) return;
+        const snap = state.accumSnapshot;
+        const twapStatus = snap?.twap;
+        const twapJob = twapStatus?.currentJob || null;
+
+        // 1. TWAP 동기화
+        const tLocked = Boolean(twapJob);
+        for (const ctrl of [
+            accumView.twapDir,
+            accumView.twapMode,
+            accumView.twapTotalQty,
+            accumView.twapSplitCount,
+            accumView.twapMinutes,
+            accumView.twapLimit,
+        ]) {
+            ctrl.disabled = tLocked;
+        }
+        accumView.twapDir.className = `auto-select wide ${accumView.twapDir.value === 'SHORT' ? 'short' : 'long'}`;
+
+        if (twapJob) {
+            const statusText = twapJob.activeOrder
+                ? `추격중 ${twapJob.executedCount + 1}/${twapJob.splitCount}`
+                : (twapJob.waitingForPrice ? `가격대기 ${twapJob.executedCount}/${twapJob.splitCount}` : `대기중 ${twapJob.executedCount}/${twapJob.splitCount}`);
+            accumView.twapBadge.textContent = statusText;
+            accumView.twapBadge.className = 'auto-badge on';
+            accumView.twapBtn.textContent = 'TWAP 정지 (미체결 취소)';
+            accumView.twapBtn.disabled = state.busy;
+
+            const remainQty = Math.max(0, Number((twapJob.totalQty - twapJob.executedQty).toFixed(8)));
+            if (twapJob.activeOrder) {
+                setRichText(
+                    accumView.twapInfo,
+                    `진행 ${twapJob.executedCount}/${twapJob.splitCount}회 · 체결 ${twapJob.executedQty}/${twapJob.totalQty} (잔여 ${remainQty}) · Chase @ ${twapJob.activeOrder.price}`,
+                );
+            } else if (twapJob.waitingForPrice) {
+                setRichText(
+                    accumView.twapInfo,
+                    `진행 ${twapJob.executedCount}/${twapJob.splitCount}회 · 가격 조건 대기 (${twapJob.waitReason})`,
+                );
+            } else {
+                const remainMs = Math.max(0, Number(twapJob.nextRunAt || 0) - Date.now());
+                setRichText(
+                    accumView.twapInfo,
+                    `진행 ${twapJob.executedCount}/${twapJob.splitCount}회 · 누적 ${twapJob.executedQty} · 다음 회차 ${formatCountdownMs(remainMs)} 후 (완전 체결 후 대기)`,
+                );
+            }
+        } else {
+            accumView.twapBadge.textContent = '대기';
+            accumView.twapBadge.className = 'auto-badge';
+            accumView.twapBtn.textContent = 'TWAP 시작';
+            accumView.twapBtn.disabled = state.busy;
+
+            const qty = Math.max(0, Number(accumView.twapTotalQty.value) || 0);
+            const splits = Math.max(1, Math.round(Number(accumView.twapSplitCount.value) || 1));
+            const mins = Math.max(0, Number(accumView.twapMinutes.value) || 0);
+            const sliceEst = splits > 0 ? (qty / splits).toFixed(4) : '0';
+            const intervalSec = splits > 1 ? Math.round((mins * 60) / (splits - 1)) : 0;
+            const limitTxt = accumView.twapLimit.value.trim()
+                ? `${accumView.twapDir.value === 'LONG' && accumView.twapMode.value === 'OPEN' || accumView.twapDir.value === 'SHORT' && accumView.twapMode.value === 'CLOSE' ? '상한' : '하한'} ${accumView.twapLimit.value}$`
+                : '가격제한 없음';
+            setRichText(
+                accumView.twapInfo,
+                `회당 ≈ ${sliceEst} · 1회 즉시 + 이후 ${formatCountdownMs(intervalSec * 1000)} 간격(체결 후 카운트) · ${limitTxt}`,
+            );
+        }
+
+        const otherTwap = (twapStatus?.activeJobs || []).filter((j) => j.symbol !== state.symbol);
+        accumView.twapOtherJobs.hidden = otherTwap.length === 0;
+        if (otherTwap.length) {
+            accumView.twapOtherJobs.textContent = `다른 실행 중: ${otherTwap.map((j) => `${j.symbol}(${j.executedCount}/${j.splitCount})`).join(', ')}`;
+        }
+        accumView.twapStatusLine.hidden = !twapStatus?.lastStatus?.message;
+        if (twapStatus?.lastStatus?.message) {
+            setRichText(accumView.twapStatusLine, `최근: ${twapStatus.lastStatus.message}`);
+        }
+
+        // 2. 거래량 급증 동기화
+        const volStatus = snap?.vol;
+        const volJob = volStatus?.currentJob || null;
+        const vLocked = Boolean(volJob);
+        for (const ctrl of [
+            accumView.volDir,
+            accumView.volSignalSymbol,
+            accumView.volInterval,
+            accumView.volQty,
+            accumView.volMult,
+            accumView.volMoveMode,
+            accumView.volMoveVal,
+            accumView.volMoveUnit,
+            accumView.volMaxCount,
+            accumView.volLossOnly,
+        ]) {
+            ctrl.disabled = vLocked;
+        }
+        accumView.volDir.className = `auto-select wide ${accumView.volDir.value === 'SHORT' ? 'short' : 'long'}`;
+
+        if (volJob) {
+            const cfg = volJob.config;
+            accumView.volBadge.textContent = volJob.activeOrder
+                ? `체결추격 ${volJob.executedCount + 1}/${cfg.maxCount}`
+                : `감시중 ${volJob.executedCount}/${cfg.maxCount}`;
+            accumView.volBadge.className = 'auto-badge on';
+            accumView.volBtn.textContent = '감시 정지';
+            accumView.volBtn.disabled = state.busy;
+
+            const candle = volJob.liveCandle;
+            const base = volJob.baseline;
+            const evalInfo = volJob.lastEval;
+            if (candle && base?.avgVolume > 0) {
+                accumView.volGauge.hidden = false;
+                const ratio = evalInfo?.metrics?.volumeRatio ?? (candle.volume / base.avgVolume);
+                const fillPct = Math.min(100, Math.round((ratio / Math.max(0.1, cfg.volumeMultiplier)) * 100));
+                const movePct = evalInfo?.metrics?.pct ?? 0;
+                const moveDiff = evalInfo?.metrics?.diff ?? 0;
+                accumView.volGaugeFill.style.width = `${fillPct}%`;
+                accumView.volGaugeFill.className = `accum-gauge-fill ${ratio >= cfg.volumeMultiplier ? 'hot' : ''}`;
+                const sigLabel = cfg.signalSymbol || cfg.symbol;
+                setRichText(
+                    accumView.volGaugeText,
+                    `[${sigLabel} ${cfg.interval}] 거래량 ${candle.volume.toFixed(1)} / 20봉 평균 ${base.avgVolume.toFixed(1)} = ${ratio.toFixed(2)}x (목표 ${cfg.volumeMultiplier}x) · 변동 ${movePct >= 0 ? '+' : ''}${movePct.toFixed(2)}% (${moveDiff >= 0 ? '+' : ''}${moveDiff.toFixed(1)}$)`,
+                );
+                const condLabel = volJob.activeOrder
+                    ? `Chase 주문 중(${cfg.symbol}): ${volJob.activeOrder.side} ${volJob.activeOrder.origQty} @ ${volJob.activeOrder.price}`
+                    : (evalInfo?.reason || '조건 감시 중');
+                setRichText(accumView.volGaugeCond, `상태: ${condLabel}`);
+            } else {
+                accumView.volGauge.hidden = true;
+            }
+            const routeText = cfg.signalSymbol && cfg.signalSymbol !== cfg.symbol
+                ? `${cfg.signalSymbol}→${cfg.symbol}`
+                : cfg.symbol;
+            const perAligned = Number(volJob.alignedQty || 0);
+            const plannedTotal = Number((perAligned * cfg.maxCount).toFixed(8));
+            const remainTotal = Number((Math.max(0, cfg.maxCount - volJob.executedCount) * perAligned).toFixed(8));
+            setRichText(
+                accumView.volInfo,
+                `${routeText} ${cfg.interval}봉 · 회당 ${volJob.alignedQty} × ${cfg.maxCount}회 · 누적 ${volJob.executedQty}/${plannedTotal} (잔여 ${remainTotal}) · ${cfg.lossOnly ? '손실 시만' : '손실 무관'} · 1봉 1회`,
+            );
+        } else {
+            accumView.volBadge.textContent = '대기';
+            accumView.volBadge.className = 'auto-badge';
+            accumView.volBtn.textContent = '거래량 감시 시작';
+            accumView.volBtn.disabled = state.busy;
+            accumView.volGauge.hidden = true;
+
+            const moveText = accumView.volMoveMode.value === 'DROP'
+                ? '음봉'
+                : (accumView.volMoveMode.value === 'RISE' ? '양봉' : '무관');
+            const unitText = accumView.volMoveUnit.value === 'USD' ? '$' : '%';
+            const sigPreview = accumView.volSignalSymbol.value.trim().toUpperCase() || state.symbol || 'BTCUSDT';
+            const thresholdText = accumView.volMoveVal.value === '' ? '0.1' : accumView.volMoveVal.value;
+            const perQty = Math.max(0, Number(accumView.volQty.value) || 0);
+            const maxCnt = Math.min(1000, Math.max(1, Math.round(Number(accumView.volMaxCount.value) || 1)));
+            const totalQty = Number((perQty * maxCnt).toFixed(8));
+            setRichText(
+                accumView.volInfo,
+                `[${sigPreview}] 직전 20봉 평균 × ${accumView.volMult.value || 2.5}배 & ${moveText} ${thresholdText}${unitText} 이상 → ${state.symbol} 회당 ${perQty} × ${maxCnt}회 (완주 시 총 ${totalQty} · ${accumView.volLossOnly.checked ? '손실 시만' : '무관'})`,
+            );
+        }
+
+        const otherVol = (volStatus?.activeJobs || []).filter((j) => j.symbol !== state.symbol);
+        accumView.volOtherJobs.hidden = otherVol.length === 0;
+        if (otherVol.length) {
+            accumView.volOtherJobs.textContent = `다른 감시 중: ${otherVol.map((j) => `${j.symbol}(${j.executedCount}/${j.config.maxCount})`).join(', ')}`;
+        }
+        accumView.volStatusLine.hidden = !volStatus?.lastStatus?.message;
+        if (volStatus?.lastStatus?.message) {
+            setRichText(accumView.volStatusLine, `최근: ${volStatus.lastStatus.message}`);
+        }
     }
 
     // 바이낸스는 SPA 라 페이지 이동 없이 URL 만 바뀐다. 심볼이 바뀌면
