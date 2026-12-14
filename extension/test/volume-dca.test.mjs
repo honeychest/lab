@@ -6,6 +6,8 @@ import {
     VOL_PREFIX,
     buildVolOrderParams,
     computeBaselineAvgVolume,
+    computeContextExtremum,
+    computeMinGapTargetPrice,
     defaultSignalSymbolFor,
     evaluateVolumeCandleSignal,
     isManagedVolOrder,
@@ -261,4 +263,131 @@ test('거래량 분할 진입 주문 파라미터는 GTX Post-Only 로 생성한
     assert.equal(built.params.side, 'BUY');
     assert.equal(built.params.timeInForce, 'GTX');
     assert.equal(built.params.positionSide, 'LONG');
+});
+
+test('공통 기준봉 수(N), 상위봉 고저 필터, 직전가 최소 갭, 쿨다운을 정확히 판정한다', () => {
+    const norm = normalizeVolConfig({
+        symbol: 'BTCUSDC',
+        baselineBars: 10,
+        contextInterval: '15m',
+        minGapVal: 0.5,
+        minGapUnit: 'PCT',
+        cooldownMinutes: 5,
+    });
+    assert.equal(norm.baselineBars, 10);
+    assert.equal(norm.contextInterval, '15m');
+    assert.equal(norm.minGapVal, 0.5);
+    assert.equal(norm.cooldownMinutes, 5);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 999 }).baselineBars, 200);
+
+    const bars = [
+        [1000, '50500', '51000', '50000', '50200', '10'],
+        [2000, '50200', '50400', '49500', '49800', '10'],
+        [3000, '49800', '52000', '48000', '50100', '99'], // excludeOpenTime 제외 대상
+    ];
+    const extremum = computeContextExtremum(bars, 3000, 10);
+    assert.equal(extremum.high, 51000);
+    assert.equal(extremum.low, 49500);
+    assert.equal(extremum.sampleCount, 2);
+
+    const cfgLong = {
+        ...norm,
+        direction: 'LONG',
+        interval: '1m',
+        quantity: 0.02,
+        maxCount: 5,
+        volumeMultiplier: 2.0,
+        moveMode: 'DROP',
+        moveUnit: 'PCT',
+        moveThreshold: 0.1,
+        lossOnly: false,
+    };
+    const spikeHigh = { openTime: 4000, open: 50000, close: 49900, volume: 300 }; // 15m 저점(49500) 위 -> 차단
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: spikeHigh,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgLong,
+            now: 100_000,
+        }).matched,
+        false,
+    );
+
+    const spikeAtLow = { openTime: 5000, open: 49600, close: 49400, volume: 300 }; // 15m 저점 이하 -> 통과
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: spikeAtLow,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgLong,
+            now: 100_000,
+        }).matched,
+        true,
+    );
+
+    // 쿨다운(5분 = 300,000ms) 미경과 시 차단, 경과 후 체크
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: spikeAtLow,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgLong,
+            lastFillPrice: 50000,
+            lastFillAt: 100_000,
+            now: 250_000,
+        }).matched,
+        false,
+    );
+
+    // 쿨다운 경과 후에도 직전가(50000) - 0.5% = 49750 보다 낮으므로(49400 <= 49750) 통과
+    assert.equal(computeMinGapTargetPrice({ direction: 'LONG', lastFillPrice: 50000, minGapVal: 0.5, minGapUnit: 'PCT' }), 49750);
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: spikeAtLow,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgLong,
+            lastFillPrice: 50000,
+            lastFillAt: 100_000,
+            now: 400_000,
+        }).matched,
+        true,
+    );
+
+    // 직전가 49500 - 0.5% = 49252.5 인데 현재가 49400 이면 갭 미달 차단
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: spikeAtLow,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgLong,
+            lastFillPrice: 49500,
+            lastFillAt: 100_000,
+            now: 400_000,
+        }).matched,
+        false,
+    );
+
+    // SHORT 대칭: 15m 고점(51000) 이상 + 직전가(50500) + 500$ = 51000 이상 통과
+    const cfgShort = { ...cfgLong, direction: 'SHORT', moveMode: 'RISE', minGapVal: 500, minGapUnit: 'USD' };
+    const shortSpike = { openTime: 6000, open: 50900, close: 51100, volume: 300 };
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle: shortSpike,
+            avgVolume: 100,
+            sampleCount: 10,
+            contextExtremum: extremum,
+            config: cfgShort,
+            lastFillPrice: 50500,
+            lastFillAt: 100_000,
+            now: 400_000,
+        }).matched,
+        true,
+    );
 });

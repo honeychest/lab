@@ -3,7 +3,9 @@ import { buildPrefixedOrderId, hasOrderPrefix, normalizeSymbol } from './chase.j
 
 export const VOL_PREFIX = 'chs-vol-';
 export const VALID_VOL_INTERVALS = ['1m', '5m', '15m'];
+export const VALID_VOL_CONTEXT_INTERVALS = ['OFF', '1m', '5m', '15m', '1h'];
 export const DEFAULT_VOL_BASELINE_BARS = 20;
+export const MAX_VOL_BASELINE_BARS = 200;
 export const MAX_VOL_COUNT = 1000;
 
 export function volClientOrderId(seq, now = Date.now()) {
@@ -35,6 +37,11 @@ export function normalizeVolConfig(raw = {}) {
     const signalSymbol = String(raw.signalSymbol || '').trim().toUpperCase() || defaultSignalSymbolFor(symbol);
     const direction = String(raw.direction || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
     const interval = VALID_VOL_INTERVALS.includes(raw.interval) ? raw.interval : '1m';
+    const rawContext = String(raw.contextInterval || '').trim();
+    const normContext = rawContext.toUpperCase() === 'OFF' ? 'OFF' : rawContext.toLowerCase();
+    const contextInterval = VALID_VOL_CONTEXT_INTERVALS.includes(normContext) ? normContext : 'OFF';
+    const parsedBaseline = Math.round(Number(raw.baselineBars) || DEFAULT_VOL_BASELINE_BARS);
+    const baselineBars = Math.min(MAX_VOL_BASELINE_BARS, Math.max(1, parsedBaseline));
     const quantity = Math.max(0, Number(raw.quantity) || 0);
     const maxCount = Math.min(MAX_VOL_COUNT, Math.max(1, Math.round(Number(raw.maxCount) || 1)));
     const volumeMultiplier = Math.max(0.1, Number(raw.volumeMultiplier) || 2.5);
@@ -47,11 +54,18 @@ export function normalizeVolConfig(raw = {}) {
         : Number(rawThreshold);
     const moveThreshold = Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 0.1;
     const lossOnly = Boolean(raw.lossOnly);
+    const parsedMinGap = Number(raw.minGapVal);
+    const minGapVal = Number.isFinite(parsedMinGap) ? Math.max(0, parsedMinGap) : 0;
+    const minGapUnit = String(raw.minGapUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
+    const parsedCooldown = Number(raw.cooldownMinutes);
+    const cooldownMinutes = Number.isFinite(parsedCooldown) ? Math.max(0, parsedCooldown) : 0;
     return {
         symbol,
         signalSymbol,
         direction,
         interval,
+        contextInterval,
+        baselineBars,
         quantity,
         maxCount,
         volumeMultiplier,
@@ -59,14 +73,27 @@ export function normalizeVolConfig(raw = {}) {
         moveUnit,
         moveThreshold,
         lossOnly,
+        minGapVal,
+        minGapUnit,
+        cooldownMinutes,
     };
 }
 
-function readBarVolume(bar) {
+function readBarFields(bar) {
     if (Array.isArray(bar)) {
-        return { openTime: Number(bar[0]), volume: Number(bar[5]) };
+        return {
+            openTime: Number(bar[0]),
+            high: Number(bar[2]),
+            low: Number(bar[3]),
+            volume: Number(bar[5]),
+        };
     }
-    return { openTime: Number(bar?.openTime ?? bar?.t), volume: Number(bar?.volume ?? bar?.v) };
+    return {
+        openTime: Number(bar?.openTime ?? bar?.t),
+        high: Number(bar?.high ?? bar?.h),
+        low: Number(bar?.low ?? bar?.l),
+        volume: Number(bar?.volume ?? bar?.v),
+    };
 }
 
 export function computeBaselineAvgVolume(klines = [], excludeOpenTime = null, windowSize = DEFAULT_VOL_BASELINE_BARS) {
@@ -76,7 +103,7 @@ export function computeBaselineAvgVolume(klines = [], excludeOpenTime = null, wi
     const exclude = Number(excludeOpenTime);
     const samples = [];
     for (const bar of klines) {
-        const { openTime, volume } = readBarVolume(bar);
+        const { openTime, volume } = readBarFields(bar);
         if (!Number.isFinite(openTime) || !Number.isFinite(volume) || volume < 0) continue;
         if (Number.isFinite(exclude) && openTime === exclude) continue;
         samples.push(volume);
@@ -88,6 +115,39 @@ export function computeBaselineAvgVolume(klines = [], excludeOpenTime = null, wi
         avgVolume: total / tail.length,
         sampleCount: tail.length,
     };
+}
+
+export function computeContextExtremum(klines = [], excludeOpenTime = null, windowSize = DEFAULT_VOL_BASELINE_BARS) {
+    if (!Array.isArray(klines) || !klines.length) {
+        return { high: null, low: null, sampleCount: 0 };
+    }
+    const exclude = Number(excludeOpenTime);
+    const samples = [];
+    for (const bar of klines) {
+        const { openTime, high, low } = readBarFields(bar);
+        if (!Number.isFinite(openTime) || !(high > 0) || !(low > 0)) continue;
+        if (Number.isFinite(exclude) && openTime === exclude) continue;
+        samples.push({ high, low });
+    }
+    const tail = samples.slice(-Math.max(1, Math.round(Number(windowSize) || DEFAULT_VOL_BASELINE_BARS)));
+    if (!tail.length) return { high: null, low: null, sampleCount: 0 };
+    let high = -Infinity;
+    let low = Infinity;
+    for (const bar of tail) {
+        if (bar.high > high) high = bar.high;
+        if (bar.low < low) low = bar.low;
+    }
+    return { high, low, sampleCount: tail.length };
+}
+
+export function computeMinGapTargetPrice({ direction, lastFillPrice, minGapVal, minGapUnit = 'PCT' }) {
+    const prev = Number(lastFillPrice);
+    const gap = Number(minGapVal);
+    if (!(prev > 0) || !(gap > 0)) return null;
+    const delta = minGapUnit === 'USD' ? gap : prev * (gap / 100);
+    if (!(delta > 0)) return null;
+    const target = direction === 'SHORT' ? prev + delta : prev - delta;
+    return target > 0 ? target : null;
 }
 
 export function computeCandleMetrics({ open, close, volume, avgVolume }) {
@@ -107,11 +167,15 @@ export function evaluateVolumeCandleSignal({
     candle,
     avgVolume,
     sampleCount,
+    contextExtremum = null,
     config,
     position = null,
     orderPrice = null,
     executedCount = 0,
     triggeredOpenTime = null,
+    lastFillPrice = null,
+    lastFillAt = null,
+    now = Date.now(),
 }) {
     const cfg = normalizeVolConfig(config);
     const metrics = computeCandleMetrics({
@@ -134,6 +198,12 @@ export function evaluateVolumeCandleSignal({
     }
     if (triggeredOpenTime === openTime) {
         return { matched: false, reason: '동일 캔들 이미 체결됨', metrics };
+    }
+    if (cfg.cooldownMinutes > 0 && Number(lastFillAt) > 0) {
+        const remainMs = Number(lastFillAt) + cfg.cooldownMinutes * 60_000 - now;
+        if (remainMs > 0) {
+            return { matched: false, reason: `쿨다운 중 (${Math.ceil(remainMs / 1000)}초 남음)`, metrics };
+        }
     }
     if (!(sampleCount > 0) || !(avgVolume > 0)) {
         return { matched: false, reason: '기준 거래량 로딩 중', metrics };
@@ -161,6 +231,22 @@ export function evaluateVolumeCandleSignal({
         return { matched: false, reason: `변동폭 부족 (${magnitude.toFixed(2)} < ${cfg.moveThreshold})`, metrics };
     }
 
+    if (cfg.contextInterval !== 'OFF') {
+        const targetLevel = cfg.direction === 'LONG' ? Number(contextExtremum?.low) : Number(contextExtremum?.high);
+        if (!(contextExtremum?.sampleCount > 0) || !Number.isFinite(targetLevel) || !(targetLevel > 0)) {
+            return { matched: false, reason: `기준봉(${cfg.contextInterval}) 고저 로딩 중`, metrics };
+        }
+        if (cfg.direction === 'LONG' && close > targetLevel) {
+            return { matched: false, reason: `${cfg.contextInterval} ${cfg.baselineBars}봉 저점 위 (${close} > ${targetLevel})`, metrics };
+        }
+        if (cfg.direction === 'SHORT' && close < targetLevel) {
+            return { matched: false, reason: `${cfg.contextInterval} ${cfg.baselineBars}봉 고점 아래 (${close} < ${targetLevel})`, metrics };
+        }
+    }
+
+    const parsedOrderPrice = Number(orderPrice);
+    const refPrice = Number.isFinite(parsedOrderPrice) && parsedOrderPrice > 0 ? parsedOrderPrice : close;
+
     if (cfg.lossOnly) {
         const sizeAbs = Number(position?.sizeAbs ?? Math.abs(Number(position?.positionAmt || 0)));
         const rawDir = position?.direction
@@ -171,13 +257,26 @@ export function evaluateVolumeCandleSignal({
             if (!(entryPrice > 0)) {
                 return { matched: false, reason: '진입가 확인 대기 중', metrics };
             }
-            const parsedOrderPrice = Number(orderPrice);
-            const pnlRefPrice = Number.isFinite(parsedOrderPrice) && parsedOrderPrice > 0 ? parsedOrderPrice : close;
-            const delta = cfg.direction === 'LONG' ? (pnlRefPrice - entryPrice) : (entryPrice - pnlRefPrice);
+            const delta = cfg.direction === 'LONG' ? (refPrice - entryPrice) : (entryPrice - refPrice);
             const pnlUsd = delta * sizeAbs;
             if (!Number.isFinite(pnlUsd) || pnlUsd >= 0) {
                 return { matched: false, reason: `손실 상태 아님 (PnL ${Number.isFinite(pnlUsd) ? pnlUsd.toFixed(2) : '?'}$)`, metrics };
             }
+        }
+    }
+
+    const gapTarget = computeMinGapTargetPrice({
+        direction: cfg.direction,
+        lastFillPrice,
+        minGapVal: cfg.minGapVal,
+        minGapUnit: cfg.minGapUnit,
+    });
+    if (gapTarget !== null) {
+        if (cfg.direction === 'LONG' && refPrice > gapTarget) {
+            return { matched: false, reason: `직전가 갭 미달 (${refPrice} > ${Number(gapTarget.toFixed(2))})`, metrics };
+        }
+        if (cfg.direction === 'SHORT' && refPrice < gapTarget) {
+            return { matched: false, reason: `직전가 갭 미달 (${refPrice} < ${Number(gapTarget.toFixed(2))})`, metrics };
         }
     }
 

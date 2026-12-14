@@ -25,8 +25,11 @@ import { createSerialQueue } from '../core/watch.js';
 import { alignEntryQuantity } from '../core/candle-order.js';
 import {
     DEFAULT_VOL_BASELINE_BARS,
+    VALID_VOL_CONTEXT_INTERVALS,
     buildVolOrderParams,
     computeBaselineAvgVolume,
+    computeContextExtremum,
+    computeMinGapTargetPrice,
     evaluateVolumeCandleSignal,
     isManagedVolOrder,
     normalizeVolConfig,
@@ -37,6 +40,7 @@ import {
 
 const STORAGE_KEY = 'autoVolState';
 const UI_NOTIFY_THROTTLE_MS = 500;
+const CONTEXT_PREVIEW_TTL_MS = 8_000;
 
 const enqueue = createSerialQueue();
 const modifyIdGen = createModifyIdGenerator();
@@ -45,6 +49,7 @@ const selfCancelingOrderIds = new Set();
 const positions = new Map();
 const orderPrices = new Map();
 const jobs = new Map();
+const contextPreviewCache = new Map();
 
 let savedConfigs = {};
 let readyPromise = null;
@@ -86,7 +91,10 @@ function marketStreams() {
     for (const job of jobs.values()) {
         const signalSym = (job.config.signalSymbol || job.config.symbol).toLowerCase();
         streams.add(`${signalSym}@kline_${job.config.interval}`);
-        if (job.config.lossOnly) {
+        if (job.config.contextInterval && job.config.contextInterval !== 'OFF' && job.config.contextInterval !== job.config.interval) {
+            streams.add(`${signalSym}@kline_${job.config.contextInterval}`);
+        }
+        if (job.config.lossOnly || job.config.minGapVal > 0) {
             streams.add(`${job.config.symbol.toLowerCase()}@aggTrade`);
         }
     }
@@ -124,29 +132,58 @@ function positionForJob(job) {
 }
 
 function computeJobEvaluation(job) {
+    const windowSize = job.config.baselineBars || DEFAULT_VOL_BASELINE_BARS;
     const openTime = job.liveCandle?.openTime ?? null;
     const { avgVolume, sampleCount } = computeBaselineAvgVolume(
         job.closedBars,
         openTime,
-        DEFAULT_VOL_BASELINE_BARS,
+        windowSize,
     );
-    const pos = job.config.lossOnly ? positionForJob(job) : null;
+    const ctxInterval = job.config.contextInterval || 'OFF';
+    let contextExtremum = null;
+    if (ctxInterval !== 'OFF') {
+        const useEntryBars = ctxInterval === job.config.interval;
+        const ctxBars = useEntryBars ? job.closedBars : (job.contextClosedBars || []);
+        const ctxExclude = useEntryBars ? openTime : (job.contextLiveOpenTime ?? null);
+        contextExtremum = computeContextExtremum(ctxBars, ctxExclude, windowSize);
+        job.context = {
+            interval: ctxInterval,
+            high: contextExtremum.high,
+            low: contextExtremum.low,
+            level: job.config.direction === 'LONG' ? contextExtremum.low : contextExtremum.high,
+            sampleCount: contextExtremum.sampleCount,
+        };
+    } else {
+        job.context = null;
+    }
+
+    const pos = (job.config.lossOnly || job.config.minGapVal > 0) ? positionForJob(job) : null;
     const orderPrice = orderPrices.get(job.config.symbol) ?? null;
     const result = evaluateVolumeCandleSignal({
         candle: job.liveCandle,
         avgVolume,
         sampleCount,
+        contextExtremum,
         config: job.config,
         position: pos,
         orderPrice,
         executedCount: job.executedCount,
         triggeredOpenTime: job.triggeredOpenTime,
+        lastFillPrice: job.lastFillPrice ?? null,
+        lastFillAt: job.lastFillAt ?? null,
+    });
+    const gapTarget = computeMinGapTargetPrice({
+        direction: job.config.direction,
+        lastFillPrice: job.lastFillPrice ?? null,
+        minGapVal: job.config.minGapVal ?? 0,
+        minGapUnit: job.config.minGapUnit || 'PCT',
     });
     job.baseline = { avgVolume, sampleCount };
     job.lastEval = {
         matched: result.matched,
         reason: result.reason,
         metrics: result.metrics,
+        gapTarget,
         at: Date.now(),
     };
     return result;
@@ -167,17 +204,19 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
         if (!latestJob || latestJob.activeOrder || latestJob.triggeredOpenTime === triggerOpenTime) return;
         if (latestJob.executedCount >= latestJob.config.maxCount) return;
 
-        if (latestJob.config.lossOnly) {
+        if (latestJob.config.lossOnly || latestJob.config.minGapVal > 0) {
             const [list, ticker] = await Promise.all([
-                api.positionRiskFresh(),
+                latestJob.config.lossOnly ? api.positionRiskFresh() : Promise.resolve(null),
                 api.tickerPrice(symbol).catch(() => null),
             ]);
             if (Number(ticker?.price) > 0) orderPrices.set(symbol, Number(ticker.price));
-            for (const p of list || []) {
-                if (String(p?.symbol || '').toUpperCase() === symbol) {
-                    const key = positionKeyOf(symbol, p.positionSide || 'BOTH');
-                    if (Math.abs(Number(p.positionAmt || 0)) > 0) positions.set(key, p);
-                    else positions.delete(key);
+            if (Array.isArray(list)) {
+                for (const p of list) {
+                    if (String(p?.symbol || '').toUpperCase() === symbol) {
+                        const key = positionKeyOf(symbol, p.positionSide || 'BOTH');
+                        if (Math.abs(Number(p.positionAmt || 0)) > 0) positions.set(key, p);
+                        else positions.delete(key);
+                    }
                 }
             }
             const recheck = computeJobEvaluation(latestJob);
@@ -289,7 +328,10 @@ async function settleTerminalVolOrder(jobKey, { orderId, status, executedQty, av
         job.executedCount += 1;
         job.executedQty = Number((Number(job.executedQty || 0) + added).toFixed(12));
         api.clearAccountCache();
-        const fillPrice = Number(avgPrice) > 0 ? String(avgPrice) : String(price ?? active?.price ?? '-');
+        const fillNum = Number(avgPrice) > 0 ? Number(avgPrice) : Number(price ?? active?.price ?? 0);
+        if (fillNum > 0) job.lastFillPrice = fillNum;
+        job.lastFillAt = Date.now();
+        const fillPrice = fillNum > 0 ? String(fillNum) : '-';
 
         if (job.executedCount >= job.config.maxCount) {
             finishJob(jobKey, `${symbol} ${job.config.direction} 거래량 분할 진입 완료 (${job.executedCount}/${job.config.maxCount}회 · 총 ${job.executedQty} @ ~${fillPrice})`);
@@ -355,38 +397,62 @@ async function handleKline(symbol, kline) {
 
     for (const [jobKey, job] of [...jobs.entries()]) {
         const targetSignalSym = job.config.signalSymbol || job.config.symbol;
-        if (targetSignalSym !== cleanSymbol || eventInterval !== job.config.interval) continue;
+        if (targetSignalSym !== cleanSymbol) continue;
+        const windowSize = job.config.baselineBars || DEFAULT_VOL_BASELINE_BARS;
+        const ctxInterval = job.config.contextInterval || 'OFF';
 
-        const prevOpenTime = job.liveCandle?.openTime;
-        job.liveCandle = {
-            openTime,
-            open: Number(kline.o),
-            high: Number(kline.h),
-            low: Number(kline.l),
-            close: Number(kline.c),
-            volume: Number(kline.v),
-            isClosed: Boolean(kline.x),
-            updatedAt: Date.now(),
-        };
-
-        const result = computeJobEvaluation(job);
-        const shouldFire = !job.activeOrder && result.matched && job.triggeredOpenTime !== openTime;
-
-        if (kline.x) {
-            const nextBars = [
-                ...(job.closedBars || []).filter((b) => b.openTime !== openTime),
-                { openTime, volume: Number(kline.v) },
-            ]
-                .sort((a, b) => a.openTime - b.openTime)
-                .slice(-DEFAULT_VOL_BASELINE_BARS);
-            job.closedBars = nextBars;
-            await persistState();
+        let updatedContext = false;
+        if (ctxInterval !== 'OFF' && ctxInterval !== job.config.interval && eventInterval === ctxInterval) {
+            job.contextLiveOpenTime = openTime;
+            if (kline.x) {
+                const nextCtxBars = [
+                    ...(job.contextClosedBars || []).filter((b) => b.openTime !== openTime),
+                    { openTime, high: Number(kline.h), low: Number(kline.l), volume: Number(kline.v) },
+                ]
+                    .sort((a, b) => a.openTime - b.openTime)
+                    .slice(-windowSize);
+                job.contextClosedBars = nextCtxBars;
+                await persistState();
+            }
+            updatedContext = true;
         }
 
-        notifyUi({ force: prevOpenTime !== openTime || shouldFire || Boolean(kline.x) });
+        const isEntryInterval = eventInterval === job.config.interval;
+        if (!isEntryInterval && !updatedContext) continue;
 
-        if (shouldFire) {
-            await placeVolEntryOrder(jobKey, openTime);
+        let prevOpenTime = job.liveCandle?.openTime;
+        if (isEntryInterval) {
+            job.liveCandle = {
+                openTime,
+                open: Number(kline.o),
+                high: Number(kline.h),
+                low: Number(kline.l),
+                close: Number(kline.c),
+                volume: Number(kline.v),
+                isClosed: Boolean(kline.x),
+                updatedAt: Date.now(),
+            };
+
+            if (kline.x) {
+                const nextBars = [
+                    ...(job.closedBars || []).filter((b) => b.openTime !== openTime),
+                    { openTime, high: Number(kline.h), low: Number(kline.l), volume: Number(kline.v) },
+                ]
+                    .sort((a, b) => a.openTime - b.openTime)
+                    .slice(-windowSize);
+                job.closedBars = nextBars;
+                await persistState();
+            }
+        }
+
+        const result = computeJobEvaluation(job);
+        const evalOpenTime = job.liveCandle?.openTime;
+        const shouldFire = Boolean(job.liveCandle) && !job.activeOrder && result.matched && job.triggeredOpenTime !== evalOpenTime;
+
+        notifyUi({ force: (isEntryInterval && prevOpenTime !== openTime) || shouldFire || Boolean(kline.x) });
+
+        if (shouldFire && evalOpenTime) {
+            await placeVolEntryOrder(jobKey, evalOpenTime);
         }
     }
 }
@@ -397,7 +463,7 @@ function handlePrice(symbol, prices) {
     if (!cleanSymbol || !(lastPrice > 0)) return;
     orderPrices.set(cleanSymbol, lastPrice);
     for (const [jobKey, job] of [...jobs.entries()]) {
-        if (job.config.symbol !== cleanSymbol || !job.config.lossOnly || !job.liveCandle) continue;
+        if (job.config.symbol !== cleanSymbol || !(job.config.lossOnly || job.config.minGapVal > 0) || !job.liveCandle) continue;
         const result = computeJobEvaluation(job);
         const shouldFire = !job.activeOrder && result.matched && job.triggeredOpenTime !== job.liveCandle.openTime;
         if (shouldFire) {
@@ -441,36 +507,53 @@ function handleAccountUpdate(account) {
     const parsed = parseAccountUpdatePositions(account);
     if (!parsed.length) return;
     const activeSymbols = new Set([...jobs.values()].map((j) => j.config.symbol));
+    let dirty = false;
     for (const pos of parsed) {
         if (!activeSymbols.has(pos.symbol)) continue;
-        const key = positionKeyOf(pos.symbol, pos.positionSide || 'BOTH');
-        if (Math.abs(Number(pos.positionAmt || 0)) > 0) {
+        const posSide = pos.positionSide || 'BOTH';
+        const key = positionKeyOf(pos.symbol, posSide);
+        const hadPos = positions.has(key);
+        const nextAmt = Math.abs(Number(pos.positionAmt || 0));
+        if (nextAmt > 0) {
             const prev = positions.get(key) || {};
             positions.set(key, {
                 ...prev,
                 symbol: pos.symbol,
-                positionSide: pos.positionSide || 'BOTH',
+                positionSide: posSide,
                 positionAmt: String(pos.positionAmt),
                 entryPrice: String(pos.entryPrice ?? prev.entryPrice ?? '0'),
                 breakEvenPrice: String(pos.breakEvenPrice ?? prev.breakEvenPrice ?? '0'),
             });
         } else {
             positions.delete(key);
+            if (hadPos) {
+                for (const job of jobs.values()) {
+                    if (job.config.symbol === pos.symbol && !job.activeOrder
+                        && (posSide === 'BOTH' || posSide === job.config.direction)
+                        && job.lastFillPrice !== null) {
+                        job.lastFillPrice = null;
+                        dirty = true;
+                    }
+                }
+            }
         }
         for (const job of jobs.values()) {
             if (job.config.symbol === pos.symbol) computeJobEvaluation(job);
         }
     }
+    if (dirty) void persistState();
     notifyUi();
 }
 
-function parseKlinesSnapshot(klines) {
+function parseKlinesSnapshot(klines, windowSize = DEFAULT_VOL_BASELINE_BARS) {
     if (!Array.isArray(klines) || !klines.length) return null;
     const last = klines[klines.length - 1];
-    const closed = klines.slice(0, -1).slice(-DEFAULT_VOL_BASELINE_BARS);
+    const closed = klines.slice(0, -1).slice(-Math.max(1, windowSize));
     return {
         closedBars: closed.map((bar) => ({
             openTime: Number(bar[0]),
+            high: Number(bar[2]),
+            low: Number(bar[3]),
             volume: Number(bar[5]),
         })),
         liveCandle: {
@@ -488,23 +571,39 @@ function parseKlinesSnapshot(klines) {
 
 async function seedJobMarketAndPosition(job) {
     const signalSym = job.config.signalSymbol || job.config.symbol;
-    const [klines, posRisk, ticker] = await Promise.all([
-        api.recentKlines(signalSym, job.config.interval, DEFAULT_VOL_BASELINE_BARS + 1),
-        job.config.lossOnly ? api.positionRiskFresh() : Promise.resolve([]),
-        job.config.lossOnly ? api.tickerPrice(job.config.symbol).catch(() => null) : Promise.resolve(null),
+    const windowSize = job.config.baselineBars || DEFAULT_VOL_BASELINE_BARS;
+    const ctxInterval = job.config.contextInterval || 'OFF';
+    const needsSeparateContext = ctxInterval !== 'OFF' && ctxInterval !== job.config.interval;
+    const needsPosOrPrice = Boolean(job.config.lossOnly) || (job.config.minGapVal > 0);
+    const [klines, contextKlines, posRisk, ticker] = await Promise.all([
+        api.recentKlines(signalSym, job.config.interval, windowSize + 1),
+        needsSeparateContext ? api.recentKlines(signalSym, ctxInterval, windowSize + 1) : Promise.resolve(null),
+        needsPosOrPrice ? api.positionRiskFresh() : Promise.resolve([]),
+        needsPosOrPrice ? api.tickerPrice(job.config.symbol).catch(() => null) : Promise.resolve(null),
     ]);
 
     if (Number(ticker?.price) > 0) {
         orderPrices.set(job.config.symbol, Number(ticker.price));
     }
 
-    const parsed = parseKlinesSnapshot(klines);
+    const parsed = parseKlinesSnapshot(klines, windowSize);
     if (parsed) {
         job.closedBars = parsed.closedBars;
         job.liveCandle = parsed.liveCandle;
     }
 
-    if (job.config.lossOnly && Array.isArray(posRisk)) {
+    if (needsSeparateContext) {
+        const parsedCtx = parseKlinesSnapshot(contextKlines, windowSize);
+        if (parsedCtx) {
+            job.contextClosedBars = parsedCtx.closedBars;
+            job.contextLiveOpenTime = parsedCtx.liveCandle.openTime;
+        }
+    } else {
+        job.contextClosedBars = [];
+        job.contextLiveOpenTime = null;
+    }
+
+    if (needsPosOrPrice && Array.isArray(posRisk)) {
         for (const p of posRisk) {
             if (String(p?.symbol || '').toUpperCase() !== job.config.symbol) continue;
             const key = positionKeyOf(job.config.symbol, p.positionSide || 'BOTH');
@@ -642,10 +741,15 @@ export async function start(rawConfig = {}) {
         executedCount: 0,
         executedQty: 0,
         triggeredOpenTime: null,
+        lastFillPrice: null,
+        lastFillAt: null,
         activeOrder: null,
         closedBars: [],
+        contextClosedBars: [],
+        contextLiveOpenTime: null,
         liveCandle: null,
         baseline: { avgVolume: 0, sampleCount: 0 },
+        context: null,
         lastEval: null,
         startedAt: Date.now(),
     };
@@ -710,32 +814,65 @@ export async function updateConfig(rawConfig = {}) {
         }
 
         const signalChanged = cfg.signalSymbol !== job.config.signalSymbol || cfg.interval !== job.config.interval;
-        const prevLossOnly = Boolean(job.config.lossOnly);
+        const windowSize = cfg.baselineBars || DEFAULT_VOL_BASELINE_BARS;
+        const prevCtxInterval = job.config.contextInterval || 'OFF';
+        const nextCtxInterval = cfg.contextInterval || 'OFF';
+        const prevWindowSize = job.config.baselineBars || DEFAULT_VOL_BASELINE_BARS;
+        const needMoreEntryBars = windowSize > prevWindowSize && windowSize > (job.closedBars?.length || 0);
+        const prevNeedsPos = Boolean(job.config.lossOnly) || (job.config.minGapVal > 0);
+        const nextNeedsPos = Boolean(cfg.lossOnly) || (cfg.minGapVal > 0);
         let nextClosedBars = job.closedBars;
         let nextLiveCandle = job.liveCandle;
         let nextTriggeredOpenTime = job.triggeredOpenTime;
+        let nextCtxBars = job.contextClosedBars || [];
+        let nextCtxLiveOpenTime = job.contextLiveOpenTime ?? null;
 
-        if (signalChanged) {
+        if (signalChanged || needMoreEntryBars) {
             if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
             let klines;
             try {
-                klines = await api.recentKlines(cfg.signalSymbol, cfg.interval, DEFAULT_VOL_BASELINE_BARS + 1);
+                klines = await api.recentKlines(cfg.signalSymbol, cfg.interval, windowSize + 1);
             } catch (error) {
                 return {
                     kind: 'REJECTED',
                     message: `기준 심볼(${cfg.signalSymbol}) 캔들 조회 실패: ${error?.message || '심볼을 확인하세요'}`,
                 };
             }
-            const parsed = parseKlinesSnapshot(klines);
+            const parsed = parseKlinesSnapshot(klines, windowSize);
             if (!parsed || klines.length < 2) {
                 return { kind: 'REJECTED', message: `기준 심볼(${cfg.signalSymbol}) 캔들 데이터가 부족합니다` };
             }
             nextClosedBars = parsed.closedBars;
             nextLiveCandle = parsed.liveCandle;
-            nextTriggeredOpenTime = null;
+            if (signalChanged) nextTriggeredOpenTime = null;
+        } else if ((nextClosedBars?.length || 0) > windowSize) {
+            nextClosedBars = nextClosedBars.slice(-windowSize);
         }
 
-        if (cfg.lossOnly && !prevLossOnly) {
+        const needsSeparateCtx = nextCtxInterval !== 'OFF' && nextCtxInterval !== cfg.interval;
+        const ctxChanged = nextCtxInterval !== prevCtxInterval || signalChanged || (windowSize > prevWindowSize && windowSize > nextCtxBars.length);
+        if (needsSeparateCtx && ctxChanged) {
+            try {
+                const ctxKlines = await api.recentKlines(cfg.signalSymbol, nextCtxInterval, windowSize + 1);
+                const parsedCtx = parseKlinesSnapshot(ctxKlines, windowSize);
+                if (parsedCtx) {
+                    nextCtxBars = parsedCtx.closedBars;
+                    nextCtxLiveOpenTime = parsedCtx.liveCandle.openTime;
+                }
+            } catch (error) {
+                return {
+                    kind: 'REJECTED',
+                    message: `기준봉(${nextCtxInterval}) 조회 실패: ${error?.message || '심볼을 확인하세요'}`,
+                };
+            }
+        } else if (!needsSeparateCtx) {
+            nextCtxBars = [];
+            nextCtxLiveOpenTime = null;
+        } else if (nextCtxBars.length > windowSize) {
+            nextCtxBars = nextCtxBars.slice(-windowSize);
+        }
+
+        if (nextNeedsPos && !prevNeedsPos) {
             const [posRisk, ticker] = await Promise.all([
                 api.positionRiskFresh().catch(() => null),
                 api.tickerPrice(symbol).catch(() => null),
@@ -757,6 +894,8 @@ export async function updateConfig(rawConfig = {}) {
         job.closedBars = nextClosedBars;
         job.liveCandle = nextLiveCandle;
         job.triggeredOpenTime = nextTriggeredOpenTime;
+        job.contextClosedBars = nextCtxBars;
+        job.contextLiveOpenTime = nextCtxLiveOpenTime;
 
         const evalResult = computeJobEvaluation(job);
         if (!job.activeOrder && job.executedCount >= job.config.maxCount) {
@@ -767,10 +906,10 @@ export async function updateConfig(rawConfig = {}) {
         const unitText = cfg.moveUnit === 'USD' ? '$' : '%';
         lastStatus = {
             at: Date.now(),
-            message: `${symbol} ${cfg.direction} 감시 설정 변경 (${cfg.signalSymbol} ${cfg.interval} · ${cfg.volumeMultiplier}x · ${cfg.moveThreshold}${unitText} · 최대 ${cfg.maxCount}회)`,
+            message: `${symbol} ${cfg.direction} 감시 설정 변경 (${cfg.signalSymbol} ${cfg.interval} · ${windowSize}봉 · ${cfg.volumeMultiplier}x · ${cfg.moveThreshold}${unitText} · 최대 ${cfg.maxCount}회)`,
         };
         await persistState();
-        if (signalChanged || prevLossOnly !== Boolean(cfg.lossOnly)) {
+        if (signalChanged || prevCtxInterval !== nextCtxInterval || prevNeedsPos !== nextNeedsPos) {
             await watchService.syncStreams();
         }
         notifyUi({ force: true });
@@ -841,8 +980,11 @@ export function status(symbolInput = null) {
         executedCount: job.executedCount,
         executedQty: job.executedQty,
         triggeredOpenTime: job.triggeredOpenTime,
+        lastFillPrice: job.lastFillPrice ?? null,
+        lastFillAt: job.lastFillAt ?? null,
         activeOrder: job.activeOrder ? { ...job.activeOrder } : null,
         baseline: job.baseline ? { ...job.baseline } : { avgVolume: 0, sampleCount: 0 },
+        context: job.context ? { ...job.context } : null,
         liveCandle: job.liveCandle ? { ...job.liveCandle } : null,
         lastEval: job.lastEval ? { ...job.lastEval } : null,
         startedAt: job.startedAt,
@@ -863,4 +1005,38 @@ export function status(symbolInput = null) {
         savedConfig: savedConfigsByDir.LONG || savedConfigsByDir.SHORT || null,
         lastStatus,
     };
+}
+
+export async function previewContext({ signalSymbol, interval, baselineBars } = {}) {
+    const cleanSym = normalizeSymbol(signalSymbol);
+    const cleanInterval = String(interval || '').trim().toLowerCase();
+    if (!cleanSym || !VALID_VOL_CONTEXT_INTERVALS.includes(cleanInterval) || cleanInterval === 'OFF') {
+        return null;
+    }
+    const windowSize = Math.min(200, Math.max(1, Math.round(Number(baselineBars) || DEFAULT_VOL_BASELINE_BARS)));
+    const cacheKey = `${cleanSym}:${cleanInterval}:${windowSize}`;
+    const cached = contextPreviewCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CONTEXT_PREVIEW_TTL_MS) {
+        return cached.value;
+    }
+    try {
+        const klines = await api.recentKlines(cleanSym, cleanInterval, windowSize + 1);
+        const parsed = parseKlinesSnapshot(klines, windowSize);
+        if (!parsed) return null;
+        const extremum = computeContextExtremum(parsed.closedBars, parsed.liveCandle.openTime, windowSize);
+        const value = {
+            symbol: cleanSym,
+            interval: cleanInterval,
+            requestedBars: windowSize,
+            baselineBars: extremum.sampleCount || windowSize,
+            high: extremum.high,
+            low: extremum.low,
+            close: parsed.liveCandle.close,
+            sampleCount: extremum.sampleCount,
+        };
+        contextPreviewCache.set(cacheKey, { at: Date.now(), value });
+        return value;
+    } catch {
+        return null;
+    }
 }

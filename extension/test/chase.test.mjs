@@ -254,7 +254,7 @@ test('공통 Chase 상수, 포지션 키 분리/조합 및 오류 코드 판별�
     assert.equal(normalizeSymbol('BTC-USD'), null);
     assert.equal(normalizeSymbol('ABC'), null);
 
-    const cid = buildPrefixedOrderId('chs-twap-', 12, 1700000000000);
-    assert.equal(hasOrderPrefix({ clientOrderId: cid }, 'chs-twap-'), true);
-    assert.equal(hasOrderPrefix({ c: cid }, 'chs-vol-'), false);
+    const cid = buildPrefixedOrderId('chs-vol-', 12, 1700000000000);
+    assert.equal(hasOrderPrefix({ clientOrderId: cid }, 'chs-vol-'), true);
+    assert.equal(hasOrderPrefix({ c: cid }, 'chs-re-'), false);
 });

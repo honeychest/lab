@@ -12,7 +12,6 @@ import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
 import * as autoDca from './auto-dca.js';
 import * as autoReentry from './auto-reentry.js';
-import * as autoTwap from './auto-twap.js';
 import * as autoVol from './auto-vol.js';
 import * as candleChase from './candle-chase.js';
 
@@ -123,11 +122,10 @@ const invalidateSnapshots = () => {
     schedulePanelNotify('AUTO_DIRTY');
 };
 
-const AUTO_STRATEGIES = [autoTp, autoSl, autoDca, autoReentry, autoTwap, autoVol];
-const ACCUM_STRATEGIES = new Set([autoTwap, autoVol]);
+const AUTO_STRATEGIES = [autoTp, autoSl, autoDca, autoReentry, autoVol];
 
 for (const strategy of AUTO_STRATEGIES) {
-    strategy.setOnMutated(ACCUM_STRATEGIES.has(strategy)
+    strategy.setOnMutated(strategy === autoVol
         ? () => {
             schedulePanelNotify('ACCUM_DIRTY');
             invalidateSnapshots();
@@ -143,13 +141,6 @@ async function ensureAllReady() {
     await watchService.ensureReady();
     await Promise.all(AUTO_STRATEGIES.map((strategy) => strategy.ensureReady()));
     candleChase.ensureReady();
-}
-
-if (chrome.alarms?.onAlarm) {
-    chrome.alarms.onAlarm.addListener((alarm) => {
-        if (alarm?.name === 'chs-twap-tick') autoTwap.onAlarm();
-    });
-    chrome.alarms.create('chs-twap-tick', { periodInMinutes: 0.5 });
 }
 
 ensureAllReady()
@@ -215,14 +206,16 @@ async function handle(message, _sender) {
             return {
                 kind: 'ACCUM_SNAPSHOT',
                 symbol: message.symbol || null,
-                twap: autoTwap.status(message.symbol),
                 vol: autoVol.status(message.symbol),
+                volContextPreview: (message.contextInterval && message.contextInterval !== 'OFF')
+                    ? await autoVol.previewContext({
+                        signalSymbol: message.signalSymbol,
+                        interval: message.contextInterval,
+                        baselineBars: message.baselineBars,
+                    })
+                    : null,
                 streams: watchService.streamStates(),
             };
-        case 'TWAP_START':
-            return autoTwap.start(message.config || message);
-        case 'TWAP_STOP':
-            return autoTwap.stop(message.symbol);
         case 'VOL_START':
             return autoVol.start(message.config || message);
         case 'VOL_UPDATE_CONFIG':
