@@ -3458,7 +3458,7 @@
         const volLossOnly = el('input');
         volLossOnly.type = 'checkbox';
         const volLossLabel = el('label', 'auto-check');
-        volLossLabel.append(volLossOnly, el('span', '', '현재 포지션 손실일 때만 물타기'));
+        volLossLabel.append(volLossOnly, el('span', '', '무포지션 진입 · 손실 시만 물타기'));
 
         const volRow1 = el('div', 'auto-grid-3');
         volRow1.append(
@@ -3819,7 +3819,7 @@
             const remainTotal = Number((Math.max(0, cfg.maxCount - volJob.executedCount) * perAligned).toFixed(8));
             setRichText(
                 accumView.volInfo,
-                `${routeText} ${selectedDir} ${cfg.interval}봉 · 회당 ${volJob.alignedQty} × ${cfg.maxCount}회 · 누적 ${volJob.executedQty}/${plannedTotal} (잔여 ${remainTotal}) · ${cfg.lossOnly ? '손실 시만' : '손실 무관'} · 1봉 1회`,
+                `${routeText} ${selectedDir} ${cfg.interval}봉 · 회당 ${volJob.alignedQty} × ${cfg.maxCount}회 · 누적 ${volJob.executedQty}/${plannedTotal} (잔여 ${remainTotal}) · ${cfg.lossOnly ? '무포지션/손실 시만' : '손실 무관'} · 1봉 1회`,
             );
         } else {
             const otherRunningDir = selectedDir === 'LONG' && shortJob ? 'SHORT' : (selectedDir === 'SHORT' && longJob ? 'LONG' : null);
@@ -3840,7 +3840,7 @@
             const totalQty = Number((perQty * maxCnt).toFixed(8));
             setRichText(
                 accumView.volInfo,
-                `[${sigPreview}] 직전 20봉 평균 × ${accumView.volMult.value || 2.5}배 & ${moveText} ${thresholdText}${unitText} 이상 → ${state.symbol} ${selectedDir} 회당 ${perQty} × ${maxCnt}회 (완주 시 총 ${totalQty} · ${accumView.volLossOnly.checked ? '손실 시만' : '무관'})`,
+                `[${sigPreview}] 직전 20봉 평균 × ${accumView.volMult.value || 2.5}배 & ${moveText} ${thresholdText}${unitText} 이상 → ${state.symbol} ${selectedDir} 회당 ${perQty} × ${maxCnt}회 (완주 시 총 ${totalQty} · ${accumView.volLossOnly.checked ? '무포지션/손실 시만' : '무관'})`,
             );
         }
 

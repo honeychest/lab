@@ -77,6 +77,30 @@ async function persistState() {
     }).catch(() => {});
 }
 
+function wantsPrivate() {
+    return jobs.size > 0;
+}
+
+function marketStreams() {
+    const streams = new Set();
+    for (const job of jobs.values()) {
+        const signalSym = (job.config.signalSymbol || job.config.symbol).toLowerCase();
+        streams.add(`${signalSym}@kline_${job.config.interval}`);
+        if (job.config.lossOnly) {
+            streams.add(`${job.config.symbol.toLowerCase()}@aggTrade`);
+        }
+    }
+    return [...streams];
+}
+
+function publicStreams() {
+    return [...new Set(
+        [...jobs.values()]
+            .filter((job) => Boolean(job.activeOrder))
+            .map((job) => `${job.config.symbol.toLowerCase()}@bookTicker`),
+    )];
+}
+
 function finishJob(jobKey, message) {
     jobs.delete(jobKey);
     lastStatus = { at: Date.now(), message };
@@ -565,8 +589,9 @@ async function initialize() {
 
 export function ensureReady() {
     if (!readyPromise) {
-        readyPromise = initialize().catch(() => {
+        readyPromise = initialize().catch((error) => {
             readyPromise = null;
+            throw error;
         });
     }
     return readyPromise;

@@ -136,7 +136,7 @@ test('동일 봉 1회 제한, 최대 횟수 제한, 손실중 물타기 조건�
         false,
     );
 
-    // 손실중일 때만 물타기: 포지션 없음 / 수익 중 차단, 손실 중 허용
+    // 손실중일 때만 물타기: 포지션 없음(첫 진입) 허용, 수익 중 차단, 손실 중 허용
     assert.equal(
         evaluateVolumeCandleSignal({
             candle,
@@ -145,7 +145,17 @@ test('동일 봉 1회 제한, 최대 횟수 제한, 손실중 물타기 조건�
             config: cfg,
             position: null,
         }).matched,
-        false,
+        true,
+    );
+    assert.equal(
+        evaluateVolumeCandleSignal({
+            candle,
+            avgVolume: 100,
+            sampleCount: 20,
+            config: cfg,
+            position: { positionAmt: '0', entryPrice: '0' },
+        }).matched,
+        true,
     );
     assert.equal(
         evaluateVolumeCandleSignal({

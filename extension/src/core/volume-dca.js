@@ -165,19 +165,19 @@ export function evaluateVolumeCandleSignal({
         const sizeAbs = Number(position?.sizeAbs ?? Math.abs(Number(position?.positionAmt || 0)));
         const rawDir = position?.direction
             || (Number(position?.positionAmt || 0) > 0 ? 'LONG' : (Number(position?.positionAmt || 0) < 0 ? 'SHORT' : null));
-        if (!(sizeAbs > 0) || rawDir !== cfg.direction) {
-            return { matched: false, reason: `손실중 물타기 조건: ${cfg.direction} 포지션 없음`, metrics };
-        }
-        const entryPrice = Number(position?.entryPrice || 0);
-        if (!(entryPrice > 0)) {
-            return { matched: false, reason: '진입가 확인 대기 중', metrics };
-        }
-        const parsedOrderPrice = Number(orderPrice);
-        const pnlRefPrice = Number.isFinite(parsedOrderPrice) && parsedOrderPrice > 0 ? parsedOrderPrice : close;
-        const delta = cfg.direction === 'LONG' ? (pnlRefPrice - entryPrice) : (entryPrice - pnlRefPrice);
-        const pnlUsd = delta * sizeAbs;
-        if (!Number.isFinite(pnlUsd) || pnlUsd >= 0) {
-            return { matched: false, reason: `손실 상태 아님 (PnL ${Number.isFinite(pnlUsd) ? pnlUsd.toFixed(2) : '?'}$)`, metrics };
+        // 해당 방향 포지션이 없으면 첫 진입을 허용하고, 이미 보유 중일 때만 손실 여부를 검사한다.
+        if (sizeAbs > 0 && rawDir === cfg.direction) {
+            const entryPrice = Number(position?.entryPrice || 0);
+            if (!(entryPrice > 0)) {
+                return { matched: false, reason: '진입가 확인 대기 중', metrics };
+            }
+            const parsedOrderPrice = Number(orderPrice);
+            const pnlRefPrice = Number.isFinite(parsedOrderPrice) && parsedOrderPrice > 0 ? parsedOrderPrice : close;
+            const delta = cfg.direction === 'LONG' ? (pnlRefPrice - entryPrice) : (entryPrice - pnlRefPrice);
+            const pnlUsd = delta * sizeAbs;
+            if (!Number.isFinite(pnlUsd) || pnlUsd >= 0) {
+                return { matched: false, reason: `손실 상태 아님 (PnL ${Number.isFinite(pnlUsd) ? pnlUsd.toFixed(2) : '?'}$)`, metrics };
+            }
         }
     }
 
