@@ -812,6 +812,16 @@
     font-weight: 700;
 }
 
+.tok-notional {
+    color: #38bdf8;
+    font-weight: 700;
+}
+
+.tok-warn {
+    color: #f0b90b;
+    font-weight: 700;
+}
+
 .auto-select.wide {
     flex: 1;
     min-width: 0;
@@ -972,6 +982,26 @@
 .auto-warn {
     color: #f0b90b;
     font-size: 11px;
+}
+
+.global-guard-card {
+    padding: 6px 8px;
+}
+
+.global-guard-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.global-guard-row .auto-field {
+    flex: 1 1 auto;
+}
+
+.auto-badge.warn {
+    border-color: rgba(240, 185, 11, 0.55);
+    color: #f0b90b;
+    background: rgba(240, 185, 11, 0.12);
 }
 
 .auto-schedule-blocked {
@@ -1228,11 +1258,16 @@
     width: 56px;
 }
 
-.accum-wrap .auto-field input,
-.accum-wrap .auto-grid-3 .auto-field input {
+.accum-wrap .auto-field input {
     flex: 1 1 0;
     width: 0;
     min-width: 56px;
+}
+
+.accum-wrap .auto-grid-3 .auto-field input {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 44px;
 }
 
 .accum-wrap .auto-field-combo input {

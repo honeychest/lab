@@ -299,3 +299,87 @@ export async function reconcileTrackedOrder({ symbol, entry, onTerminal, onMissi
         return false;
     }
 }
+
+/**
+ * 키(포지션) 단위로 추격 주문 수정(chaseForKey)과 가격 이탈 중단(abortForKey)을
+ * 공통 처리하는 전략 헬퍼를 생성한다.
+ */
+export function createKeyedChaseHelper({
+    activeOrders,
+    getActive = null,
+    deleteActive = null,
+    listActive = null,
+    selfCancelingOrderIds,
+    modifyIdGen,
+    enqueue,
+    chaseLockName,
+    abortLockName,
+    syncStreams,
+    onChased,
+    onTerminal,
+    onMissing,
+    onAbortSettled,
+}) {
+    const readActive = getActive || ((key) => activeOrders.get(key));
+    const removeActive = deleteActive || ((key) => activeOrders.delete(key));
+    const entriesOf = listActive || (() => activeOrders.entries());
+
+    async function chaseForKey(key, book) {
+        const active = readActive(key);
+        if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status)) return;
+        const bestSameSide = active.side === 'BUY' ? book?.bid : book?.ask;
+        return runTrackedChaseModify({
+            lockName: chaseLockName,
+            enqueue,
+            getCurrent: () => readActive(key),
+            modifyIdGen,
+            bestSameSide,
+            onChased: (info) => onChased?.(key, info),
+            onTerminal: (current, finalOrder) => onTerminal?.(key, current, finalOrder),
+            onMissing: async (current) => {
+                if (readActive(key)?.orderId === String(current.orderId)) {
+                    removeActive(key);
+                    await onMissing?.(key, current);
+                    await syncStreams?.();
+                }
+            },
+        });
+    }
+
+    async function abortForKey(key, refPrice, reason) {
+        try {
+            await exec.operationLock.run(abortLockName, async () => {
+                const active = readActive(key);
+                if (!active) return;
+                const orderId = String(active.orderId);
+                selfCancelingOrderIds.add(orderId);
+                let finalOrder = null;
+                try {
+                    finalOrder = await api.cancelOrder(active.symbol, orderId);
+                } catch {
+                    selfCancelingOrderIds.delete(orderId);
+                    finalOrder = await api.orderById(active.symbol, orderId).catch(() => null);
+                }
+                removeActive(key);
+                await onAbortSettled?.({ key, active, orderId, finalOrder, refPrice, reason });
+                await syncStreams?.();
+            });
+        } catch {
+            // 락 경합 시 다음 시세 틱에서 재검사된다.
+        }
+    }
+
+    function dispatchBook(symbol, book) {
+        for (const [key, active] of entriesOf()) {
+            if (active.symbol === symbol) {
+                enqueue(() => chaseForKey(key, book));
+            }
+        }
+    }
+
+    return {
+        chaseForKey,
+        abortForKey,
+        dispatchBook,
+    };
+}

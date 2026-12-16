@@ -51,6 +51,17 @@ export function splitPositionKey(key) {
     return { symbol: text.slice(0, idx), positionSide: text.slice(idx + 1) || 'BOTH' };
 }
 
+/** 포지션 객체(Hedge/One-Way 공용)에서 실제 방향('LONG' | 'SHORT' | null)을 판별한다. */
+export function resolvePositionDirection(position) {
+    const posSide = String(position?.positionSide || '').trim().toUpperCase();
+    if (posSide === 'LONG' || posSide === 'SHORT') return posSide;
+    const rawDir = String(position?.direction || '').trim().toUpperCase();
+    if (rawDir === 'LONG' || rawDir === 'SHORT') return rawDir;
+    const amt = Number(position?.positionAmt ?? 0);
+    if (Number.isFinite(amt) && amt !== 0) return amt > 0 ? 'LONG' : 'SHORT';
+    return null;
+}
+
 export function isOrderAlreadyGoneError(error) {
     const code = Number(error?.code);
     return code === -2011 || code === -2013;

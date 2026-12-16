@@ -56,6 +56,8 @@
         accumLoadedSymbol: null,
         accumVolDrafts: {},
         accumVolSelectedDir: {},
+        accumVolSyncBySymbol: {},
+        globalGuard: { maxPositionUsd: 0, exposureUsd: 0, exposureByKey: {} },
         transientErrorMessage: null,
     };
 
@@ -343,6 +345,9 @@
         if (['1m', '5m', '15m'].includes(prefs.candleInterval)) state.candleInterval = prefs.candleInterval;
         if (typeof prefs.candleOffset === 'string') state.candleOffset = prefs.candleOffset;
         if (typeof prefs.candleQty === 'string') state.candleQty = prefs.candleQty;
+        if (prefs.accumVolSyncBySymbol && typeof prefs.accumVolSyncBySymbol === 'object') {
+            state.accumVolSyncBySymbol = { ...prefs.accumVolSyncBySymbol };
+        }
     }
 
     function savePrefs() {
@@ -360,6 +365,7 @@
                 candleInterval: state.candleInterval,
                 candleOffset: state.candleOffset,
                 candleQty: state.candleQty,
+                accumVolSyncBySymbol: state.accumVolSyncBySymbol,
             },
         });
     }
@@ -994,11 +1000,88 @@
     }
 
     /** 텍스트 내 LONG/SHORT/BUY/SELL/TP/SL/PnL 토큰을 초록/빨강 span으로 강조한다. */
+    function formatFinalUsdTag(totalQty, unitPrice, guardData = null) {
+        const qty = Number(totalQty);
+        const price = Number(unitPrice);
+        if (!(qty > 0) || !(price > 0)) return '';
+        const finalUsd = Math.round(qty * price);
+        if (!(finalUsd > 0)) return '';
+        const maxUsd = Number(guardData?.maxPositionUsd || 0);
+        const exceeded = maxUsd > 0 && finalUsd > maxUsd;
+        return `${exceeded ? '한도초과 ≈' : '≈'} $${finalUsd.toLocaleString('en-US')}`;
+    }
+
+    function resolveTargetGuardExposure(guardData, symbol, direction) {
+        const cleanSym = String(symbol || '').trim().toUpperCase();
+        const cleanDir = direction === 'LONG' || direction === 'SHORT' ? direction : null;
+        const byKey = guardData?.exposureByKey;
+        if (cleanSym && byKey && typeof byKey === 'object') {
+            if (cleanDir) return Number(byKey[`${cleanSym}:${cleanDir}`] || 0);
+            return Number(byKey[`${cleanSym}:LONG`] || 0) + Number(byKey[`${cleanSym}:SHORT`] || 0);
+        }
+        return Number(guardData?.exposureUsd || 0);
+    }
+
+    function buildGlobalGuardStrip() {
+        const card = el('div', 'auto-card global-guard-card');
+        const row = el('div', 'global-guard-row');
+        const input = makeNumInput({ value: '0', step: '100', min: '0', placeholder: '0=무제한' });
+        const field = makeAutoField('전역 최대(종목·방향)', input, '$');
+        const badge = el('span', 'auto-badge', '제한없음');
+        row.append(field, badge);
+        card.append(row);
+
+        const commitGuard = async () => {
+            const raw = input.value.trim();
+            const val = raw === '' ? 0 : Math.max(0, Number(raw) || 0);
+            const res = await send({ kind: 'GLOBAL_GUARD_SET', maxPositionUsd: val, symbol: state.symbol || null });
+            if (res?.kind === 'GLOBAL_GUARD_STATUS') {
+                const nextGuard = {
+                    maxPositionUsd: res.maxPositionUsd || 0,
+                    exposureUsd: res.exposureUsd || 0,
+                    exposureByKey: res.exposureByKey || {},
+                };
+                state.globalGuard = nextGuard;
+                if (state.autoSnapshot) state.autoSnapshot.guard = nextGuard;
+                if (state.accumSnapshot) state.accumSnapshot.guard = nextGuard;
+                renderData();
+            }
+        };
+
+        bindIdleAutoCommit(input, {
+            onCommit: () => {
+                void commitGuard();
+            },
+        });
+        return { root: card, input, badge };
+    }
+
+    function syncGlobalGuardStrip(guardView, guardData, { symbol = null, direction = null } = {}) {
+        if (!guardView) return;
+        const data = guardData || state.globalGuard || { maxPositionUsd: 0, exposureUsd: 0, exposureByKey: {} };
+        const maxUsd = Number(data.maxPositionUsd || 0);
+        const curUsd = Math.round(resolveTargetGuardExposure(data, symbol, direction));
+        const cleanSym = String(symbol || '').trim().toUpperCase();
+        const cleanDir = direction === 'LONG' || direction === 'SHORT' ? direction : '';
+        const targetLabel = cleanSym ? `${cleanSym}${cleanDir ? ` ${cleanDir}` : ''}` : '노출';
+        if (shadow.activeElement !== guardView.input) {
+            guardView.input.value = String(maxUsd > 0 ? maxUsd : 0);
+        }
+        if (maxUsd > 0) {
+            const pct = (curUsd / maxUsd) * 100;
+            guardView.badge.textContent = `${targetLabel} $${curUsd.toLocaleString('en-US')} / $${Math.round(maxUsd).toLocaleString('en-US')}`;
+            guardView.badge.className = `auto-badge ${pct >= 100 ? 'short' : (pct >= 80 ? 'warn' : 'long')}`;
+        } else {
+            guardView.badge.textContent = curUsd > 0 ? `${targetLabel} $${curUsd.toLocaleString('en-US')} (무제한)` : '제한없음';
+            guardView.badge.className = 'auto-badge';
+        }
+    }
+
     function setRichText(node, text) {
         const str = String(text ?? '');
         node.textContent = '';
         if (!str) return node;
-        const pattern = /(PnL\s*[+-]?\d+(?:\.\d+)?\$?|\b(?:LONG|BUY|TP|LIVE|SHORT|SELL|SL|DOWN)\b|(?<=^|[\s([≤≥:])[+-]\d+(?:\.\d+)?\$)/g;
+        const pattern = /(한도초과\s*≈\s*\$[\d,]+(?:\.\d+)?|≈\s*\$[\d,]+(?:\.\d+)?|PnL\s*[+-]?\d+(?:\.\d+)?\$?|\b(?:LONG|BUY|TP|LIVE|SHORT|SELL|SL|DOWN)\b|(?<=^|[\s([≤≥:])[+-]\d+(?:\.\d+)?\$)/g;
         let lastIndex = 0;
         let match;
         while ((match = pattern.exec(str)) !== null) {
@@ -1007,7 +1090,11 @@
             }
             const token = match[0];
             let cls = null;
-            if (token.startsWith('PnL')) {
+            if (token.startsWith('한도초과')) {
+                cls = 'tok-neg';
+            } else if (token.startsWith('≈')) {
+                cls = 'tok-notional';
+            } else if (token.startsWith('PnL')) {
                 const num = Number(token.replace(/[^0-9.+-]/g, ''));
                 cls = Number.isFinite(num) && num < 0 ? 'tok-neg' : 'tok-pos';
             } else if (/^[+-]/.test(token)) {
@@ -1458,6 +1545,7 @@
 
     function buildAutoView() {
         const rootBox = el('div', 'auto-wrap');
+        const guardStrip = buildGlobalGuardStrip();
 
         // 1. 포지션 카드
         const posCard = el('div', 'auto-card');
@@ -1787,7 +1875,7 @@
         dcaCard.append(dcaHead, dcaActiveBar, dcaSimGrid, dcaTopGrid, dcaSubGrid, dcaStatusText, dcaScheduleText, dcaWarnBox);
 
         const footerNote = el('div', 'auto-hint', '');
-        rootBox.append(posCard, tpCard, slCard, dcaCard, reentryCard, footerNote);
+        rootBox.append(guardStrip.root, posCard, tpCard, slCard, dcaCard, reentryCard, footerNote);
 
         const loadInputsForSelected = () => {
             const rule = ruleForKey(state.autoSelectedKey);
@@ -2072,6 +2160,7 @@
             loadInputsForSelected,
             readDraftNumbers,
             root: rootBox,
+            guardStrip,
             posSelect,
             dirBadge,
             activeCountBadge,
@@ -2108,6 +2197,7 @@
 
     function syncAutoView() {
         if (!autoView) return;
+        if (state.autoSnapshot?.guard) state.globalGuard = state.autoSnapshot.guard;
         const candidates = autoKeyCandidates();
         const prevValue = state.autoSelectedKey;
         const activeDcaList = enabledDcaSymbols();
@@ -2185,6 +2275,12 @@
             ...committedRule,
             ...(autoView.readDraftNumbers?.() || {}),
         };
+        const guardTargetSym = activePos?.symbol || String(state.autoSelectedKey || state.symbol || '').split(':')[0] || null;
+        const guardTargetDir = activePos?.direction || rule.dcaSimDirection || simPrefsForSymbol(guardTargetSym).direction;
+        syncGlobalGuardStrip(autoView.guardStrip, state.autoSnapshot?.guard || state.globalGuard, {
+            symbol: guardTargetSym,
+            direction: guardTargetDir,
+        });
         autoView.posSelect.className = activePos
             ? `auto-select wide ${activePos.direction === 'LONG' ? 'long' : 'short'}`
             : 'auto-select wide';
@@ -2507,8 +2603,11 @@
             });
             const baseAsset = String(activePos.symbol).replace(/(USDT|USDC|BUSD|FDUSD)$/i, '') || activePos.symbol;
             const countSummary = `진행 ${sim.doneCount}/${sim.maxCount}회(남음 ${sim.remainingCount}회)`;
+            const finalUsdTag = sim.finalQty
+                ? formatFinalUsdTag(sim.finalQty, sim.finalAvgPrice || activePos.lastPrice || activePos.entryPrice, state.autoSnapshot?.guard || state.globalGuard)
+                : '';
             const finalAvgTag = sim.finalAvgPrice ? ` · 평단 ${sim.finalAvgPrice}` : '';
-            const finalSummary = sim.finalQty ? `완주 시 ${sim.finalQty} ${baseAsset}${finalAvgTag}` : '';
+            const finalSummary = sim.finalQty ? `완주 시 ${sim.finalQty} ${baseAsset}${finalUsdTag ? ` (${finalUsdTag})` : ''}${finalAvgTag}` : '';
             const nextStep = sim.steps[0];
             const nextText = nextStep ? `다음 ${nextStep.price}(-${nextStep.lossText}$)` : `갭 ${dcaGap}${dcaGapSign}`;
             if (activeDca) {
@@ -2567,10 +2666,13 @@
 
             if (sim?.finalQty) {
                 const priceTag = hasRealPrice ? ` @ ${simMeta.lastPrice}` : '';
+                const finalUsdTag = hasRealPrice
+                    ? formatFinalUsdTag(sim.finalQty, sim.finalAvgPrice || simMeta.lastPrice, state.autoSnapshot?.guard || state.globalGuard)
+                    : '';
                 const finalAvgTag = hasRealPrice && sim.finalAvgPrice ? ` · 평단 ${sim.finalAvgPrice}` : '';
                 setRichText(
                     autoView.dcaStatusText,
-                    `가정(${simDir} ${simQty} ${baseAsset}${priceTag}) · 0/${dcaMaxCount}회 · 갭 ${dcaGap}${dcaGapSign} · 완주 시 ${sim.finalQty} ${baseAsset}${finalAvgTag}`,
+                    `가정(${simDir} ${simQty} ${baseAsset}${priceTag}) · 0/${dcaMaxCount}회 · 갭 ${dcaGap}${dcaGapSign} · 완주 시 ${sim.finalQty} ${baseAsset}${finalUsdTag ? ` (${finalUsdTag})` : ''}${finalAvgTag}`,
                 );
                 renderDcaSchedulePreview(sim, { showAssumeTag: true, hasRealPrice });
             } else {
@@ -3341,7 +3443,7 @@
         if (accumView?.volContextInterval && accumView.volContextInterval.value !== 'OFF') {
             payload.signalSymbol = accumView.volSignalSymbol.value.trim().toUpperCase();
             payload.contextInterval = accumView.volContextInterval.value;
-            payload.baselineBars = Number(accumView.volBaselineBars.value) || 20;
+            payload.contextBars = Math.min(500, Math.max(1, Math.round(Number(accumView.volContextBars.value) || 20)));
         }
         const response = await send(payload);
         if (!activeAccumView() || seq !== accumSnapshotSeq) return;
@@ -3361,6 +3463,7 @@
 
     function buildAccumView() {
         const rootBox = el('div', 'auto-wrap accum-wrap');
+        const guardStrip = buildGlobalGuardStrip();
         const makeField = makeAutoField;
         const dirOptions = [['LONG', 'LONG (매수)', 'long'], ['SHORT', 'SHORT (매도)', 'short']];
 
@@ -3384,8 +3487,9 @@
         const volInterval = makeSelectBox(['1m', '5m', '15m'], '1m');
         const volQty = makeNumInput({ value: '0.02' });
         const volMult = makeNumInput({ value: '2.5', step: '0.1', min: '0.1' });
-        const volBaselineBars = makeNumInput({ value: '20', step: '1', min: '1', max: '200' });
+        const volBaselineBars = makeNumInput({ value: '20', step: '1', min: '1', max: '500' });
         const volContextInterval = makeSelectBox([['OFF', '꺼짐'], ['1m', '1m'], ['5m', '5m'], ['15m', '15m'], ['1h', '1h']], 'OFF');
+        const volContextBars = makeNumInput({ value: '20', step: '1', min: '1', max: '500' });
         const volMoveMode = makeSelectBox([['DROP', '음봉'], ['RISE', '양봉'], ['ANY', '무관']], 'DROP');
         const volMoveVal = makeNumInput({ value: '0.1' });
         const volMoveUnit = makeSelectBox([['PCT', '%'], ['USD', '$']], 'PCT');
@@ -3399,30 +3503,31 @@
         const volLossLabel = el('label', 'auto-check');
         volLossLabel.append(volLossOnly, el('span', '', '무포지션 진입 · 손실 시만 물타기'));
 
-        const volRow1 = el('div', 'auto-grid-3');
-        volRow1.append(
-            makeField('방향', volDir),
-            makeField('신호심볼', volSignalSymbol),
-            makeField('진입봉', volInterval),
-        );
-
         const moveComboWrap = el('div', 'auto-field-combo');
         moveComboWrap.append(volMoveVal, volMoveUnit);
 
         const minGapComboWrap = el('div', 'auto-field-combo');
         minGapComboWrap.append(volMinGapVal, volMinGapUnit);
 
-        const volRow2 = el('div', 'auto-grid-3');
+        // 1~2줄: 주문 기본·수량
+        const volRow1 = el('div', 'auto-grid-2');
+        volRow1.append(
+            makeField('방향', volDir),
+            makeField('신호심볼', volSignalSymbol),
+        );
+
+        const volRow2 = el('div', 'auto-grid-2');
         volRow2.append(
             makeField('1회 수량', volQty),
-            makeField('거래량 배수', volMult, 'x'),
             makeField('최대 횟수', volMaxCount, '회'),
         );
 
-        const volRow3 = el('div', 'auto-grid-2');
+        // 3~4줄: 거래량·캔들 신호
+        const volRow3 = el('div', 'auto-grid-3');
         volRow3.append(
-            makeField('기준봉 수', volBaselineBars, '봉'),
-            makeField('고점추격 방지', volContextInterval),
+            makeField('진입봉', volInterval),
+            makeField('거래량 기준', volBaselineBars, '봉'),
+            makeField('거래량 배수', volMult, 'x'),
         );
 
         const volRow4 = el('div', 'auto-grid-2');
@@ -3431,8 +3536,15 @@
             makeField('변동폭', moveComboWrap),
         );
 
+        // 5~6줄: 안전장치·간격
         const volRow5 = el('div', 'auto-grid-2');
         volRow5.append(
+            makeField('고점추격 방지', volContextInterval),
+            makeField('고저점 기준', volContextBars, '봉'),
+        );
+
+        const volRow6 = el('div', 'auto-grid-2');
+        volRow6.append(
             makeField('재진입 최소 갭', minGapComboWrap),
             makeField('체결 쿨다운', volCooldown, '분'),
         );
@@ -3453,6 +3565,15 @@
         const volStatusLine = el('div', 'auto-hint', '');
         const volOtherJobs = el('div', 'auto-hint', '');
 
+        const mirrorVolMoveMode = (mode) => (mode === 'DROP' ? 'RISE' : (mode === 'RISE' ? 'DROP' : 'ANY'));
+
+        const volSyncCheck = el('input');
+        volSyncCheck.type = 'checkbox';
+        const volSyncLabel = el('label', 'auto-check');
+        volSyncLabel.append(volSyncCheck, el('span', '', '롱·숏 조건 동일 (음봉↔양봉 제외)'));
+        const volSyncRow = el('div', 'auto-inline');
+        volSyncRow.append(volSyncLabel);
+
         const volFoot = el('div', 'auto-card-head');
         const volBtn = el('button', 'auto-btn primary', '거래량 감시 시작');
         volBtn.type = 'button';
@@ -3464,7 +3585,8 @@
             direction: volDir.value,
             interval: volInterval.value,
             contextInterval: volContextInterval.value,
-            baselineBars: Math.min(200, Math.max(1, Math.round(Number(volBaselineBars.value) || 20))),
+            baselineBars: Math.min(500, Math.max(1, Math.round(Number(volBaselineBars.value) || 20))),
+            contextBars: Math.min(500, Math.max(1, Math.round(Number(volContextBars.value) || 20))),
             quantity: Number(volQty.value),
             volumeMultiplier: Number(volMult.value),
             moveMode: volMoveMode.value,
@@ -3481,15 +3603,20 @@
         const applyVolConfigUpdate = async ({ restoreOnError = true } = {}) => {
             if (!state.symbol) return;
             const payload = readVolConfigPayload();
-            const draftKey = `${state.symbol}:${payload.direction === 'SHORT' ? 'SHORT' : 'LONG'}`;
+            const cleanDir = payload.direction === 'SHORT' ? 'SHORT' : 'LONG';
+            const oppDir = cleanDir === 'SHORT' ? 'LONG' : 'SHORT';
+            const draftKey = `${state.symbol}:${cleanDir}`;
+            const mirrorOpposite = Boolean(volSyncCheck.checked);
             const reqSeq = ++volConfigUpdateSeq;
             const res = await send({
                 kind: 'VOL_UPDATE_CONFIG',
                 config: payload,
+                mirrorOpposite,
             });
             if (reqSeq !== volConfigUpdateSeq) return;
             if (res?.kind === 'VOL_CONFIG_UPDATED' && res.status) {
                 delete state.accumVolDrafts[draftKey];
+                if (mirrorOpposite) delete state.accumVolDrafts[`${state.symbol}:${oppDir}`];
                 state.accumSnapshot = {
                     ...(state.accumSnapshot || {}),
                     vol: res.status,
@@ -3511,6 +3638,8 @@
         volBtn.addEventListener('click', async () => {
             if (state.busy || !state.symbol) return;
             const selectedDir = volDir.value === 'SHORT' ? 'SHORT' : 'LONG';
+            const oppDir = selectedDir === 'SHORT' ? 'LONG' : 'SHORT';
+            const mirrorOpposite = Boolean(volSyncCheck.checked);
             const volSnap = state.accumSnapshot?.vol;
             const activeJob = volSnap?.currentJobs?.[selectedDir]
                 || (volSnap?.currentJob?.config?.direction === selectedDir ? volSnap.currentJob : null);
@@ -3524,10 +3653,12 @@
                     const res = await send({
                         kind: 'VOL_START',
                         config: readVolConfigPayload(),
+                        mirrorOpposite,
                     });
                     if (res?.kind === 'NEED_KEY') state.needKey = true;
                     else if (res?.kind === 'VOL_STARTED') {
                         delete state.accumVolDrafts[`${state.symbol}:${selectedDir}`];
+                        if (mirrorOpposite) delete state.accumVolDrafts[`${state.symbol}:${oppDir}`];
                         state.message = `${state.symbol} ${selectedDir} 거래량 급증 감시 시작`;
                     } else state.message = res?.message || `${selectedDir} 감시 시작 실패`;
                 }
@@ -3537,17 +3668,19 @@
             await refreshAccumSnapshot({ silent: true });
         });
 
-        volCard.append(volHead, volRow1, volRow2, volRow3, volRow4, volRow5, volGauge, volContextLine, volInfo, volStatusLine, volOtherJobs, volFoot);
-        rootBox.append(volCard);
+        volCard.append(volHead, volRow1, volRow2, volRow3, volRow4, volRow5, volRow6, volGauge, volContextLine, volInfo, volStatusLine, volOtherJobs, volSyncRow, volFoot);
+        rootBox.append(guardStrip.root, volCard);
 
         const saveVolDraft = () => {
             if (!state.symbol) return;
             const cleanDir = volDir.value === 'SHORT' ? 'SHORT' : 'LONG';
-            state.accumVolDrafts[`${state.symbol}:${cleanDir}`] = {
+            const oppDir = cleanDir === 'SHORT' ? 'LONG' : 'SHORT';
+            const draft = {
                 signalSymbol: volSignalSymbol.value,
                 interval: volInterval.value,
                 contextInterval: volContextInterval.value,
                 baselineBars: volBaselineBars.value,
+                contextBars: volContextBars.value,
                 quantity: volQty.value,
                 volumeMultiplier: volMult.value,
                 moveMode: volMoveMode.value,
@@ -3559,10 +3692,18 @@
                 maxCount: volMaxCount.value,
                 lossOnly: volLossOnly.checked,
             };
+            state.accumVolDrafts[`${state.symbol}:${cleanDir}`] = draft;
+            if (volSyncCheck.checked) {
+                state.accumVolDrafts[`${state.symbol}:${oppDir}`] = {
+                    ...draft,
+                    moveMode: mirrorVolMoveMode(draft.moveMode),
+                };
+            }
         };
 
         const loadVolForDirection = (sym, dir, snapshot) => {
             const cleanDir = dir === 'SHORT' ? 'SHORT' : 'LONG';
+            volSyncCheck.checked = Boolean(sym && state.accumVolSyncBySymbol?.[sym]);
             const draft = sym ? state.accumVolDrafts[`${sym}:${cleanDir}`] : null;
             const volJobCfg = draft
                 || snapshot?.vol?.currentJobs?.[cleanDir]?.config
@@ -3577,6 +3718,7 @@
                 volContextInterval.value = volJobCfg.contextInterval || 'OFF';
                 if (draft) {
                     volBaselineBars.value = volJobCfg.baselineBars ?? '20';
+                    volContextBars.value = volJobCfg.contextBars ?? volJobCfg.baselineBars ?? '20';
                     volQty.value = volJobCfg.quantity;
                     volMult.value = volJobCfg.volumeMultiplier;
                     volMoveVal.value = volJobCfg.moveThreshold;
@@ -3584,7 +3726,10 @@
                     volCooldown.value = volJobCfg.cooldownMinutes ?? '0';
                     volMaxCount.value = volJobCfg.maxCount;
                 } else {
-                    volBaselineBars.value = String(volJobCfg.baselineBars >= 1 ? volJobCfg.baselineBars : 20);
+                    const baseBars = volJobCfg.baselineBars >= 1 ? volJobCfg.baselineBars : 20;
+                    const ctxBars = volJobCfg.contextBars >= 1 ? volJobCfg.contextBars : baseBars;
+                    volBaselineBars.value = String(baseBars);
+                    volContextBars.value = String(ctxBars);
                     if (volJobCfg.quantity > 0) volQty.value = String(volJobCfg.quantity);
                     if (volJobCfg.volumeMultiplier > 0) volMult.value = String(volJobCfg.volumeMultiplier);
                     if (volJobCfg.moveThreshold >= 0) volMoveVal.value = String(volJobCfg.moveThreshold);
@@ -3600,6 +3745,7 @@
                 volSignalSymbol.value = defaultSigSym;
                 volContextInterval.value = 'OFF';
                 volBaselineBars.value = '20';
+                volContextBars.value = '20';
                 volMoveMode.value = cleanDir === 'SHORT' ? 'RISE' : 'DROP';
                 volMoveVal.value = '0.1';
                 volMinGapVal.value = '0';
@@ -3609,6 +3755,16 @@
             }
         };
 
+        volSyncCheck.addEventListener('change', () => {
+            if (!state.symbol) return;
+            state.accumVolSyncBySymbol[state.symbol] = Boolean(volSyncCheck.checked);
+            savePrefs();
+            saveVolDraft();
+            syncAccumView();
+            if (volSyncCheck.checked) {
+                void applyVolConfigUpdate({ restoreOnError: false });
+            }
+        });
         volDir.addEventListener('change', () => {
             if (state.symbol) state.accumVolSelectedDir[state.symbol] = volDir.value;
             loadVolForDirection(state.symbol, volDir.value, state.accumSnapshot);
@@ -3628,7 +3784,7 @@
                 }
             });
         }
-        for (const ctrl of [volSignalSymbol, volBaselineBars, volQty, volMult, volMoveVal, volMinGapVal, volCooldown, volMaxCount]) {
+        for (const ctrl of [volSignalSymbol, volBaselineBars, volContextBars, volQty, volMult, volMoveVal, volMinGapVal, volCooldown, volMaxCount]) {
             bindIdleAutoCommit(ctrl, {
                 onInput: () => {
                     saveVolDraft();
@@ -3638,7 +3794,7 @@
                     saveVolDraft();
                     syncAccumView();
                     void applyVolConfigUpdate({ restoreOnError: !fromTimer });
-                    if ((ctrl === volSignalSymbol || ctrl === volBaselineBars) && volContextInterval.value !== 'OFF') {
+                    if ((ctrl === volSignalSymbol || ctrl === volContextBars) && volContextInterval.value !== 'OFF') {
                         refreshAccumSnapshot({ silent: true });
                     }
                 },
@@ -3664,12 +3820,14 @@
 
         accumView = {
             root: rootBox,
+            guardStrip,
             volBadge,
             volDir,
             volSignalSymbol,
             volInterval,
             volContextInterval,
             volBaselineBars,
+            volContextBars,
             volQty,
             volMult,
             volMoveMode,
@@ -3680,6 +3838,7 @@
             volCooldown,
             volMaxCount,
             volLossOnly,
+            volSyncCheck,
             volGauge,
             volGaugeText,
             volGaugeFill,
@@ -3697,8 +3856,13 @@
     function syncAccumView() {
         if (!accumView) return;
         const snap = state.accumSnapshot;
-        const volStatus = snap?.vol;
+        if (snap?.guard) state.globalGuard = snap.guard;
         const selectedDir = accumView.volDir.value === 'SHORT' ? 'SHORT' : 'LONG';
+        syncGlobalGuardStrip(accumView.guardStrip, snap?.guard || state.globalGuard, {
+            symbol: state.symbol,
+            direction: selectedDir,
+        });
+        const volStatus = snap?.vol;
         const currentJobs = volStatus?.currentJobs || {};
         const volJob = currentJobs[selectedDir]
             || (volStatus?.currentJob?.config?.direction === selectedDir ? volStatus.currentJob : null);
@@ -3710,6 +3874,7 @@
             accumView.volInterval,
             accumView.volContextInterval,
             accumView.volBaselineBars,
+            accumView.volContextBars,
             accumView.volQty,
             accumView.volMult,
             accumView.volMoveMode,
@@ -3720,9 +3885,11 @@
             accumView.volCooldown,
             accumView.volMaxCount,
             accumView.volLossOnly,
+            accumView.volSyncCheck,
         ]) {
             ctrl.disabled = false;
         }
+        accumView.volContextBars.disabled = accumView.volContextInterval.value === 'OFF';
         accumView.volDir.className = `auto-select wide ${selectedDir === 'SHORT' ? 'short' : 'long'}`;
 
         const formatPriceHint = (value) => {
@@ -3734,11 +3901,15 @@
         if (volJob) {
             const cfg = volJob.config;
             const barsCount = cfg.baselineBars || 20;
+            const ctxBarsCount = cfg.contextBars || barsCount;
             const bothLabel = longJob && shortJob ? 'L+S ' : '';
+            const atMaxCap = !volJob.activeOrder && volJob.executedCount >= cfg.maxCount;
             accumView.volBadge.textContent = volJob.activeOrder
                 ? `${bothLabel}${selectedDir} 추격중 ${volJob.executedCount + 1}/${cfg.maxCount}`
-                : `${bothLabel}${selectedDir} 감시중 ${volJob.executedCount}/${cfg.maxCount}`;
-            accumView.volBadge.className = 'auto-badge on';
+                : (atMaxCap
+                    ? `${bothLabel}${selectedDir} 상한 ${volJob.executedCount}/${cfg.maxCount} (청산대기)`
+                    : `${bothLabel}${selectedDir} 감시중 ${volJob.executedCount}/${cfg.maxCount}`);
+            accumView.volBadge.className = `auto-badge ${atMaxCap ? 'warn' : 'on'}`;
             accumView.volBtn.textContent = `${selectedDir} 감시 정지`;
             accumView.volBtn.disabled = state.busy;
 
@@ -3772,7 +3943,7 @@
                     const pass = candle ? (selectedDir === 'LONG' ? candle.close <= volJob.context.level : candle.close >= volJob.context.level) : false;
                     contextParts.push(`기준선(${cfg.contextInterval} ${volJob.context.sampleCount}봉 ${bound} ${formatPriceHint(volJob.context.level)}) · 현재 ${candle ? candle.close : '-'} (${pass ? '진입권' : '대기'})`);
                 } else {
-                    contextParts.push(`기준선(${cfg.contextInterval} ${barsCount}봉 고저 로딩 중)`);
+                    contextParts.push(`기준선(${cfg.contextInterval} ${ctxBarsCount}봉 고저 로딩 중)`);
                 }
             }
             if (volJob.lastFillPrice > 0 && cfg.minGapVal > 0 && evalInfo?.gapTarget > 0) {
@@ -3792,15 +3963,20 @@
             const perAligned = Number(volJob.alignedQty || 0);
             const plannedTotal = Number((perAligned * cfg.maxCount).toFixed(8));
             const remainTotal = Number((Math.max(0, cfg.maxCount - volJob.executedCount) * perAligned).toFixed(8));
+            const refPrice = Number(snap?.symbolPrice || candle?.close || 0);
+            const guardObj = snap?.guard || state.globalGuard;
+            const finalUsdTag = formatFinalUsdTag(plannedTotal, refPrice, guardObj);
             const guardTags = [
-                cfg.contextInterval && cfg.contextInterval !== 'OFF' ? `${cfg.contextInterval} ${barsCount}봉 ${selectedDir === 'LONG' ? '신저점' : '신고점'}` : `평균 ${barsCount}봉`,
+                `평균 ${barsCount}봉`,
+                cfg.contextInterval && cfg.contextInterval !== 'OFF' ? `${cfg.contextInterval} ${ctxBarsCount}봉 ${selectedDir === 'LONG' ? '신저점' : '신고점'}` : null,
                 cfg.minGapVal > 0 ? `갭 ${cfg.minGapVal}${cfg.minGapUnit === 'USD' ? '$' : '%'}` : null,
                 cfg.cooldownMinutes > 0 ? `쿨다운 ${cfg.cooldownMinutes}분` : null,
                 cfg.lossOnly ? '무포지션/손실 시만' : '손실 무관',
+                '청산 시 초기화',
             ].filter(Boolean).join(' · ');
             setRichText(
                 accumView.volInfo,
-                `${routeText} ${selectedDir} ${cfg.interval}봉 · 회당 ${volJob.alignedQty} × ${cfg.maxCount}회 · 누적 ${volJob.executedQty}/${plannedTotal} (잔여 ${remainTotal}) · ${guardTags}`,
+                `${routeText} ${selectedDir} ${cfg.interval}봉 · 회당 ${volJob.alignedQty} × ${cfg.maxCount}회 · 체결 ${volJob.executedCount}/${cfg.maxCount}회 · 누적 ${volJob.executedQty}/${plannedTotal} (잔여 ${remainTotal}${volJob.lastFillPrice > 0 ? ` · 직전 ${formatPriceHint(volJob.lastFillPrice)}` : ''}${finalUsdTag ? ` · 완주 시 ${finalUsdTag}` : ''}) · ${guardTags}`,
             );
         } else {
             const otherRunningDir = selectedDir === 'LONG' && shortJob ? 'SHORT' : (selectedDir === 'SHORT' && longJob ? 'LONG' : null);
@@ -3810,14 +3986,15 @@
             accumView.volBtn.disabled = state.busy;
             accumView.volGauge.hidden = true;
 
-            const barsCount = Math.min(200, Math.max(1, Math.round(Number(accumView.volBaselineBars.value) || 20)));
+            const barsCount = Math.min(500, Math.max(1, Math.round(Number(accumView.volBaselineBars.value) || 20)));
+            const ctxBarsCount = Math.min(500, Math.max(1, Math.round(Number(accumView.volContextBars.value) || 20)));
             const ctxInt = accumView.volContextInterval.value || 'OFF';
             const sigPreview = accumView.volSignalSymbol.value.trim().toUpperCase() || state.symbol || 'BTCUSDT';
             const ctxPreview = snap?.volContextPreview;
             if (ctxInt !== 'OFF') {
                 accumView.volContextLine.hidden = false;
                 if (ctxPreview && ctxPreview.symbol === sigPreview && ctxPreview.interval === ctxInt
-                    && (!ctxPreview.requestedBars || ctxPreview.requestedBars === barsCount)) {
+                    && (!ctxPreview.requestedBars || ctxPreview.requestedBars === ctxBarsCount)) {
                     const targetLevel = selectedDir === 'LONG' ? ctxPreview.low : ctxPreview.high;
                     const bound = selectedDir === 'LONG' ? '저점 ≤' : '고점 ≥';
                     const pass = ctxPreview.close > 0 && targetLevel > 0
@@ -3828,7 +4005,7 @@
                         `예상 기준선(${ctxInt} ${ctxPreview.sampleCount}봉 ${bound} ${formatPriceHint(targetLevel)}) · 현재 ${ctxPreview.close ?? '-'} (${pass ? '진입권' : '대기'})`,
                     );
                 } else {
-                    accumView.volContextLine.textContent = `예상 기준선(${ctxInt} ${barsCount}봉) 조회 중...`;
+                    accumView.volContextLine.textContent = `예상 기준선(${ctxInt} ${ctxBarsCount}봉) 조회 중...`;
                 }
             } else {
                 accumView.volContextLine.hidden = true;
@@ -3842,18 +4019,20 @@
             const perQty = Math.max(0, Number(accumView.volQty.value) || 0);
             const maxCnt = Math.min(1000, Math.max(1, Math.round(Number(accumView.volMaxCount.value) || 1)));
             const totalQty = Number((perQty * maxCnt).toFixed(8));
+            const idlePrice = Number(snap?.symbolPrice || (ctxPreview?.symbol === sigPreview ? ctxPreview.close : 0) || 0);
+            const finalUsdTag = formatFinalUsdTag(totalQty, idlePrice, snap?.guard || state.globalGuard);
             const minGapNum = Math.max(0, Number(accumView.volMinGapVal.value) || 0);
             const minGapUnitTxt = accumView.volMinGapUnit.value === 'USD' ? '$' : '%';
             const cdMin = Math.max(0, Number(accumView.volCooldown.value) || 0);
             const extras = [
-                ctxInt !== 'OFF' ? `${ctxInt} ${barsCount}봉 ${selectedDir === 'LONG' ? '저점이탈' : '고점돌파'}` : null,
+                ctxInt !== 'OFF' ? `${ctxInt} ${ctxBarsCount}봉 ${selectedDir === 'LONG' ? '저점이탈' : '고점돌파'}` : null,
                 minGapNum > 0 ? `갭 ${minGapNum}${minGapUnitTxt}` : null,
                 cdMin > 0 ? `쿨다운 ${cdMin}분` : null,
                 accumView.volLossOnly.checked ? '무포지션/손실 시만' : '무관',
             ].filter(Boolean).join(' · ');
             setRichText(
                 accumView.volInfo,
-                `[${sigPreview}] 직전 ${barsCount}봉 평균 × ${accumView.volMult.value || 2.5}배 & ${moveText} ${thresholdText}${unitText} 이상 → ${state.symbol} ${selectedDir} 회당 ${perQty} × ${maxCnt}회 (완주 시 총 ${totalQty} · ${extras})`,
+                `[${sigPreview}] 직전 ${barsCount}봉 평균 × ${accumView.volMult.value || 2.5}배 & ${moveText} ${thresholdText}${unitText} 이상 → ${state.symbol} ${selectedDir} 회당 ${perQty} × ${maxCnt}회 (완주 시 총 ${totalQty}${finalUsdTag ? ` · ${finalUsdTag}` : ''} · ${extras})`,
             );
         }
 
@@ -3862,9 +4041,13 @@
         if (otherVol.length) {
             accumView.volOtherJobs.textContent = `함께 감시 중: ${otherVol.map((j) => `${j.symbol} ${j.direction}(${j.executedCount}/${j.config.maxCount})`).join(', ')}`;
         }
-        accumView.volStatusLine.hidden = !volStatus?.lastStatus?.message;
-        if (volStatus?.lastStatus?.message) {
-            setRichText(accumView.volStatusLine, `최근: ${volStatus.lastStatus.message}`);
+        const scopedStatus = volJob?.lastStatusMessage
+            || volStatus?.symbolLastStatus?.message
+            || volStatus?.lastStatus?.message
+            || '';
+        accumView.volStatusLine.hidden = !scopedStatus;
+        if (scopedStatus) {
+            setRichText(accumView.volStatusLine, `최근: ${scopedStatus}`);
         }
     }
 

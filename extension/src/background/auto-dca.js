@@ -3,18 +3,21 @@
 import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
+import * as positionGuard from './position-guard.js';
 import * as watchService from './watch.js';
-import { placeGtxWithOffsets, runTrackedChaseModify } from './chase-runner.js';
+import { createKeyedChaseHelper, placeGtxWithOffsets } from './chase-runner.js';
+import { createPriceEvalHub } from './price-eval.js';
+import { createPersistedStore } from './storage-state.js';
 import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
-    STALE_PRICE_MS,
     createModifyIdGenerator,
     createSettledOrderTracker,
     isTerminalOrderStatus,
     parsePositiveCount,
     positionKeyOf,
+    resolvePositionDirection,
     splitPositionKey,
 } from '../core/chase.js';
 import { computePnlText, createSerialQueue, pickPosition } from '../core/watch.js';
@@ -44,21 +47,46 @@ const enqueue = createSerialQueue();
 const modifyIdGen = createModifyIdGenerator();
 
 const positions = new Map();
-const latestPrices = new Map();
 const activeOrders = new Map();
 const cooldowns = new Map();
 const diagMap = new Map();
 const selfCancelingOrderIds = new Set();
 const settledOrders = createSettledOrderTracker(200);
-const pendingEvalKeys = new Set();
+
+const priceEval = createPriceEvalHub({
+    enqueue,
+    getKeys: () => watchedEvalKeys(),
+    shouldEvaluateKey: (key, symbol, streamBasis) => {
+        const pos = positions.get(key);
+        if (!pos || pos.symbol !== symbol) return false;
+        const rule = resolveSymbolDcaRule(pos);
+        return Boolean(rule || activeOrders.has(key)) && shouldUpdatePriceByBasis(streamBasis, rule?.dcaBasis);
+    },
+    evaluateKey: (key) => evaluateKey(key),
+});
+
+export function clearGuardCooldowns() {
+    cooldowns.clear();
+}
 
 let config = { rules: {}, states: {} };
-let readyPromise = null;
 let lastStatus = null;
 let onMutatedCallback = null;
 let orderSeq = 0;
 let lastPeakPersistAt = 0;
 let dirty = false;
+
+const store = createPersistedStore(STORAGE_KEY, {
+    onLoad: (saved) => {
+        if (saved && typeof saved === 'object') {
+            config = {
+                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
+                states: saved.states && typeof saved.states === 'object' ? saved.states : {},
+            };
+        }
+    },
+    getSnapshot: () => config,
+});
 
 function defaultGapFor(symbol) {
     return defaultAutoRuleFor(symbol).dcaGap;
@@ -90,7 +118,7 @@ function computePnlString(position, refPrice) {
 
 async function persistConfig() {
     dirty = false;
-    await chrome.storage.local.set({ [STORAGE_KEY]: config }).catch(() => {});
+    await store.persist();
 }
 
 function markPeakDirty() {
@@ -234,19 +262,8 @@ export function status() {
     };
 }
 
-export async function ensureReady() {
-    if (readyPromise) return readyPromise;
-    readyPromise = (async () => {
-        const stored = await chrome.storage.local.get(STORAGE_KEY).catch(() => ({}));
-        const saved = stored?.[STORAGE_KEY];
-        if (saved && typeof saved === 'object') {
-            config = {
-                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
-                states: saved.states && typeof saved.states === 'object' ? saved.states : {},
-            };
-        }
-    })();
-    return readyPromise;
+export function ensureReady() {
+    return store.ensureReady();
 }
 
 export async function setConfig(message) {
@@ -295,14 +312,8 @@ export function syncSnapshotPositions(snapshotPositions) {
         if (!pos?.key) continue;
         seenKeys.add(pos.key);
         positions.set(pos.key, { ...pos });
-        if (pos.lastPrice || pos.markPrice) {
-            latestPrices.set(pos.symbol, {
-                ...(latestPrices.get(pos.symbol) || {}),
-                ...(pos.lastPrice ? { LAST: pos.lastPrice, lastAt: now } : {}),
-                ...(pos.markPrice ? { MARK: pos.markPrice, markAt: now } : {}),
-            });
-        }
     }
+    priceEval.syncFromPositions(list, now);
     for (const existingKey of [...positions.keys()]) {
         if (!seenKeys.has(existingKey)) positions.delete(existingKey);
     }
@@ -420,6 +431,30 @@ async function startDcaOrder({ key, rule }) {
             });
             if (!qtyRes.ok) {
                 lastStatus = { at: Date.now(), message: `${symbol} 물타기 불가: ${qtyRes.reason}` };
+                cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
+                onMutatedCallback?.();
+                return;
+            }
+
+            const guardCheck = await positionGuard.checkAutoBuyGuard({
+                positions: rawPositions,
+                orderSymbol: symbol,
+                orderDirection: freshPos.direction,
+                orderQty: qtyRes.quantity,
+                orderPrice: confirmPrice,
+            });
+            if (!guardCheck.allowed) {
+                diagMap.set(key, {
+                    at: Date.now(),
+                    basis,
+                    refPrice: String(confirmPrice),
+                    peakPrice: recheck.peakPrice || currentState.peakPrice || null,
+                    triggerPrice: recheck.triggerPrice || null,
+                    startPrice: recheck.startPrice || null,
+                    action: 'BLOCKED_GUARD',
+                    reason: guardCheck.reason,
+                });
+                lastStatus = { at: Date.now(), message: `${symbol} 물타기 차단: ${guardCheck.reason}` };
                 cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
                 onMutatedCallback?.();
                 return;
@@ -553,90 +588,59 @@ async function settleTerminalOrder({
     return true;
 }
 
-async function chaseOrderForKey(key, book) {
-    const active = activeOrders.get(key);
-    if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status)) return;
-    const bestSameSide = active.side === 'BUY' ? book?.bid : book?.ask;
-    return runTrackedChaseModify({
-        lockName: 'dca-chase',
-        enqueue,
-        getCurrent: () => activeOrders.get(key),
-        modifyIdGen,
-        bestSameSide,
-        onChased: ({ current, price }) => {
-            lastStatus = { at: Date.now(), message: `${current.symbol} 물타기 Chase: → ${price}` };
-            onMutatedCallback?.();
-        },
-        onTerminal: (current, finalOrder) => settleTerminalOrder({
-            key,
-            symbol: current.symbol,
-            orderId: current.orderId,
-            status: finalOrder.status,
-            price: finalOrder?.price ?? current.price,
-            avgPrice: finalOrder?.avgPrice,
-            executedQty: finalOrder?.executedQty ?? current.executedQty,
-        }),
-        onMissing: async (current) => {
-            if (activeOrders.get(key)?.orderId === String(current.orderId)) {
-                activeOrders.delete(key);
-                await watchService.syncStreams();
-            }
-        },
-    });
-}
-
-async function abortChaseOrder(key, refPrice, reason) {
-    try {
-        await exec.operationLock.run('dca-abort', async () => {
-            const active = activeOrders.get(key);
-            if (!active) return;
-            const orderId = String(active.orderId);
-            selfCancelingOrderIds.add(orderId);
-            let finalOrder = null;
-            try {
-                finalOrder = await api.cancelOrder(active.symbol, orderId);
-            } catch {
-                selfCancelingOrderIds.delete(orderId);
-                finalOrder = await api.orderById(active.symbol, orderId).catch(() => null);
-            }
-            activeOrders.delete(key);
-
-            const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
-            const prev = config.states[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
-            if (finalOrder?.status === 'FILLED' || Number(execQty) > 0) {
-                settledOrders.mark(orderId);
-                const settled = settleDcaFillState({
-                    prevState: prev,
-                    status: finalOrder?.status || 'FILLED',
-                    price: active.price,
-                    avgPrice: finalOrder?.avgPrice,
-                    executedQty: execQty,
-                });
-                config.states[key] = settled.nextState;
-                lastStatus = { at: Date.now(), message: `${active.symbol} 물타기 중단 중 체결 반영` };
-            } else if (reason === 'SL_PRIORITY' || reason === 'NO_LONGER_IMPROVING_ENTRY') {
-                config.states[key] = { ...prev, armed: false, peakPrice: null };
-                lastStatus = {
-                    at: Date.now(),
-                    message: `${active.symbol} ${reason === 'SL_PRIORITY' ? '손절 한도 도달로 물타기 중단' : '수익구간 복귀로 물타기 중단'}`,
-                };
-            } else {
-                config.states[key] = {
-                    ...prev,
-                    armed: true,
-                    peakPrice: refPrice ? String(refPrice) : prev.peakPrice,
-                };
-                lastStatus = { at: Date.now(), message: `${active.symbol} 고점/저점 갱신으로 물타기 Chase 재대기` };
-            }
-
-            await persistConfig();
-            onMutatedCallback?.();
-            await watchService.syncStreams();
-        });
-    } catch {
-        // 락 경합 시 다음 시세 틱에서 재검사된다.
-    }
-}
+const chaseHelper = createKeyedChaseHelper({
+    activeOrders,
+    selfCancelingOrderIds,
+    modifyIdGen,
+    enqueue,
+    chaseLockName: 'dca-chase',
+    abortLockName: 'dca-abort',
+    syncStreams: () => watchService.syncStreams(),
+    onChased: (_key, { current, price }) => {
+        lastStatus = { at: Date.now(), message: `${current.symbol} 물타기 Chase: → ${price}` };
+        onMutatedCallback?.();
+    },
+    onTerminal: (key, current, finalOrder) => settleTerminalOrder({
+        key,
+        symbol: current.symbol,
+        orderId: current.orderId,
+        status: finalOrder.status,
+        price: finalOrder?.price ?? current.price,
+        avgPrice: finalOrder?.avgPrice,
+        executedQty: finalOrder?.executedQty ?? current.executedQty,
+    }),
+    onAbortSettled: async ({ key, active, orderId, finalOrder, refPrice, reason }) => {
+        const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
+        const prev = config.states[key] || { armed: false, peakPrice: null, count: 0, lastDcaPrice: null };
+        if (finalOrder?.status === 'FILLED' || Number(execQty) > 0) {
+            settledOrders.mark(orderId);
+            const settled = settleDcaFillState({
+                prevState: prev,
+                status: finalOrder?.status || 'FILLED',
+                price: active.price,
+                avgPrice: finalOrder?.avgPrice,
+                executedQty: execQty,
+            });
+            config.states[key] = settled.nextState;
+            lastStatus = { at: Date.now(), message: `${active.symbol} 물타기 중단 중 체결 반영` };
+        } else if (reason === 'SL_PRIORITY' || reason === 'NO_LONGER_IMPROVING_ENTRY') {
+            config.states[key] = { ...prev, armed: false, peakPrice: null };
+            lastStatus = {
+                at: Date.now(),
+                message: `${active.symbol} ${reason === 'SL_PRIORITY' ? '손절 한도 도달로 물타기 중단' : '수익구간 복귀로 물타기 중단'}`,
+            };
+        } else {
+            config.states[key] = {
+                ...prev,
+                armed: true,
+                peakPrice: refPrice ? String(refPrice) : prev.peakPrice,
+            };
+            lastStatus = { at: Date.now(), message: `${active.symbol} 고점/저점 갱신으로 물타기 Chase 재대기` };
+        }
+        await persistConfig();
+        onMutatedCallback?.();
+    },
+});
 
 async function evaluateKey(key) {
     if (!(await hasCredentials())) return;
@@ -645,14 +649,11 @@ async function evaluateKey(key) {
     const rule = resolveSymbolDcaRule(pos);
     if (!rule) return;
 
-    const priceBag = latestPrices.get(pos.symbol) || {};
-    const dcaBasis = rule.dcaBasis || 'LAST';
-    const refPrice = dcaBasis === 'MARK' ? priceBag.MARK : priceBag.LAST;
-    const priceAt = dcaBasis === 'MARK' ? priceBag.markAt : priceBag.lastAt;
+    const { basis: dcaBasis, refPrice, fresh } = priceEval.readBasis(pos.symbol, rule.dcaBasis);
 
     if (activeOrders.has(key)) {
         const active = activeOrders.get(key);
-        if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) return;
+        if (!fresh) return;
         const pnlStr = computePnlString(pos, refPrice);
         const abortCheck = shouldAbortDcaChaseForPrice({
             direction: active.direction,
@@ -665,12 +666,12 @@ async function evaluateKey(key) {
             slEnabled: rule.slEnabled,
         });
         if (abortCheck.abort) {
-            await abortChaseOrder(key, refPrice, abortCheck.reason);
+            await chaseHelper.abortForKey(key, refPrice, abortCheck.reason);
         }
         return;
     }
 
-    if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) {
+    if (!fresh) {
         diagMap.set(key, {
             at: Date.now(),
             basis: dcaBasis,
@@ -835,7 +836,7 @@ async function reconcileState() {
             if (!amt) continue;
             const side = raw.positionSide || 'BOTH';
             const k = positionKeyOf(raw.symbol, side);
-            const dir = side === 'LONG' ? 'LONG' : side === 'SHORT' ? 'SHORT' : (amt > 0 ? 'LONG' : 'SHORT');
+            const dir = resolvePositionDirection(raw) || 'LONG';
             nextPositions.set(k, {
                 key: k,
                 symbol: raw.symbol,
@@ -890,38 +891,8 @@ watchService.registerStreamConsumer('auto-dca', {
     wantsPrivate: () => hasEnabledRulesOrPendingWork(),
     marketStreams: () => wantedMarketStreams(),
     publicStreams: () => wantedPublicStreams(),
-    onPrice: (symbol, update) => {
-        const now = Date.now();
-        const prev = latestPrices.get(symbol) || {};
-        latestPrices.set(symbol, {
-            ...prev,
-            ...update,
-            lastAt: update.LAST !== undefined ? now : prev.lastAt,
-            markAt: update.MARK !== undefined ? now : prev.markAt,
-        });
-        const streamBasis = update.LAST !== undefined ? 'LAST' : 'MARK';
-        for (const key of watchedEvalKeys()) {
-            const pos = positions.get(key);
-            if (!pos || pos.symbol !== symbol) continue;
-            const rule = resolveSymbolDcaRule(pos);
-            const matchDca = Boolean(rule || activeOrders.has(key))
-                && shouldUpdatePriceByBasis(streamBasis, rule?.dcaBasis);
-            if (!matchDca) continue;
-            if (pendingEvalKeys.has(key)) continue;
-            pendingEvalKeys.add(key);
-            enqueue(async () => {
-                pendingEvalKeys.delete(key);
-                await evaluateKey(key);
-            });
-        }
-    },
-    onBook: (symbol, book) => {
-        for (const [key, active] of activeOrders.entries()) {
-            if (active.symbol === symbol) {
-                enqueue(() => chaseOrderForKey(key, book));
-            }
-        }
-    },
+    onPrice: (symbol, update) => priceEval.handlePriceUpdate(symbol, update),
+    onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
     onOrder: (order) => enqueue(() => handleOrderEvent(order)),
     onAccount: (rawPositions) => enqueue(() => handleAccountEvent(rawPositions)),
     onReconnect: () => enqueue(() => reconcileState()),

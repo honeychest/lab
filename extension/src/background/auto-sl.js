@@ -5,6 +5,7 @@ import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
+import { createPersistedStore } from './storage-state.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -37,9 +38,56 @@ import {
 const STORAGE_KEY = 'autoSlConfig';
 
 let config = { rules: {}, baselines: {}, lastTrigger: null };
-let loaded = false;
-let loadPromise = null;
 let slSequence = 0;
+
+const store = createPersistedStore(STORAGE_KEY, {
+    onLoad: (saved) => {
+        if (saved && typeof saved === 'object') {
+            config = {
+                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
+                baselines: saved.baselines && typeof saved.baselines === 'object' ? saved.baselines : {},
+                lastTrigger: saved.lastTrigger && typeof saved.lastTrigger === 'object' ? saved.lastTrigger : null,
+            };
+        }
+        watchService.registerStreamConsumer('auto-sl', {
+            wantsPrivate,
+            marketStreams,
+            publicStreams,
+            onPrice: (symbol, update, combined) => {
+                const prev = latestPrices.get(symbol) || {};
+                const now = Date.now();
+                latestPrices.set(symbol, {
+                    ...prev,
+                    ...combined,
+                    ...(update?.LAST !== undefined ? { lastAt: now } : {}),
+                    ...(update?.MARK !== undefined ? { markAt: now } : {}),
+                });
+                for (const [key, pos] of positions.entries()) {
+                    const resolved = resolveRuleForPosition(config.rules, pos);
+                    if (pos.symbol === symbol && resolved?.rule?.slEnabled) {
+                        enqueue(() => evaluateKey(key));
+                    }
+                }
+            },
+            onBook: (symbol, book) => {
+                for (const [key, active] of activeOrders.entries()) {
+                    if (active.symbol === symbol) {
+                        const best = active.side === 'BUY' ? book.bid : book.ask;
+                        enqueue(() => sendChaseModify(key, best));
+                    }
+                }
+            },
+            onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
+            onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onReconnect: (name) => {
+                if (name === 'private' || name === 'market') {
+                    enqueue(() => reconcileState());
+                }
+            },
+        });
+    },
+    getSnapshot: () => config,
+});
 const enqueue = createSerialQueue();
 let onMutatedCallback = null;
 
@@ -57,7 +105,7 @@ export function setOnMutated(cb) {
 }
 
 function saveConfig() {
-    return chrome.storage.local.set({ [STORAGE_KEY]: config });
+    return store.persist();
 }
 
 function wantsPrivate() {
@@ -542,63 +590,8 @@ async function reconcileState() {
     }
 }
 
-export async function ensureReady() {
-    if (loaded) return;
-    if (!loadPromise) {
-        loadPromise = chrome.storage.local.get(STORAGE_KEY)
-            .then((stored) => {
-                const saved = stored[STORAGE_KEY];
-                if (saved && typeof saved === 'object') {
-                    config = {
-                        rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
-                        baselines: saved.baselines && typeof saved.baselines === 'object' ? saved.baselines : {},
-                        lastTrigger: saved.lastTrigger && typeof saved.lastTrigger === 'object' ? saved.lastTrigger : null,
-                    };
-                }
-                watchService.registerStreamConsumer('auto-sl', {
-                    wantsPrivate,
-                    marketStreams,
-                    publicStreams,
-                    onPrice: (symbol, update, combined) => {
-                        const prev = latestPrices.get(symbol) || {};
-                        const now = Date.now();
-                        latestPrices.set(symbol, {
-                            ...prev,
-                            ...combined,
-                            ...(update?.LAST !== undefined ? { lastAt: now } : {}),
-                            ...(update?.MARK !== undefined ? { markAt: now } : {}),
-                        });
-                        for (const [key, pos] of positions.entries()) {
-                            const resolved = resolveRuleForPosition(config.rules, pos);
-                            if (pos.symbol === symbol && resolved?.rule?.slEnabled) {
-                                enqueue(() => evaluateKey(key));
-                            }
-                        }
-                    },
-                    onBook: (symbol, book) => {
-                        for (const [key, active] of activeOrders.entries()) {
-                            if (active.symbol === symbol) {
-                                const best = active.side === 'BUY' ? book.bid : book.ask;
-                                enqueue(() => sendChaseModify(key, best));
-                            }
-                        }
-                    },
-                    onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
-                    onOrder: (order) => enqueue(() => handleOrderEvent(order)),
-                    onReconnect: (name) => {
-                        if (name === 'private' || name === 'market') {
-                            enqueue(() => reconcileState());
-                        }
-                    },
-                });
-                loaded = true;
-            })
-            .catch((error) => {
-                loadPromise = null;
-                throw error;
-            });
-    }
-    return loadPromise;
+export function ensureReady() {
+    return store.ensureReady();
 }
 
 export async function setConfig({ rules } = {}) {

@@ -3,6 +3,7 @@ import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
+import { createPersistedStore } from './storage-state.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -31,9 +32,50 @@ const STORAGE_KEY = 'autoTpConfig';
 const CANCEL_GRACE_MS = 15_000;
 const AMEND_RECHECK_MS = 2_000;
 let config = { rules: {}, placedOrders: {} };
-let loaded = false;
-let loadPromise = null;
 let tpSequence = 0;
+
+const store = createPersistedStore(STORAGE_KEY, {
+    onLoad: (saved) => {
+        if (saved && typeof saved === 'object') {
+            config = {
+                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
+                placedOrders: saved.placedOrders && typeof saved.placedOrders === 'object' ? saved.placedOrders : {},
+            };
+        }
+        watchService.registerStreamConsumer('auto-tp', {
+            wantsPrivate,
+            marketStreams,
+            publicStreams,
+            onPrice: (symbol, update) => {
+                if (update?.LAST === undefined) return;
+                setLastPrice(symbol, update.LAST);
+                for (const [key, wait] of exceededWaits.entries()) {
+                    if (wait.symbol === symbol && !pendingWaitEvalKeys.has(key)) {
+                        pendingWaitEvalKeys.add(key);
+                        enqueue(() => evaluateExceededWait(key))
+                            .finally(() => pendingWaitEvalKeys.delete(key));
+                    }
+                }
+            },
+            onBook: (symbol, book) => {
+                for (const [key, active] of activeChaseOrders.entries()) {
+                    if (active.symbol === symbol) {
+                        const best = active.side === 'BUY' ? book.bid : book.ask;
+                        enqueue(() => sendTpChaseModify(key, best));
+                    }
+                }
+            },
+            onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
+            onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onReconnect: (name) => {
+                if (name === 'private' || name === 'market') {
+                    enqueue(() => reconcileActiveRules());
+                }
+            },
+        });
+    },
+    getSnapshot: () => config,
+});
 const enqueue = createSerialQueue();
 let onMutatedCallback = null;
 const modifyIdGen = createModifyIdGenerator();
@@ -172,7 +214,7 @@ async function sendTpChaseModify(key, bestSameSide) {
 }
 
 function saveConfig() {
-    return chrome.storage.local.set({ [STORAGE_KEY]: config });
+    return store.persist();
 }
 
 function clearCancelGrace(key) {
@@ -959,57 +1001,8 @@ async function handleOrderEvent(order) {
     onMutatedCallback?.();
 }
 
-export async function ensureReady() {
-    if (loaded) return;
-    if (!loadPromise) {
-        loadPromise = chrome.storage.local.get(STORAGE_KEY)
-            .then((stored) => {
-                const saved = stored[STORAGE_KEY];
-                if (saved && typeof saved === 'object') {
-                    config = {
-                        rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
-                        placedOrders: saved.placedOrders && typeof saved.placedOrders === 'object' ? saved.placedOrders : {},
-                    };
-                }
-                watchService.registerStreamConsumer('auto-tp', {
-                    wantsPrivate,
-                    marketStreams,
-                    publicStreams,
-                    onPrice: (symbol, update) => {
-                        if (update?.LAST === undefined) return;
-                        setLastPrice(symbol, update.LAST);
-                        for (const [key, wait] of exceededWaits.entries()) {
-                            if (wait.symbol === symbol && !pendingWaitEvalKeys.has(key)) {
-                                pendingWaitEvalKeys.add(key);
-                                enqueue(() => evaluateExceededWait(key))
-                                    .finally(() => pendingWaitEvalKeys.delete(key));
-                            }
-                        }
-                    },
-                    onBook: (symbol, book) => {
-                        for (const [key, active] of activeChaseOrders.entries()) {
-                            if (active.symbol === symbol) {
-                                const best = active.side === 'BUY' ? book.bid : book.ask;
-                                enqueue(() => sendTpChaseModify(key, best));
-                            }
-                        }
-                    },
-                    onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
-                    onOrder: (order) => enqueue(() => handleOrderEvent(order)),
-                    onReconnect: (name) => {
-                        if (name === 'private' || name === 'market') {
-                            enqueue(() => reconcileActiveRules());
-                        }
-                    },
-                });
-                loaded = true;
-            })
-            .catch((error) => {
-                loadPromise = null;
-                throw error;
-            });
-    }
-    return loadPromise;
+export function ensureReady() {
+    return store.ensureReady();
 }
 
 export async function setConfig({ rules } = {}) {

@@ -3,13 +3,15 @@
 import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
+import * as positionGuard from './position-guard.js';
 import * as watchService from './watch.js';
-import { placeGtxWithOffsets, runTrackedChaseModify } from './chase-runner.js';
+import { createKeyedChaseHelper, placeGtxWithOffsets } from './chase-runner.js';
+import { createPriceEvalHub } from './price-eval.js';
+import { createPersistedStore } from './storage-state.js';
 import * as D from '../core/decimal.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
-    STALE_PRICE_MS,
     createModifyIdGenerator,
     createSettledOrderTracker,
     isTerminalOrderStatus,
@@ -39,13 +41,28 @@ const enqueue = createSerialQueue();
 const modifyIdGen = createModifyIdGenerator();
 
 const positions = new Map();       // key: `${symbol}:${positionSide}` -> position snapshot
-const latestPrices = new Map();    // symbol -> { LAST, MARK, lastAt, markAt }
 const activeOrders = new Map();    // key -> active REENTRY chase record
 const cooldowns = new Map();       // key -> timestamp ms
 const slotDiag = new Map();        // key -> reentry diagnostic
 const selfCancelingOrderIds = new Set();
 const settledOrders = createSettledOrderTracker(200);
-const pendingEvalKeys = new Set();
+
+const priceEval = createPriceEvalHub({
+    enqueue,
+    getKeys: () => watchedEvalKeys(),
+    shouldEvaluateKey: (key, symbol, streamBasis) => {
+        if (splitKey(key).symbol !== symbol) return false;
+        const { positionSide } = splitKey(key);
+        const rule = resolveRuleForPosition(config.rules, { key, symbol, positionSide })?.rule;
+        return Boolean(config.slots?.[key]?.length || activeOrders.has(key))
+            && shouldUpdatePriceByBasis(streamBasis, rule?.reentryBasis);
+    },
+    evaluateKey: (key) => evaluateKey(key),
+});
+
+export function clearGuardCooldowns() {
+    cooldowns.clear();
+}
 
 let config = {
     rules: {},
@@ -53,12 +70,25 @@ let config = {
     processedSlExecs: [],
     cycleCounts: {},
 };
-let readyPromise = null;
 let lastStatus = null;
 let onMutatedCallback = null;
 let orderSeq = 0;
 let lastPeakPersistAt = 0;
 let dirty = false;
+
+const store = createPersistedStore(STORAGE_KEY, {
+    onLoad: (saved) => {
+        if (saved && typeof saved === 'object') {
+            config = {
+                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
+                slots: saved.slots && typeof saved.slots === 'object' ? saved.slots : {},
+                processedSlExecs: Array.isArray(saved.processedSlExecs) ? saved.processedSlExecs : [],
+                cycleCounts: saved.cycleCounts && typeof saved.cycleCounts === 'object' ? saved.cycleCounts : {},
+            };
+        }
+    },
+    getSnapshot: () => config,
+});
 
 const keyFor = positionKeyOf;
 const splitKey = splitPositionKey;
@@ -86,7 +116,7 @@ function formatDecimalDiff(a, b) {
 
 async function persistConfig() {
     dirty = false;
-    await chrome.storage.local.set({ [STORAGE_KEY]: config }).catch(() => {});
+    await store.persist();
 }
 
 function markPeakDirty() {
@@ -255,8 +285,7 @@ export function status() {
         const offset = String(rule?.reentryOffset ?? '').trim() || defaultOffsetFor(symbol);
         const unit = rule?.reentryUnit || defaultUnitFor(symbol);
         const onlyBetter = rule?.reentryOnlyBetter !== false;
-        const bag = latestPrices.get(symbol) || {};
-        const refPrice = basis === 'MARK' ? bag.MARK : bag.LAST;
+        const { refPrice } = priceEval.readBasis(symbol, basis);
         if (pos && refPrice) {
             const evalRes = evaluateReentrySlot({ slot: first, position: pos, refPrice, offset, unit, onlyBetter });
             diag[key] = {
@@ -295,21 +324,8 @@ export function status() {
     };
 }
 
-export async function ensureReady() {
-    if (readyPromise) return readyPromise;
-    readyPromise = (async () => {
-        const stored = await chrome.storage.local.get(STORAGE_KEY).catch(() => ({}));
-        const saved = stored?.[STORAGE_KEY];
-        if (saved && typeof saved === 'object') {
-            config = {
-                rules: saved.rules && typeof saved.rules === 'object' ? saved.rules : {},
-                slots: saved.slots && typeof saved.slots === 'object' ? saved.slots : {},
-                processedSlExecs: Array.isArray(saved.processedSlExecs) ? saved.processedSlExecs : [],
-                cycleCounts: saved.cycleCounts && typeof saved.cycleCounts === 'object' ? saved.cycleCounts : {},
-            };
-        }
-    })();
-    return readyPromise;
+export function ensureReady() {
+    return store.ensureReady();
 }
 
 export async function setConfig(message) {
@@ -364,14 +380,8 @@ export function syncSnapshotPositions(snapshotPositions) {
         if (!pos?.key) continue;
         seenKeys.add(pos.key);
         positions.set(pos.key, { ...pos });
-        if (pos.lastPrice || pos.markPrice) {
-            latestPrices.set(pos.symbol, {
-                ...(latestPrices.get(pos.symbol) || {}),
-                ...(pos.lastPrice ? { LAST: pos.lastPrice, lastAt: now } : {}),
-                ...(pos.markPrice ? { MARK: pos.markPrice, markAt: now } : {}),
-            });
-        }
     }
+    priceEval.syncFromPositions(list, now);
     for (const existingKey of [...positions.keys()]) {
         if (!seenKeys.has(existingKey)) positions.delete(existingKey);
     }
@@ -594,6 +604,28 @@ async function startReentryOrder({ key, slot, rule }) {
                 return;
             }
 
+            const guardCheck = await positionGuard.checkAutoBuyGuard({
+                positions: rawPositions,
+                orderSymbol: symbol,
+                orderDirection: targetSlot.direction || freshPos.direction,
+                orderQty: targetSlot.qty,
+                orderPrice: confirmPrice,
+            });
+            if (!guardCheck.allowed) {
+                slotDiag.set(key, {
+                    at: Date.now(),
+                    basis,
+                    refPrice: String(confirmPrice),
+                    triggerPrice: recheck.triggerPrice || null,
+                    action: 'BLOCKED_GUARD',
+                    reason: guardCheck.reason,
+                });
+                lastStatus = { at: Date.now(), message: `${symbol} 회귀 재진입 차단: ${guardCheck.reason}` };
+                cooldowns.set(key, Date.now() + ERROR_COOLDOWN_MS);
+                onMutatedCallback?.();
+                return;
+            }
+
             const rules = toSymbolRules(await api.symbolInfo(symbol));
             await placeMakerChaseOrder({
                 key,
@@ -693,95 +725,65 @@ async function settleTerminalReentry({
     return true;
 }
 
-async function chaseOrderForKey(key, book) {
-    const active = activeOrders.get(key);
-    if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status)) return;
-    const bestSameSide = active.side === 'BUY' ? book?.bid : book?.ask;
-    return runTrackedChaseModify({
-        lockName: 'reentry-chase',
-        enqueue,
-        getCurrent: () => activeOrders.get(key),
-        modifyIdGen,
-        bestSameSide,
-        onChased: ({ current, price }) => {
-            lastStatus = { at: Date.now(), message: `${current.symbol} 재진입 Chase: → ${price}` };
-            onMutatedCallback?.();
-        },
-        onTerminal: (current, finalOrder) => settleTerminalReentry({
-            key,
-            symbol: current.symbol,
-            orderId: current.orderId,
-            status: finalOrder.status,
-            price: finalOrder?.price ?? current.price,
-            avgPrice: finalOrder?.avgPrice,
-            executedQty: finalOrder?.executedQty ?? current.executedQty,
-            slotId: current.slot?.id,
-        }),
-        onMissing: async (current) => {
-            if (activeOrders.get(key)?.orderId === String(current.orderId)) {
-                activeOrders.delete(key);
-                await watchService.syncStreams();
-            }
-        },
-    });
-}
-
-async function abortChaseOrder(key, refPrice, reason) {
-    try {
-        await exec.operationLock.run('reentry-abort', async () => {
-            const active = activeOrders.get(key);
-            if (!active) return;
-            const orderId = String(active.orderId);
-            selfCancelingOrderIds.add(orderId);
-            let finalOrder = null;
-            try {
-                finalOrder = await api.cancelOrder(active.symbol, orderId);
-            } catch {
-                selfCancelingOrderIds.delete(orderId);
-                finalOrder = await api.orderById(active.symbol, orderId).catch(() => null);
-            }
-            activeOrders.delete(key);
-
-            const list = config.slots[key] || [];
-            const slot = list.find((item) => item.id === active.slot?.id);
-            const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
-            if (finalOrder?.status === 'FILLED') {
-                settledOrders.mark(orderId);
-                config.slots[key] = list.filter((item) => item.id !== active.slot?.id);
+const chaseHelper = createKeyedChaseHelper({
+    activeOrders,
+    selfCancelingOrderIds,
+    modifyIdGen,
+    enqueue,
+    chaseLockName: 'reentry-chase',
+    abortLockName: 'reentry-abort',
+    syncStreams: () => watchService.syncStreams(),
+    onChased: (_key, { current, price }) => {
+        lastStatus = { at: Date.now(), message: `${current.symbol} 재진입 Chase: → ${price}` };
+        onMutatedCallback?.();
+    },
+    onTerminal: (key, current, finalOrder) => settleTerminalReentry({
+        key,
+        symbol: current.symbol,
+        orderId: current.orderId,
+        status: finalOrder.status,
+        price: finalOrder?.price ?? current.price,
+        avgPrice: finalOrder?.avgPrice,
+        executedQty: finalOrder?.executedQty ?? current.executedQty,
+        slotId: current.slot?.id,
+    }),
+    onAbortSettled: async ({ key, active, orderId, finalOrder, refPrice, reason }) => {
+        const list = config.slots[key] || [];
+        const slot = list.find((item) => item.id === active.slot?.id);
+        const execQty = finalOrder?.executedQty ?? active.executedQty ?? '0';
+        if (finalOrder?.status === 'FILLED') {
+            settledOrders.mark(orderId);
+            config.slots[key] = list.filter((item) => item.id !== active.slot?.id);
+            if (!config.slots[key].length) delete config.slots[key];
+            config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
+            lastStatus = { at: Date.now(), message: `${active.symbol} 재진입 Chase 중단 중 전량 체결` };
+        } else if (slot) {
+            const remQty = formatDecimalDiff(slot.qty, execQty);
+            if (remQty === '0') {
+                config.slots[key] = list.filter((item) => item.id !== slot.id);
                 if (!config.slots[key].length) delete config.slots[key];
                 config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
-                lastStatus = { at: Date.now(), message: `${active.symbol} 재진입 Chase 중단 중 전량 체결` };
-            } else if (slot) {
-                const remQty = formatDecimalDiff(slot.qty, execQty);
-                if (remQty === '0') {
-                    config.slots[key] = list.filter((item) => item.id !== slot.id);
-                    if (!config.slots[key].length) delete config.slots[key];
-                    config.cycleCounts[key] = Number(config.cycleCounts[key] || 0) + 1;
-                } else {
-                    slot.qty = remQty;
-                    slot.state = 'WAITING';
-                    slot.orderId = null;
-                    if (reason === 'WORSENED_PAST_SL' && refPrice) {
-                        slot.peakPrice = String(refPrice);
-                    } else if (reason === 'WORSE_THAN_SL') {
-                        slot.peakPrice = slot.slPrice;
-                    }
+            } else {
+                slot.qty = remQty;
+                slot.state = 'WAITING';
+                slot.orderId = null;
+                if (reason === 'WORSENED_PAST_SL' && refPrice) {
+                    slot.peakPrice = String(refPrice);
+                } else if (reason === 'WORSE_THAN_SL') {
+                    slot.peakPrice = slot.slPrice;
                 }
-                const label = reason === 'WORSENED_PAST_SL'
-                    ? '고점/저점 재돌파로 Chase 중단·대기 복귀'
-                    : reason === 'WORSE_THAN_SL'
-                        ? '손절가보다 불리한 구간 이탈로 Chase 중단'
-                        : '평단가 개선 범위 이탈로 Chase 중단·대기 복귀';
-                lastStatus = { at: Date.now(), message: `${active.symbol} ${label}` };
             }
-            await persistConfig();
-            onMutatedCallback?.();
-            await watchService.syncStreams();
-        });
-    } catch {
-        // 락 경합 시 다음 시세 틱에서 재검사된다.
-    }
-}
+            const label = reason === 'WORSENED_PAST_SL'
+                ? '고점/저점 재돌파로 Chase 중단·대기 복귀'
+                : reason === 'WORSE_THAN_SL'
+                    ? '손절가보다 불리한 구간 이탈로 Chase 중단'
+                    : '평단가 개선 범위 이탈로 Chase 중단·대기 복귀';
+            lastStatus = { at: Date.now(), message: `${active.symbol} ${label}` };
+        }
+        await persistConfig();
+        onMutatedCallback?.();
+    },
+});
 
 async function evaluateKey(key) {
     if (!(await hasCredentials())) return;
@@ -805,15 +807,12 @@ async function evaluateKey(key) {
         return;
     }
 
-    const priceBag = latestPrices.get(pos.symbol) || {};
     const fullSl = isFullSlMode(rule?.slPct);
 
     if (activeOrders.has(key)) {
         const active = activeOrders.get(key);
-        const basis = rule?.reentryBasis || 'LAST';
-        const refPrice = basis === 'MARK' ? priceBag.MARK : priceBag.LAST;
-        const priceAt = basis === 'MARK' ? priceBag.markAt : priceBag.lastAt;
-        if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) return;
+        const { refPrice, fresh } = priceEval.readBasis(pos.symbol, rule?.reentryBasis);
+        if (!fresh) return;
 
         const abortCheck = shouldAbortChaseForPrice({
             direction: active.direction,
@@ -824,7 +823,7 @@ async function evaluateKey(key) {
             onlyBetter: rule?.reentryOnlyBetter !== false,
         });
         if (abortCheck.abort) {
-            await abortChaseOrder(key, refPrice, abortCheck.reason);
+            await chaseHelper.abortForKey(key, refPrice, abortCheck.reason);
             return;
         }
         if (hasSlots) {
@@ -854,10 +853,8 @@ async function evaluateKey(key) {
                 reason: fullSl ? '100% 전량 손절 설정으로 비활성' : '재진입 감시 꺼짐',
             });
         } else {
-            const basis = rule.reentryBasis || 'LAST';
-            const refPrice = basis === 'MARK' ? priceBag.MARK : priceBag.LAST;
-            const priceAt = basis === 'MARK' ? priceBag.markAt : priceBag.lastAt;
-            if (!refPrice || !priceAt || Date.now() - priceAt > STALE_PRICE_MS) {
+            const { basis, refPrice, fresh } = priceEval.readBasis(pos.symbol, rule.reentryBasis);
+            if (!fresh) {
                 slotDiag.set(key, {
                     at: Date.now(),
                     basis,
@@ -1120,38 +1117,8 @@ watchService.registerStreamConsumer('auto-reentry', {
     wantsPrivate: () => hasEnabledRulesOrPendingWork(),
     marketStreams: () => wantedMarketStreams(),
     publicStreams: () => wantedPublicStreams(),
-    onPrice: (symbol, update) => {
-        const now = Date.now();
-        const prev = latestPrices.get(symbol) || {};
-        latestPrices.set(symbol, {
-            ...prev,
-            ...update,
-            lastAt: update.LAST !== undefined ? now : prev.lastAt,
-            markAt: update.MARK !== undefined ? now : prev.markAt,
-        });
-        const streamBasis = update.LAST !== undefined ? 'LAST' : 'MARK';
-        for (const key of watchedEvalKeys()) {
-            if (splitKey(key).symbol !== symbol) continue;
-            const { positionSide } = splitKey(key);
-            const rule = resolveRuleForPosition(config.rules, { key, symbol, positionSide })?.rule;
-            const matchReentry = Boolean(config.slots?.[key]?.length || activeOrders.has(key))
-                && shouldUpdatePriceByBasis(streamBasis, rule?.reentryBasis);
-            if (!matchReentry) continue;
-            if (pendingEvalKeys.has(key)) continue;
-            pendingEvalKeys.add(key);
-            enqueue(async () => {
-                pendingEvalKeys.delete(key);
-                await evaluateKey(key);
-            });
-        }
-    },
-    onBook: (symbol, book) => {
-        for (const [key, active] of activeOrders.entries()) {
-            if (active.symbol === symbol) {
-                enqueue(() => chaseOrderForKey(key, book));
-            }
-        }
-    },
+    onPrice: (symbol, update) => priceEval.handlePriceUpdate(symbol, update),
+    onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
     onOrder: (order) => enqueue(() => handleOrderEvent(order)),
     onAccount: (rawPositions) => enqueue(() => handleAccountEvent(rawPositions)),
     onReconnect: () => enqueue(() => reconcileState()),

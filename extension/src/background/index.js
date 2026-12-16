@@ -14,6 +14,7 @@ import * as autoDca from './auto-dca.js';
 import * as autoReentry from './auto-reentry.js';
 import * as autoVol from './auto-vol.js';
 import * as candleChase from './candle-chase.js';
+import * as positionGuard from './position-guard.js';
 
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
 const SNAPSHOT_CACHE_TTL_MS = 3_000;
@@ -122,11 +123,16 @@ const invalidateSnapshots = () => {
     schedulePanelNotify('AUTO_DIRTY');
 };
 
-const AUTO_STRATEGIES = [autoTp, autoSl, autoDca, autoReentry, autoVol];
+const AUTO_STRATEGIES = [autoTp, autoSl, autoDca, autoReentry, autoVol, positionGuard];
 
 for (const strategy of AUTO_STRATEGIES) {
-    strategy.setOnMutated(strategy === autoVol
+    strategy.setOnMutated((strategy === autoVol || strategy === positionGuard)
         ? () => {
+            if (strategy === positionGuard) {
+                autoVol.clearGuardCooldowns();
+                autoDca.clearGuardCooldowns();
+                autoReentry.clearGuardCooldowns();
+            }
             schedulePanelNotify('ACCUM_DIRTY');
             invalidateSnapshots();
         }
@@ -202,24 +208,22 @@ async function handle(message, _sender) {
             return candleChase.cancelCandleChase(message.orderId);
         case 'CANDLE_CHASE_STATUS':
             return { kind: 'CANDLE_CHASE_STATUS', status: candleChase.status() };
-        case 'ACCUM_SNAPSHOT':
+        case 'GLOBAL_GUARD_SET': {
+            const nextGuard = await positionGuard.setConfig(message);
+            const positions = (await hasCredentials()) ? await displayPositions() : null;
             return {
-                kind: 'ACCUM_SNAPSHOT',
-                symbol: message.symbol || null,
-                vol: autoVol.status(message.symbol),
-                volContextPreview: (message.contextInterval && message.contextInterval !== 'OFF')
-                    ? await autoVol.previewContext({
-                        signalSymbol: message.signalSymbol,
-                        interval: message.contextInterval,
-                        baselineBars: message.baselineBars,
-                    })
-                    : null,
-                streams: watchService.streamStates(),
+                kind: 'GLOBAL_GUARD_STATUS',
+                ...nextGuard,
+                exposureUsd: positionGuard.computeExposureFromPositions(positions?.raw || [], message.symbol, message.direction),
+                exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
             };
+        }
+        case 'ACCUM_SNAPSHOT':
+            return buildAccumSnapshot(message);
         case 'VOL_START':
-            return autoVol.start(message.config || message);
+            return autoVol.start(message.config || message, { mirrorOpposite: Boolean(message.mirrorOpposite) });
         case 'VOL_UPDATE_CONFIG':
-            return autoVol.updateConfig(message.config || message);
+            return autoVol.updateConfig(message.config || message, { mirrorOpposite: Boolean(message.mirrorOpposite) });
         case 'VOL_STOP':
             return autoVol.stop(message);
         default:
@@ -423,7 +427,51 @@ async function buildAutoSnapshot(extraSymbols = []) {
         autoSlStatus: autoSl.status(),
         autoDcaStatus: autoDca.status(),
         autoReentryStatus: autoReentry.status(),
+        guard: {
+            ...positionGuard.getConfig(),
+            exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
+        },
         fetchedAt: Date.now(),
+    };
+}
+
+const symbolPriceCache = new Map();
+async function cachedSymbolPrice(symbol) {
+    const clean = typeof symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
+    if (!clean) return null;
+    const hit = symbolPriceCache.get(clean);
+    if (hit && Date.now() - hit.at < SNAPSHOT_CACHE_TTL_MS) return hit.price;
+    const ticker = await api.tickerPrice(clean).catch(() => null);
+    const price = Number(ticker?.price) > 0 ? Number(ticker.price) : null;
+    symbolPriceCache.set(clean, { at: Date.now(), price });
+    return price;
+}
+
+async function buildAccumSnapshot(message = {}) {
+    const hasKey = await hasCredentials();
+    const [volContextPreview, symbolPrice, positions] = await Promise.all([
+        (message.contextInterval && message.contextInterval !== 'OFF')
+            ? autoVol.previewContext({
+                signalSymbol: message.signalSymbol,
+                interval: message.contextInterval,
+                contextBars: message.contextBars ?? message.baselineBars,
+            })
+            : Promise.resolve(null),
+        cachedSymbolPrice(message.symbol),
+        hasKey ? displayPositions() : Promise.resolve(null),
+    ]);
+    return {
+        kind: 'ACCUM_SNAPSHOT',
+        symbol: message.symbol || null,
+        symbolPrice,
+        vol: autoVol.status(message.symbol),
+        volContextPreview,
+        guard: {
+            ...positionGuard.getConfig(),
+            exposureUsd: positionGuard.computeExposureFromPositions(positions?.raw || [], message.symbol, message.direction),
+            exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
+        },
+        streams: watchService.streamStates(),
     };
 }
 

@@ -5,8 +5,23 @@ export const VOL_PREFIX = 'chs-vol-';
 export const VALID_VOL_INTERVALS = ['1m', '5m', '15m'];
 export const VALID_VOL_CONTEXT_INTERVALS = ['OFF', '1m', '5m', '15m', '1h'];
 export const DEFAULT_VOL_BASELINE_BARS = 20;
-export const MAX_VOL_BASELINE_BARS = 200;
+export const DEFAULT_VOL_CONTEXT_BARS = 20;
+export const MAX_VOL_BASELINE_BARS = 500;
 export const MAX_VOL_COUNT = 1000;
+
+function clampBarCount(value, fallback = DEFAULT_VOL_BASELINE_BARS, max = MAX_VOL_BASELINE_BARS) {
+    const parsed = Math.round(Number(value));
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.min(max, Math.max(1, parsed));
+}
+
+export function entryHistoryBarLimit(config = {}) {
+    const baseBars = clampBarCount(config?.baselineBars, DEFAULT_VOL_BASELINE_BARS, MAX_VOL_BASELINE_BARS);
+    const ctxBars = config?.contextInterval && config.contextInterval !== 'OFF' && config.contextInterval === config.interval
+        ? clampBarCount(config?.contextBars ?? baseBars, baseBars, MAX_VOL_BASELINE_BARS)
+        : 0;
+    return Math.max(baseBars, ctxBars);
+}
 
 export function volClientOrderId(seq, now = Date.now()) {
     return buildPrefixedOrderId(VOL_PREFIX, seq, now);
@@ -21,6 +36,22 @@ export function volJobKey(symbol, direction) {
     if (!clean) return null;
     const dir = String(direction || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
     return `${clean}:${dir}`;
+}
+
+export function mirrorVolMoveMode(moveMode) {
+    const upper = String(moveMode || '').toUpperCase();
+    if (upper === 'DROP') return 'RISE';
+    if (upper === 'RISE') return 'DROP';
+    return 'ANY';
+}
+
+export function buildMirroredOppositeConfig(raw = {}) {
+    const cfg = normalizeVolConfig(raw);
+    return {
+        ...cfg,
+        direction: cfg.direction === 'SHORT' ? 'LONG' : 'SHORT',
+        moveMode: mirrorVolMoveMode(cfg.moveMode),
+    };
 }
 
 export function defaultSignalSymbolFor(symbol) {
@@ -40,8 +71,9 @@ export function normalizeVolConfig(raw = {}) {
     const rawContext = String(raw.contextInterval || '').trim();
     const normContext = rawContext.toUpperCase() === 'OFF' ? 'OFF' : rawContext.toLowerCase();
     const contextInterval = VALID_VOL_CONTEXT_INTERVALS.includes(normContext) ? normContext : 'OFF';
-    const parsedBaseline = Math.round(Number(raw.baselineBars) || DEFAULT_VOL_BASELINE_BARS);
-    const baselineBars = Math.min(MAX_VOL_BASELINE_BARS, Math.max(1, parsedBaseline));
+    const baselineBars = clampBarCount(raw.baselineBars, DEFAULT_VOL_BASELINE_BARS, MAX_VOL_BASELINE_BARS);
+    const hasExplicitContextBars = raw.contextBars !== undefined && raw.contextBars !== null && raw.contextBars !== '';
+    const contextBars = clampBarCount(hasExplicitContextBars ? raw.contextBars : baselineBars, baselineBars, MAX_VOL_BASELINE_BARS);
     const quantity = Math.max(0, Number(raw.quantity) || 0);
     const maxCount = Math.min(MAX_VOL_COUNT, Math.max(1, Math.round(Number(raw.maxCount) || 1)));
     const volumeMultiplier = Math.max(0.1, Number(raw.volumeMultiplier) || 2.5);
@@ -66,6 +98,7 @@ export function normalizeVolConfig(raw = {}) {
         interval,
         contextInterval,
         baselineBars,
+        contextBars,
         quantity,
         maxCount,
         volumeMultiplier,
@@ -186,7 +219,7 @@ export function evaluateVolumeCandleSignal({
     });
 
     if (executedCount >= cfg.maxCount) {
-        return { matched: false, reason: '최대 횟수 도달', metrics };
+        return { matched: false, reason: '최대 횟수 도달 (포지션 청산 시 0 초기화)', metrics };
     }
 
     const openTime = Number(candle?.openTime);
@@ -237,10 +270,10 @@ export function evaluateVolumeCandleSignal({
             return { matched: false, reason: `기준봉(${cfg.contextInterval}) 고저 로딩 중`, metrics };
         }
         if (cfg.direction === 'LONG' && close > targetLevel) {
-            return { matched: false, reason: `${cfg.contextInterval} ${cfg.baselineBars}봉 저점 위 (${close} > ${targetLevel})`, metrics };
+            return { matched: false, reason: `${cfg.contextInterval} ${cfg.contextBars}봉 저점 위 (${close} > ${targetLevel})`, metrics };
         }
         if (cfg.direction === 'SHORT' && close < targetLevel) {
-            return { matched: false, reason: `${cfg.contextInterval} ${cfg.baselineBars}봉 고점 아래 (${close} < ${targetLevel})`, metrics };
+            return { matched: false, reason: `${cfg.contextInterval} ${cfg.contextBars}봉 고점 아래 (${close} < ${targetLevel})`, metrics };
         }
     }
 

@@ -4,13 +4,16 @@ import assert from 'node:assert/strict';
 import { toSymbolRules } from '../src/core/filters.js';
 import {
     VOL_PREFIX,
+    buildMirroredOppositeConfig,
     buildVolOrderParams,
     computeBaselineAvgVolume,
     computeContextExtremum,
     computeMinGapTargetPrice,
     defaultSignalSymbolFor,
+    entryHistoryBarLimit,
     evaluateVolumeCandleSignal,
     isManagedVolOrder,
+    mirrorVolMoveMode,
     normalizeVolConfig,
     volClientOrderId,
     volJobKey,
@@ -275,10 +278,21 @@ test('공통 기준봉 수(N), 상위봉 고저 필터, 직전가 최소 갭, �
         cooldownMinutes: 5,
     });
     assert.equal(norm.baselineBars, 10);
+    assert.equal(norm.contextBars, 10);
     assert.equal(norm.contextInterval, '15m');
     assert.equal(norm.minGapVal, 0.5);
     assert.equal(norm.cooldownMinutes, 5);
-    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 999 }).baselineBars, 200);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 240 }).baselineBars, 240);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 240 }).contextBars, 240);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 999, contextBars: 999 }).baselineBars, 500);
+    assert.equal(normalizeVolConfig({ symbol: 'BTCUSDC', baselineBars: 999, contextBars: 999 }).contextBars, 500);
+
+    const splitCfg = normalizeVolConfig({ symbol: 'BTCUSDC', interval: '1m', baselineBars: 240, contextInterval: '15m', contextBars: 20 });
+    assert.equal(splitCfg.baselineBars, 240);
+    assert.equal(splitCfg.contextBars, 20);
+    assert.equal(entryHistoryBarLimit(splitCfg), 240);
+    assert.equal(entryHistoryBarLimit({ symbol: 'BTCUSDC', interval: '1m', baselineBars: 240, contextInterval: '1m', contextBars: 20 }), 240);
+    assert.equal(entryHistoryBarLimit({ symbol: 'BTCUSDC', interval: '1m', baselineBars: 20, contextInterval: '1m', contextBars: 120 }), 120);
 
     const bars = [
         [1000, '50500', '51000', '50000', '50200', '10'],
@@ -390,4 +404,61 @@ test('공통 기준봉 수(N), 상위봉 고저 필터, 직전가 최소 갭, �
         }).matched,
         true,
     );
+
+    const splitRejected = evaluateVolumeCandleSignal({
+        candle: spikeHigh,
+        avgVolume: 100,
+        sampleCount: 240,
+        contextExtremum: extremum,
+        config: { ...cfgLong, baselineBars: 240, contextBars: 20 },
+        now: 100_000,
+    });
+    assert.equal(splitRejected.matched, false);
+    assert.match(splitRejected.reason, /15m 20봉 저점 위/);
+});
+
+test('롱·숏 조건 동일화 시 양봉·음봉만 대칭 반전하고 무관 및 나머지 조건은 그대로 복제한다', () => {
+    assert.equal(mirrorVolMoveMode('DROP'), 'RISE');
+    assert.equal(mirrorVolMoveMode('RISE'), 'DROP');
+    assert.equal(mirrorVolMoveMode('ANY'), 'ANY');
+
+    const longCfg = {
+        symbol: 'BTCUSDC',
+        signalSymbol: 'BTCUSDT',
+        direction: 'LONG',
+        interval: '5m',
+        contextInterval: '15m',
+        baselineBars: 120,
+        contextBars: 20,
+        quantity: 0.03,
+        maxCount: 8,
+        volumeMultiplier: 3.2,
+        moveMode: 'DROP',
+        moveUnit: 'USD',
+        moveThreshold: 150,
+        lossOnly: true,
+        minGapVal: 0.5,
+        minGapUnit: 'PCT',
+        cooldownMinutes: 3,
+    };
+    const mirroredShort = buildMirroredOppositeConfig(longCfg);
+    assert.equal(mirroredShort.direction, 'SHORT');
+    assert.equal(mirroredShort.moveMode, 'RISE');
+    assert.equal(mirroredShort.signalSymbol, 'BTCUSDT');
+    assert.equal(mirroredShort.interval, '5m');
+    assert.equal(mirroredShort.contextInterval, '15m');
+    assert.equal(mirroredShort.baselineBars, 120);
+    assert.equal(mirroredShort.contextBars, 20);
+    assert.equal(mirroredShort.quantity, 0.03);
+    assert.equal(mirroredShort.maxCount, 8);
+    assert.equal(mirroredShort.volumeMultiplier, 3.2);
+    assert.equal(mirroredShort.moveUnit, 'USD');
+    assert.equal(mirroredShort.moveThreshold, 150);
+    assert.equal(mirroredShort.lossOnly, true);
+    assert.equal(mirroredShort.minGapVal, 0.5);
+    assert.equal(mirroredShort.cooldownMinutes, 3);
+
+    const anyBackToLong = buildMirroredOppositeConfig({ ...mirroredShort, moveMode: 'ANY' });
+    assert.equal(anyBackToLong.direction, 'LONG');
+    assert.equal(anyBackToLong.moveMode, 'ANY');
 });
