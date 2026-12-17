@@ -10,10 +10,7 @@ import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
-import * as autoDca from './auto-dca.js';
-import * as autoReentry from './auto-reentry.js';
 import * as autoVol from './auto-vol.js';
-import * as candleChase from './candle-chase.js';
 import * as positionGuard from './position-guard.js';
 
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
@@ -24,81 +21,14 @@ let autoSnapshotCache = { at: 0, cacheKey: '', value: null };
 let autoSnapshotPending = null;
 let autoSnapshotPendingKey = '';
 let snapshotGeneration = 0;
-const candlesCache = new Map();
-const candlesPending = new Map();
 const panelPorts = new Set();
-const portCandleWatch = new Map();
 const dirtyTimers = new Map();
-
-function setPortCandleWatch(port, symbol, interval) {
-    const cleanSymbol = typeof symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
-    const cleanInterval = ['1m', '5m', '15m'].includes(interval) ? interval : '1m';
-    const prev = portCandleWatch.get(port);
-    if (!cleanSymbol) {
-        if (!prev) return;
-        portCandleWatch.delete(port);
-        watchService.syncStreams().catch(() => {});
-        return;
-    }
-    if (prev && prev.symbol === cleanSymbol && prev.interval === cleanInterval) return;
-    portCandleWatch.set(port, { symbol: cleanSymbol, interval: cleanInterval });
-    watchService.syncStreams().catch(() => {});
-}
-
-watchService.registerStreamConsumer('candle-chart', {
-    marketStreams: () => {
-        const streams = new Set();
-        for (const watch of portCandleWatch.values()) {
-            if (watch?.symbol && watch?.interval) {
-                streams.add(`${watch.symbol.toLowerCase()}@kline_${watch.interval}`);
-            }
-        }
-        return [...streams];
-    },
-    onKline: (symbol, kline) => {
-        if (!kline?.x) return;
-        const sym = String(symbol || kline.s || '').toUpperCase();
-        const interval = String(kline.i || '');
-        const candle = {
-            openTime: Number(kline.t),
-            open: String(kline.o),
-            high: String(kline.h),
-            low: String(kline.l),
-            close: String(kline.c),
-            closeTime: Number(kline.T),
-        };
-        const key = `${sym}:${interval}`;
-        const cached = candlesCache.get(key);
-        if (cached?.value?.candles) {
-            const merged = [...cached.value.candles.filter((c) => c.openTime !== candle.openTime), candle]
-                .sort((a, b) => a.openTime - b.openTime)
-                .slice(-20);
-            candlesCache.set(key, {
-                at: Date.now(),
-                value: { ...cached.value, candles: merged, fetchedAt: Date.now() },
-            });
-        }
-        for (const [port, watch] of portCandleWatch.entries()) {
-            if (watch?.symbol === sym && watch?.interval === interval) {
-                try { port.postMessage({ kind: 'CANDLE_CLOSED', symbol: sym, interval, candle }); } catch {}
-            }
-        }
-    },
-});
 
 chrome.runtime.onConnect.addListener((port) => {
     if (port?.name !== 'chs-panel') return;
     panelPorts.add(port);
-    port.onMessage.addListener((msg) => {
-        if (msg?.kind === 'CANDLE_WATCH_SET') {
-            setPortCandleWatch(port, msg.symbol, msg.interval);
-        }
-    });
     port.onDisconnect.addListener(() => {
         panelPorts.delete(port);
-        if (portCandleWatch.delete(port)) {
-            watchService.syncStreams().catch(() => {});
-        }
     });
 });
 
@@ -123,30 +53,24 @@ const invalidateSnapshots = () => {
     schedulePanelNotify('AUTO_DIRTY');
 };
 
-const AUTO_STRATEGIES = [autoTp, autoSl, autoDca, autoReentry, autoVol, positionGuard];
+const AUTO_STRATEGIES = [autoTp, autoSl, autoVol, positionGuard];
 
 for (const strategy of AUTO_STRATEGIES) {
     strategy.setOnMutated((strategy === autoVol || strategy === positionGuard)
         ? () => {
             if (strategy === positionGuard) {
                 autoVol.clearGuardCooldowns();
-                autoDca.clearGuardCooldowns();
-                autoReentry.clearGuardCooldowns();
             }
             schedulePanelNotify('ACCUM_DIRTY');
             invalidateSnapshots();
         }
         : invalidateSnapshots);
 }
-candleChase.setOnMutated(() => {
-    schedulePanelNotify('CANDLE_CHASE_DIRTY');
-    invalidateSnapshots();
-});
 
 async function ensureAllReady() {
     await watchService.ensureReady();
     await Promise.all(AUTO_STRATEGIES.map((strategy) => strategy.ensureReady()));
-    candleChase.ensureReady();
+    await chrome.storage.local.remove(['autoDcaConfig', 'autoReentryConfig']).catch(() => {});
 }
 
 ensureAllReady()
@@ -196,18 +120,6 @@ async function handle(message, _sender) {
             return { kind: 'AUTO_SL_STATUS', status: await autoSl.setConfig(message) };
         case 'AUTO_SL_PLACE':
             return autoSl.executeStopLossNow(message);
-        case 'AUTO_DCA_CONFIG_SET':
-            return { kind: 'AUTO_DCA_STATUS', status: await autoDca.setConfig(message) };
-        case 'AUTO_REENTRY_CONFIG_SET':
-            return { kind: 'AUTO_REENTRY_STATUS', status: await autoReentry.setConfig(message) };
-        case 'CANDLES':
-            return candles(message.symbol, message.interval);
-        case 'CANDLE_ORDER_PLACE':
-            return candleChase.placeCandleOrder(message);
-        case 'CANDLE_CHASE_CANCEL':
-            return candleChase.cancelCandleChase(message.orderId);
-        case 'CANDLE_CHASE_STATUS':
-            return { kind: 'CANDLE_CHASE_STATUS', status: candleChase.status() };
         case 'GLOBAL_GUARD_SET': {
             const nextGuard = await positionGuard.setConfig(message);
             const positions = (await hasCredentials()) ? await displayPositions() : null;
@@ -375,7 +287,7 @@ async function buildAutoSnapshot(extraSymbols = []) {
             .filter((order) => {
                 if (pos.positionSide !== 'BOTH' && order.positionSide !== pos.positionSide) return false;
                 const cid = String(order.clientOrderId || '');
-                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-') || cid.startsWith('chs-re-') || cid.startsWith('chs-dca-');
+                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-');
             })
             .map((order) => ({
                 orderId: order.orderId,
@@ -409,8 +321,6 @@ async function buildAutoSnapshot(extraSymbols = []) {
     });
     autoTp.syncSnapshotPositions(enriched);
     autoSl.syncSnapshotPositions(enriched);
-    autoDca.syncSnapshotPositions(enriched);
-    autoReentry.syncSnapshotPositions(enriched);
     return {
         kind: 'AUTO_SNAPSHOT',
         positionMode: mode,
@@ -425,8 +335,6 @@ async function buildAutoSnapshot(extraSymbols = []) {
         }])),
         autoTpStatus: autoTp.status(),
         autoSlStatus: autoSl.status(),
-        autoDcaStatus: autoDca.status(),
-        autoReentryStatus: autoReentry.status(),
         guard: {
             ...positionGuard.getConfig(),
             exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
@@ -473,58 +381,6 @@ async function buildAccumSnapshot(message = {}) {
         },
         streams: watchService.streamStates(),
     };
-}
-
-async function candles(symbol, interval = '1m') {
-    if (typeof symbol !== 'string' || !/^[A-Z0-9]{4,20}$/.test(symbol)) {
-        return { kind: 'FAILED', message: '유효하지 않은 심볼입니다' };
-    }
-    const safeInterval = ['1m', '5m', '15m'].includes(interval) ? interval : '1m';
-    const key = `${symbol}:${safeInterval}`;
-    const hit = candlesCache.get(key);
-    if (hit && Date.now() - hit.at < SNAPSHOT_CACHE_TTL_MS) {
-        return { ...hit.value, chaseStatus: candleChase.status() };
-    }
-    if (candlesPending.has(key)) return candlesPending.get(key);
-
-    const pending = (async () => {
-        const [rawKlines, info] = await Promise.all([
-            api.recentKlines(symbol, safeInterval, 21),
-            api.symbolInfo(symbol).catch(() => null),
-        ]);
-        const tickSize = info?.filters?.find((f) => f.filterType === 'PRICE_FILTER')?.tickSize;
-        const stepSize = info?.filters?.find((f) => f.filterType === 'LOT_SIZE')?.stepSize;
-        const now = Date.now();
-        // 아직 마감되지 않은 현재 진행 봉은 제외하고 최근 마감 봉 20개만 돌려준다.
-        const items = (Array.isArray(rawKlines) ? rawKlines : [])
-            .map((row) => ({
-                openTime: Number(row[0]),
-                open: String(row[1]),
-                high: String(row[2]),
-                low: String(row[3]),
-                close: String(row[4]),
-                closeTime: Number(row[6]),
-            }))
-            .filter((item) => Number.isFinite(item.closeTime) && item.closeTime <= now)
-            .slice(-20);
-        const value = {
-            kind: 'CANDLES',
-            symbol,
-            interval: safeInterval,
-            candles: items,
-            priceDecimals: typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null,
-            stepDecimals: typeof stepSize === 'string' && /^\d+(\.\d+)?$/.test(stepSize) ? decimalsOf(stepSize) : null,
-            tickSize: tickSize ?? null,
-            stepSize: stepSize ?? null,
-            fetchedAt: now,
-        };
-        candlesCache.set(key, { at: Date.now(), value });
-        return { ...value, chaseStatus: candleChase.status() };
-    })().finally(() => {
-        candlesPending.delete(key);
-    });
-    candlesPending.set(key, pending);
-    return pending;
 }
 
 async function expectedPnl(orders) {

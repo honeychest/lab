@@ -25,18 +25,20 @@ import {
 } from '../core/chase.js';
 import { parseAccountUpdatePositions } from '../core/take-profit.js';
 import { createSerialQueue } from '../core/watch.js';
-import { alignEntryQuantity } from '../core/candle-order.js';
 import {
     DEFAULT_VOL_BASELINE_BARS,
     MAX_VOL_BASELINE_BARS,
     VALID_VOL_CONTEXT_INTERVALS,
+    alignEntryQuantity,
     buildMirroredOppositeConfig,
     buildVolOrderParams,
     computeBaselineAvgVolume,
     computeContextExtremum,
     computeMinGapTargetPrice,
+    computeVolStepQuantity,
+    computeVolStepTotals,
     entryHistoryBarLimit,
-    evaluateVolumeCandleSignal,
+    evaluateVolCandleTrigger,
     isManagedVolOrder,
     normalizeVolConfig,
     volClientOrderId,
@@ -111,7 +113,12 @@ const store = createPersistedStore(STORAGE_KEY, {
                 const sym = job.config.symbol || String(rawKey).split(':')[0];
                 const dir = job.config.direction || (String(rawKey).split(':')[1] === 'SHORT' ? 'SHORT' : 'LONG');
                 const jobKey = volJobKey(sym, dir);
-                if (jobKey) jobs.set(jobKey, job);
+                if (jobKey) {
+                    job.config = normalizeVolConfig({ ...job.config, symbol: sym, direction: dir });
+                    delete job.reboundState;
+                    delete job.reboundPending;
+                    jobs.set(jobKey, job);
+                }
             }
         }
 
@@ -165,6 +172,9 @@ function marketStreams() {
         }
         if (job.config.lossOnly || job.config.minGapVal > 0) {
             streams.add(`${job.config.symbol.toLowerCase()}@aggTrade`);
+        }
+        if (job.config.flashVal > 0) {
+            streams.add(`${signalSym}@aggTrade`);
         }
     }
     return [...streams];
@@ -221,6 +231,9 @@ function clearPositionStateForClose(symbol, posSide = 'BOTH', prevDir = null) {
         job.executedQty = 0;
         job.lastFillPrice = null;
         job.lastFillAt = null;
+        job.flashTriggeredOpenTime = null;
+        job.flashRefPrice = null;
+        job.signalRefPrice = null;
         computeJobEvaluation(job);
         if (prevCount > 0) {
             const msg = `${symbol} ${job.config.direction} 포지션 청산 → 횟수 0/${job.config.maxCount} 초기화`;
@@ -295,7 +308,7 @@ function positionForJob(job) {
     }) || null;
 }
 
-function computeJobEvaluation(job) {
+function computeJobEvaluation(job, { isClosed = false } = {}) {
     const volumeWindow = job.config.baselineBars || DEFAULT_VOL_BASELINE_BARS;
     const contextWindow = job.config.contextBars || volumeWindow;
     const openTime = job.liveCandle?.openTime ?? null;
@@ -324,7 +337,7 @@ function computeJobEvaluation(job) {
 
     const pos = (job.config.lossOnly || job.config.minGapVal > 0) ? positionForJob(job) : null;
     const orderPrice = orderPrices.get(job.config.symbol) ?? null;
-    const result = evaluateVolumeCandleSignal({
+    const result = evaluateVolCandleTrigger({
         candle: job.liveCandle,
         avgVolume,
         sampleCount,
@@ -334,8 +347,11 @@ function computeJobEvaluation(job) {
         orderPrice,
         executedCount: job.executedCount,
         triggeredOpenTime: job.triggeredOpenTime,
+        signalRefPrice: job.signalRefPrice ?? null,
+        flashTriggeredOpenTime: job.flashTriggeredOpenTime ?? null,
+        flashRefPrice: job.flashRefPrice ?? null,
         lastFillPrice: job.lastFillPrice ?? null,
-        lastFillAt: job.lastFillAt ?? null,
+        isClosed,
     });
     const gapTarget = computeMinGapTargetPrice({
         direction: job.config.direction,
@@ -346,17 +362,24 @@ function computeJobEvaluation(job) {
     job.baseline = { avgVolume, sampleCount };
     job.lastEval = {
         matched: result.matched,
+        kind: result.kind || null,
+        waitClose: Boolean(result.waitClose),
         reason: result.reason,
         metrics: result.metrics,
         gapTarget,
+        flashRefPrice: job.flashTriggeredOpenTime === openTime ? (job.flashRefPrice ?? null) : null,
         at: Date.now(),
     };
     return result;
 }
 
-async function placeVolEntryOrder(jobKey, triggerOpenTime) {
+async function placeVolEntryOrder(jobKey, triggerOpenTime, triggerKind = 'SIGNAL') {
+    const isFlash = triggerKind === 'FLASH';
     const job = jobs.get(jobKey);
-    if (!job || job.activeOrder || job.triggeredOpenTime === triggerOpenTime) return;
+    const alreadySlotDone = isFlash
+        ? job?.flashTriggeredOpenTime === triggerOpenTime
+        : job?.triggeredOpenTime === triggerOpenTime;
+    if (!job || job.activeOrder || alreadySlotDone) return;
     if (job.executedCount >= job.config.maxCount) return;
     const guardUntil = guardBlockedUntil.get(jobKey) || 0;
     if (guardUntil > Date.now()) return;
@@ -368,7 +391,10 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
 
     await exec.operationLock.run('vol-place', async () => {
         const latestJob = jobs.get(jobKey);
-        if (!latestJob || latestJob.activeOrder || latestJob.triggeredOpenTime === triggerOpenTime) return;
+        const slotDone = isFlash
+            ? latestJob?.flashTriggeredOpenTime === triggerOpenTime
+            : latestJob?.triggeredOpenTime === triggerOpenTime;
+        if (!latestJob || latestJob.activeOrder || slotDone) return;
         if (latestJob.executedCount >= latestJob.config.maxCount) return;
         if ((guardBlockedUntil.get(jobKey) || 0) > Date.now()) return;
 
@@ -386,12 +412,25 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
                 freshPositions = list;
                 syncSymbolPositionsFromRisk(symbol, list);
             }
-            const recheck = computeJobEvaluation(latestJob);
+            const recheck = computeJobEvaluation(latestJob, { isClosed: Boolean(latestJob.liveCandle?.isClosed) });
             if (!recheck.matched) {
                 notifyUi({ force: true });
                 return;
             }
         }
+
+        const qtyStep = computeVolStepQuantity({
+            baseQty: latestJob.config.quantity,
+            executedCount: latestJob.executedCount,
+            stepPct: latestJob.config.stepPct,
+            rules: latestJob.rules,
+        });
+        if (!qtyStep.ok) {
+            setJobStatus(symbol, `${symbol} ${latestJob.config.direction} 거래량 발주 실패: ${qtyStep.reason}`, latestJob);
+            notifyUi({ force: true });
+            return;
+        }
+        const entryQty = qtyStep.quantity;
 
         if (guardEnabled) {
             const refOrderPrice = orderPrices.get(symbol) || latestJob.liveCandle?.close || 0;
@@ -399,7 +438,7 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
                 positions: freshPositions,
                 orderSymbol: symbol,
                 orderDirection: latestJob.config.direction,
-                orderQty: latestJob.alignedQty,
+                orderQty: entryQty,
                 orderPrice: refOrderPrice,
             });
             if (!guardCheck.allowed) {
@@ -431,7 +470,7 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
                     symbol,
                     positionSide: latestJob.positionSide,
                     direction: latestJob.config.direction,
-                    quantity: latestJob.alignedQty,
+                    quantity: entryQty,
                     price: priced.price,
                     rules: latestJob.rules,
                     clientOrderId: volClientOrderId(++orderSeq),
@@ -448,16 +487,31 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
 
         if (!placed.ok) {
             setJobStatus(symbol, `${symbol} ${latestJob.config.direction} 거래량 발주 실패: ${placed.reason}`, latestJob);
-            latestJob.triggeredOpenTime = triggerOpenTime;
+            if (isFlash) latestJob.flashTriggeredOpenTime = triggerOpenTime;
+            else latestJob.triggeredOpenTime = triggerOpenTime;
             await persistState();
             notifyUi({ force: true });
             return;
         }
 
-        latestJob.triggeredOpenTime = triggerOpenTime;
+        const signalPriceAtTrigger = Number(latestJob.liveCandle?.close) > 0 ? Number(latestJob.liveCandle.close) : null;
+        const orderPriceAtTrigger = Number(placed.order.price || placed.price) > 0 ? Number(placed.order.price || placed.price) : null;
+        if (isFlash) {
+            latestJob.flashTriggeredOpenTime = triggerOpenTime;
+            latestJob.flashRefPrice = (latestJob.config.signalSymbol === symbol && orderPriceAtTrigger)
+                ? orderPriceAtTrigger
+                : signalPriceAtTrigger;
+        } else {
+            latestJob.triggeredOpenTime = triggerOpenTime;
+            latestJob.signalRefPrice = (latestJob.config.signalSymbol === symbol && orderPriceAtTrigger)
+                ? orderPriceAtTrigger
+                : signalPriceAtTrigger;
+        }
         latestJob.activeOrder = {
             orderId: String(placed.order.orderId),
             clientOrderId: placed.order.clientOrderId || '',
+            triggerKind,
+            openTime: triggerOpenTime,
             symbol,
             side: placed.orderSide,
             positionSide: latestJob.positionSide,
@@ -475,9 +529,12 @@ async function placeVolEntryOrder(jobKey, triggerOpenTime) {
         const signalTag = latestJob.config.signalSymbol && latestJob.config.signalSymbol !== symbol
             ? `[${latestJob.config.signalSymbol}→${symbol} ${latestJob.config.direction}] `
             : `${symbol} ${latestJob.config.direction} `;
+        const triggerBadge = isFlash
+            ? `피뢰침 급변(${Math.abs(latestJob.lastEval?.metrics?.pct || 0).toFixed(2)}%)`
+            : `거래량 급증(${latestJob.lastEval?.metrics?.volumeRatio?.toFixed(1) || '?'}x)`;
         setJobStatus(
             symbol,
-            `${signalTag}거래량 급증(${latestJob.lastEval?.metrics?.volumeRatio?.toFixed(1) || '?'}x) → ${latestJob.executedCount + 1}/${latestJob.config.maxCount}회 Chase 시작 @ ${latestJob.activeOrder.price}`,
+            `${signalTag}${triggerBadge} → ${latestJob.executedCount + 1}/${latestJob.config.maxCount}회 Chase 시작 @ ${latestJob.activeOrder.price}`,
             latestJob,
         );
         await persistState();
@@ -523,7 +580,15 @@ async function settleTerminalVolOrder(jobKey, { orderId, status, executedQty, av
         job.executedQty = Number((Number(job.executedQty || 0) + added).toFixed(12));
         api.clearAccountCache();
         const fillNum = Number(avgPrice) > 0 ? Number(avgPrice) : Number(price ?? active?.price ?? 0);
-        if (fillNum > 0) job.lastFillPrice = fillNum;
+        if (fillNum > 0) {
+            job.lastFillPrice = fillNum;
+            if (active?.triggerKind === 'FLASH' && active?.openTime === job.flashTriggeredOpenTime && job.config.signalSymbol === symbol) {
+                job.flashRefPrice = fillNum;
+            }
+            if (active?.triggerKind !== 'FLASH' && active?.openTime === job.triggeredOpenTime && job.config.signalSymbol === symbol) {
+                job.signalRefPrice = fillNum;
+            }
+        }
         job.lastFillAt = Date.now();
         const fillPrice = fillNum > 0 ? String(fillNum) : '-';
 
@@ -552,6 +617,9 @@ async function settleTerminalVolOrder(jobKey, { orderId, status, executedQty, av
     }
 
     if (!wasSelfCanceled) {
+        if (active?.triggerKind === 'FLASH' && active?.openTime === job.flashTriggeredOpenTime) {
+            job.flashRefPrice = null;
+        }
         setJobStatus(symbol, `${symbol} ${job.config.direction} 직전 주문 종료 (${status || 'ENDED'}) → 감시 유지`, job);
     }
     await persistState();
@@ -628,6 +696,10 @@ async function handleKline(symbol, kline) {
 
         let prevOpenTime = job.liveCandle?.openTime;
         if (isEntryInterval) {
+            if (prevOpenTime !== openTime) {
+                job.flashRefPrice = null;
+                job.signalRefPrice = null;
+            }
             job.liveCandle = {
                 openTime,
                 open: Number(kline.o),
@@ -651,9 +723,13 @@ async function handleKline(symbol, kline) {
             }
         }
 
-        const result = computeJobEvaluation(job);
+        const result = computeJobEvaluation(job, { isClosed: Boolean(isEntryInterval && kline.x) });
         const evalOpenTime = job.liveCandle?.openTime;
-        const shouldFire = Boolean(job.liveCandle) && !job.activeOrder && result.matched && job.triggeredOpenTime !== evalOpenTime;
+        const triggerKind = result.kind || 'SIGNAL';
+        const slotOpen = triggerKind === 'FLASH'
+            ? job.flashTriggeredOpenTime !== evalOpenTime
+            : job.triggeredOpenTime !== evalOpenTime;
+        const shouldFire = Boolean(job.liveCandle) && !job.activeOrder && result.matched && slotOpen;
 
         if (job.activeOrder) {
             const lastCheckAt = Math.max(job.activeOrder.placedAt || 0, orderReconcileAt.get(jobKey) || 0);
@@ -672,7 +748,7 @@ async function handleKline(symbol, kline) {
         notifyUi({ force: (isEntryInterval && prevOpenTime !== openTime) || shouldFire || Boolean(kline.x) });
 
         if (shouldFire && evalOpenTime) {
-            await placeVolEntryOrder(jobKey, evalOpenTime);
+            await placeVolEntryOrder(jobKey, evalOpenTime, triggerKind);
         }
     }
 }
@@ -722,11 +798,25 @@ function handlePrice(symbol, prices) {
     if (!cleanSymbol || !(lastPrice > 0)) return;
     orderPrices.set(cleanSymbol, lastPrice);
     for (const [jobKey, job] of [...jobs.entries()]) {
-        if (job.config.symbol !== cleanSymbol || !(job.config.lossOnly || job.config.minGapVal > 0) || !job.liveCandle) continue;
-        const result = computeJobEvaluation(job);
-        const shouldFire = !job.activeOrder && result.matched && job.triggeredOpenTime !== job.liveCandle.openTime;
+        if (!job.liveCandle) continue;
+        const signalSym = job.config.signalSymbol || job.config.symbol;
+        const matchesOrderSym = job.config.symbol === cleanSymbol && (job.config.lossOnly || job.config.minGapVal > 0);
+        const matchesFlashSym = signalSym === cleanSymbol && (job.config.flashVal || 0) > 0;
+        if (!matchesOrderSym && !matchesFlashSym) continue;
+        if (matchesFlashSym) {
+            job.liveCandle.close = lastPrice;
+            if (lastPrice > job.liveCandle.high) job.liveCandle.high = lastPrice;
+            if (lastPrice < job.liveCandle.low) job.liveCandle.low = lastPrice;
+            job.liveCandle.updatedAt = Date.now();
+        }
+        const result = computeJobEvaluation(job, { isClosed: false });
+        const triggerKind = result.kind || 'SIGNAL';
+        const slotOpen = triggerKind === 'FLASH'
+            ? job.flashTriggeredOpenTime !== job.liveCandle.openTime
+            : job.triggeredOpenTime !== job.liveCandle.openTime;
+        const shouldFire = !job.activeOrder && result.matched && slotOpen;
         if (shouldFire) {
-            void enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime));
+            void enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime, triggerKind));
         }
     }
 }
@@ -922,7 +1012,8 @@ export async function start(rawConfig = {}, { mirrorOpposite = false } = {}) {
     }
     savedConfigs[jobKey] = cfg;
     if (mirrorOpposite && otherDirKey) {
-        savedConfigs[otherDirKey] = buildMirroredOppositeConfig(cfg);
+        const prevOppCfg = jobs.get(otherDirKey)?.config || savedConfigs[otherDirKey] || null;
+        savedConfigs[otherDirKey] = buildMirroredOppositeConfig(cfg, prevOppCfg);
     }
     await persistState();
     const rules = toSymbolRules(info);
@@ -940,6 +1031,9 @@ export async function start(rawConfig = {}, { mirrorOpposite = false } = {}) {
         executedCount: 0,
         executedQty: 0,
         triggeredOpenTime: null,
+        signalRefPrice: null,
+        flashTriggeredOpenTime: null,
+        flashRefPrice: null,
         lastFillPrice: null,
         lastFillAt: null,
         activeOrder: null,
@@ -969,11 +1063,12 @@ export async function start(rawConfig = {}, { mirrorOpposite = false } = {}) {
     notifyUi({ force: true });
 
     if (initialEval.matched && job.liveCandle?.openTime) {
-        enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime));
+        enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime, initialEval.kind || 'SIGNAL'));
     }
     if (mirrorOpposite && otherDirKey && jobs.has(otherDirKey)) {
         void enqueue(async () => {
-            const opp = await applyConfigToSingleKey(buildMirroredOppositeConfig(cfg));
+            const prevOppCfg = jobs.get(otherDirKey)?.config || savedConfigs[otherDirKey] || null;
+            const opp = await applyConfigToSingleKey(buildMirroredOppositeConfig(cfg, prevOppCfg));
             if (opp?.ok) {
                 await persistState();
                 if (opp.streamDirty) await watchService.syncStreams();
@@ -994,7 +1089,7 @@ async function applyConfigToSingleKey(cfg) {
     const job = jobs.get(jobKey);
     if (!job) {
         savedConfigs[jobKey] = cfg;
-        return { ok: true, streamDirty: false, fireOpenTime: null };
+        return { ok: true, streamDirty: false, fireTrigger: null };
     }
 
     const qtyCheck = alignEntryQuantity({ quantity: cfg.quantity, rules: job.rules });
@@ -1019,6 +1114,8 @@ async function applyConfigToSingleKey(cfg) {
     const needMoreEntryBars = entryBarLimit > prevEntryBarLimit && entryBarLimit > (job.closedBars?.length || 0);
     const prevNeedsPos = Boolean(job.config.lossOnly) || (job.config.minGapVal > 0);
     const nextNeedsPos = Boolean(cfg.lossOnly) || (cfg.minGapVal > 0);
+    const prevNeedsFlash = (job.config.flashVal || 0) > 0;
+    const nextNeedsFlash = (cfg.flashVal || 0) > 0;
     let nextClosedBars = job.closedBars;
     let nextLiveCandle = job.liveCandle;
     let nextTriggeredOpenTime = job.triggeredOpenTime;
@@ -1090,19 +1187,25 @@ async function applyConfigToSingleKey(cfg) {
     job.contextClosedBars = nextCtxBars;
     job.contextLiveOpenTime = nextCtxLiveOpenTime;
 
-    const evalResult = computeJobEvaluation(job);
-    const streamDirty = signalChanged || prevCtxInterval !== nextCtxInterval || prevNeedsPos !== nextNeedsPos;
+    const evalResult = computeJobEvaluation(job, { isClosed: Boolean(job.liveCandle?.isClosed) });
+    const streamDirty = signalChanged || prevCtxInterval !== nextCtxInterval || prevNeedsPos !== nextNeedsPos || prevNeedsFlash !== nextNeedsFlash;
     if (!job.activeOrder && job.executedCount >= job.config.maxCount) {
         setJobStatus(symbol, `${symbol} ${cfg.direction} 최대 ${job.executedCount}/${job.config.maxCount}회 도달 (총 ${job.executedQty} · 청산 시 0 초기화)`, job);
-        return { ok: true, streamDirty, fireOpenTime: null };
+        return { ok: true, streamDirty, fireTrigger: null };
     }
 
     const unitText = cfg.moveUnit === 'USD' ? '$' : '%';
-    setJobStatus(symbol, `${symbol} ${cfg.direction} 감시 설정 변경 (${cfg.signalSymbol} ${cfg.interval} · ${cfg.baselineBars}봉 · ${cfg.volumeMultiplier}x · ${cfg.moveThreshold}${unitText} · 최대 ${cfg.maxCount}회)`, job);
+    const flashUnitText = cfg.flashUnit === 'USD' ? '$' : '%';
+    const flashTag = cfg.flashVal > 0 ? ` · 피뢰침 ${cfg.flashVal}${flashUnitText}` : '';
+    const stepTag = cfg.stepPct > 0 ? ` (+${cfg.stepPct}%/회)` : '';
+    const timingTag = cfg.closeOnly ? '봉마감' : '즉시';
+    setJobStatus(symbol, `${symbol} ${cfg.direction} 감시 설정 변경 (${cfg.signalSymbol} ${cfg.interval} · ${cfg.baselineBars}봉 · ${cfg.volumeMultiplier}x · ${cfg.moveThreshold}${unitText}${flashTag} · ${timingTag} · ${cfg.quantity}${stepTag} × ${cfg.maxCount}회)`, job);
     return {
         ok: true,
         streamDirty,
-        fireOpenTime: (!job.activeOrder && evalResult.matched && job.liveCandle?.openTime) ? job.liveCandle.openTime : null,
+        fireTrigger: (!job.activeOrder && evalResult.matched && job.liveCandle?.openTime)
+            ? { openTime: job.liveCandle.openTime, kind: evalResult.kind || 'SIGNAL' }
+            : null,
     };
 }
 
@@ -1124,14 +1227,18 @@ export async function updateConfig(rawConfig = {}, { mirrorOpposite = false } = 
         }
         let streamDirty = primary.streamDirty;
         const fireList = [];
-        if (primary.fireOpenTime) fireList.push([volJobKey(symbol, cfg.direction), primary.fireOpenTime]);
+        if (primary.fireTrigger) fireList.push([volJobKey(symbol, cfg.direction), primary.fireTrigger]);
 
         if (mirrorOpposite) {
-            const oppCfg = buildMirroredOppositeConfig(cfg);
+            const otherDirKey = volJobKey(symbol, cfg.direction === 'SHORT' ? 'LONG' : 'SHORT');
+            const prevOppCfg = otherDirKey
+                ? (jobs.get(otherDirKey)?.config || savedConfigs[otherDirKey] || null)
+                : null;
+            const oppCfg = buildMirroredOppositeConfig(cfg, prevOppCfg);
             const opp = await applyConfigToSingleKey(oppCfg);
             if (opp.ok) {
                 if (opp.streamDirty) streamDirty = true;
-                if (opp.fireOpenTime) fireList.push([volJobKey(symbol, oppCfg.direction), opp.fireOpenTime]);
+                if (opp.fireTrigger) fireList.push([volJobKey(symbol, oppCfg.direction), opp.fireTrigger]);
             }
         }
 
@@ -1141,8 +1248,8 @@ export async function updateConfig(rawConfig = {}, { mirrorOpposite = false } = 
         }
         notifyUi({ force: true });
 
-        for (const [key, openTime] of fireList) {
-            void enqueue(() => placeVolEntryOrder(key, openTime));
+        for (const [key, trig] of fireList) {
+            void enqueue(() => placeVolEntryOrder(key, trig.openTime, trig.kind));
         }
         return { kind: 'VOL_CONFIG_UPDATED', status: status(symbol) };
     });
@@ -1198,26 +1305,39 @@ export async function stop(symbolOrInput, directionInput = null) {
 
 export function status(symbolInput = null) {
     const symbol = normalizeSymbol(symbolInput);
-    const activeJobs = [...jobs.entries()].map(([jobKey, job]) => ({
-        key: jobKey,
-        symbol: job.config.symbol,
-        direction: job.config.direction,
-        config: { ...job.config },
-        alignedQty: job.alignedQty,
-        executedCount: job.executedCount,
-        executedQty: job.executedQty,
-        triggeredOpenTime: job.triggeredOpenTime,
-        lastFillPrice: job.lastFillPrice ?? null,
-        lastFillAt: job.lastFillAt ?? null,
-        activeOrder: job.activeOrder ? { ...job.activeOrder } : null,
-        baseline: job.baseline ? { ...job.baseline } : { avgVolume: 0, sampleCount: 0 },
-        context: job.context ? { ...job.context } : null,
-        liveCandle: job.liveCandle ? { ...job.liveCandle } : null,
-        lastEval: job.lastEval ? { ...job.lastEval } : null,
-        lastStatusMessage: job.lastStatusMessage || null,
-        lastStatusAt: job.lastStatusAt || null,
-        startedAt: job.startedAt,
-    }));
+    const activeJobs = [...jobs.entries()].map(([jobKey, job]) => {
+        const stepPlan = computeVolStepTotals({
+            baseQty: job.config.quantity,
+            maxCount: job.config.maxCount,
+            executedCount: job.executedCount,
+            stepPct: job.config.stepPct ?? 0,
+            rules: job.rules,
+        });
+        return {
+            key: jobKey,
+            symbol: job.config.symbol,
+            direction: job.config.direction,
+            config: { ...job.config },
+            alignedQty: job.alignedQty,
+            nextQty: stepPlan.nextQty > 0 ? String(stepPlan.nextQty) : job.alignedQty,
+            stepPlan,
+            executedCount: job.executedCount,
+            executedQty: job.executedQty,
+            triggeredOpenTime: job.triggeredOpenTime,
+            flashTriggeredOpenTime: job.flashTriggeredOpenTime ?? null,
+            flashRefPrice: job.flashRefPrice ?? null,
+            lastFillPrice: job.lastFillPrice ?? null,
+            lastFillAt: job.lastFillAt ?? null,
+            activeOrder: job.activeOrder ? { ...job.activeOrder } : null,
+            baseline: job.baseline ? { ...job.baseline } : { avgVolume: 0, sampleCount: 0 },
+            context: job.context ? { ...job.context } : null,
+            liveCandle: job.liveCandle ? { ...job.liveCandle } : null,
+            lastEval: job.lastEval ? { ...job.lastEval } : null,
+            lastStatusMessage: job.lastStatusMessage || null,
+            lastStatusAt: job.lastStatusAt || null,
+            startedAt: job.startedAt,
+        };
+    });
     const currentJobs = {
         LONG: symbol ? (activeJobs.find((j) => j.symbol === symbol && j.direction === 'LONG') || null) : null,
         SHORT: symbol ? (activeJobs.find((j) => j.symbol === symbol && j.direction === 'SHORT') || null) : null,

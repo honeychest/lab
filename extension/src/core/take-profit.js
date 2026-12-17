@@ -21,20 +21,6 @@ export const DEFAULT_AUTO_RULE = Object.freeze({
     slPct: '10',
     slBasis: 'MARK',
     slCooldown: '10',
-    dcaEnabled: false,
-    dcaGap: '400',
-    dcaGapUnit: 'USD',
-    dcaQtyPct: '100',
-    dcaOffset: '100',
-    dcaUnit: 'USD',
-    dcaBasis: 'LAST',
-    dcaMaxCount: '4',
-    reentryEnabled: false,
-    reentryOffset: '100',
-    reentryUnit: 'USD',
-    reentryBasis: 'LAST',
-    reentryMaxCount: '3',
-    reentryOnlyBetter: true,
 });
 
 export const AUTO_VALUE_KEYS = Object.freeze([
@@ -45,39 +31,21 @@ export const AUTO_VALUE_KEYS = Object.freeze([
     'slPct',
     'slBasis',
     'slCooldown',
-    'dcaGap',
-    'dcaGapUnit',
-    'dcaQtyPct',
-    'dcaOffset',
-    'dcaUnit',
-    'dcaBasis',
-    'dcaMaxCount',
-    'reentryOffset',
-    'reentryUnit',
-    'reentryBasis',
-    'reentryMaxCount',
-    'reentryOnlyBetter',
 ]);
 
 export const SHARED_AUTO_KEYS = Object.freeze([
     'autoTp',
     'tpExceededChase',
     'slEnabled',
-    'reentryEnabled',
     'slLoss',
     'slPct',
     'slBasis',
     'slCooldown',
-    'reentryBasis',
-    'reentryMaxCount',
-    'reentryOnlyBetter',
 ]);
 
 export const GROUP_UNIT_KEYS = Object.freeze([
     'tpDelta',
     'tpUnit',
-    'reentryOffset',
-    'reentryUnit',
 ]);
 
 export function autoGroupForSymbol(symbol) {
@@ -91,12 +59,6 @@ export function defaultAutoRuleFor(symbol) {
         ...DEFAULT_AUTO_RULE,
         tpDelta: '1',
         tpUnit: 'PCT',
-        dcaGap: '1',
-        dcaGapUnit: 'PCT',
-        dcaOffset: '0.3',
-        dcaUnit: 'PCT',
-        reentryOffset: '0.3',
-        reentryUnit: 'PCT',
     };
 }
 
@@ -111,12 +73,6 @@ export function autoRuleSchema() {
         ALT_DEFAULT_OVERRIDES: {
             tpDelta: '1',
             tpUnit: 'PCT',
-            dcaGap: '1',
-            dcaGapUnit: 'PCT',
-            dcaOffset: '0.3',
-            dcaUnit: 'PCT',
-            reentryOffset: '0.3',
-            reentryUnit: 'PCT',
         },
     };
 }

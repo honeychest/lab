@@ -1,5 +1,4 @@
 import * as api from './binance.js';
-import * as autoDca from './auto-dca.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
@@ -304,16 +303,6 @@ async function settleTerminalSlOrder({
         lastStatus = { at: Date.now(), message: `${symbol} 손절 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})` };
         api.clearAccountCache();
         onMutatedCallback?.();
-        if (Number(rule.slPct) < 100 && cleanId && Number(effectiveQty || 0) > 0 && Number(fillPrice) > 0) {
-            await autoReentry.recordStopLossFill({
-                symbol,
-                positionSide,
-                direction: posDirection,
-                orderId: cleanId,
-                executedQty: effectiveQty,
-                fillPrice,
-            });
-        }
         await watchService.syncStreams();
         if (rule.slEnabled) {
             scheduleCooldownRecheck(key, rule.slCooldown);
@@ -321,16 +310,6 @@ async function settleTerminalSlOrder({
         return true;
     }
 
-    if ((status === 'CANCELED' || status === 'EXPIRED') && Number(effectiveQty || 0) > 0 && Number(rule.slPct) < 100 && cleanId && Number(fillPrice) > 0) {
-        await autoReentry.recordStopLossFill({
-            symbol,
-            positionSide,
-            direction: posDirection,
-            orderId: cleanId,
-            executedQty: effectiveQty,
-            fillPrice,
-        });
-    }
     lastStatus = { at: Date.now(), message: `${symbol} 손절 주문 종료(${status})` };
     onMutatedCallback?.();
     await watchService.syncStreams();
@@ -436,7 +415,6 @@ async function evaluateKey(key) {
             });
             if (!recheck.triggered) return null;
 
-            await autoDca.abortDcaForStopLoss(key);
             const placed = await runStopLossOrder({ position: freshPos, rule });
             if (placed?.kind === 'SL_PLACED') {
                 config.lastTrigger = {

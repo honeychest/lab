@@ -495,12 +495,8 @@ test('autoRuleSchema는 글로벌 키·공통 스키마·ALT 기본 오버라이
     assert.equal(schema.GLOBAL_ALT_RULE_KEY, GLOBAL_ALT_RULE_KEY);
     assert.equal(schema.DEFAULT_AUTO_RULE.tpDelta, '200');
     assert.equal(schema.DEFAULT_AUTO_RULE.tpExceededChase, false);
-    assert.equal(schema.DEFAULT_AUTO_RULE.dcaQtyPct, '100');
-    assert.equal(schema.DEFAULT_AUTO_RULE.dcaMaxCount, '4');
-    assert.equal(schema.DEFAULT_AUTO_RULE.dcaGap, '400');
-    assert.equal(schema.ALT_DEFAULT_OVERRIDES.dcaGap, '1');
     assert.equal(schema.SHARED_AUTO_KEYS.includes('tpExceededChase'), true);
-    assert.equal(schema.SHARED_AUTO_KEYS.includes('dcaEnabled'), false);
+    assert.equal(schema.SHARED_AUTO_KEYS.includes('slEnabled'), true);
     assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpUnit, 'PCT');
     assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpDelta, '1');
 });
