@@ -1,9 +1,14 @@
 import * as D from './decimal.js';
-import { checkLevel, checkSymbolTradable } from './filters.js';
-import { makerClosePrice } from './stop-loss.js';
-import { buildPrefixedOrderId, hasOrderPrefix, normalizeSymbol } from './chase.js';
+import { buildPrefixedOrderId, hasOrderPrefix, resolvePositionDirection } from './chase.js';
+import {
+    VOL_PREFIX,
+    alignEntryQuantity,
+    buildManagedLimitOrderParams,
+    directionJobKey,
+    resolveMakerQuotePrice,
+} from './order-strategy.js';
 
-export const VOL_PREFIX = 'chs-vol-';
+export { VOL_PREFIX, alignEntryQuantity };
 export const VALID_VOL_INTERVALS = ['1m', '5m', '15m'];
 export const VALID_VOL_CONTEXT_INTERVALS = ['OFF', '1m', '5m', '15m', '1h'];
 export const DEFAULT_VOL_BASELINE_BARS = 20;
@@ -37,10 +42,7 @@ export function isManagedVolOrder(order) {
 }
 
 export function volJobKey(symbol, direction) {
-    const clean = normalizeSymbol(symbol);
-    if (!clean) return null;
-    const dir = String(direction || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
-    return `${clean}:${dir}`;
+    return directionJobKey(symbol, direction);
 }
 
 export function mirrorVolMoveMode(moveMode) {
@@ -113,7 +115,7 @@ export function normalizeVolConfig(raw = {}) {
     const rawMoveMode = String(raw.moveMode || '').toUpperCase();
     const moveMode = rawMoveMode === 'ANY' || rawMoveMode === 'RISE' ? rawMoveMode : 'DROP';
     const moveUnit = String(raw.moveUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
-    const rawThreshold = raw.moveThreshold;
+    const rawThreshold = typeof raw.moveThreshold === 'string' ? raw.moveThreshold.trim() : raw.moveThreshold;
     const parsedThreshold = (rawThreshold === '' || rawThreshold === null || rawThreshold === undefined)
         ? 0.1
         : Number(rawThreshold);
@@ -122,7 +124,7 @@ export function normalizeVolConfig(raw = {}) {
     const parsedMinGap = Number(raw.minGapVal);
     const minGapVal = Number.isFinite(parsedMinGap) ? Math.max(0, parsedMinGap) : 0;
     const minGapUnit = String(raw.minGapUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
-    const rawFlash = raw.flashVal;
+    const rawFlash = typeof raw.flashVal === 'string' ? raw.flashVal.trim() : raw.flashVal;
     const parsedFlash = (rawFlash === '' || rawFlash === null || rawFlash === undefined)
         ? DEFAULT_VOL_FLASH_PCT
         : Number(rawFlash);
@@ -237,11 +239,27 @@ export function computeCandleMetrics({ open, close, volume, avgVolume }) {
     return { diff, absUsd, pct, absPct, volumeRatio };
 }
 
+function readPositionInfo(position) {
+    const sizeAbs = Number(position?.sizeAbs ?? Math.abs(Number(position?.positionAmt || 0)));
+    const direction = resolvePositionDirection(position);
+    const entryPrice = Number(position?.entryPrice || 0);
+    return { sizeAbs, direction, entryPrice };
+}
+
+function computePositionPnlUsd(position, refPrice) {
+    const { sizeAbs, direction, entryPrice } = readPositionInfo(position);
+    if (!(sizeAbs > 0) || !direction || !(entryPrice > 0) || !(refPrice > 0)) return null;
+    const delta = direction === 'LONG' ? (refPrice - entryPrice) : (entryPrice - refPrice);
+    const pnl = delta * sizeAbs;
+    return Number.isFinite(pnl) ? pnl : null;
+}
+
 function checkEntryGuards({
     candle,
     contextExtremum = null,
     config,
     position = null,
+    oppositePosition = null,
     orderPrice = null,
     lastFillPrice = null,
 }) {
@@ -264,21 +282,32 @@ function checkEntryGuards({
     const parsedOrderPrice = Number(orderPrice);
     const refPrice = Number.isFinite(parsedOrderPrice) && parsedOrderPrice > 0 ? parsedOrderPrice : close;
 
-    if (cfg.lossOnly) {
-        const sizeAbs = Number(position?.sizeAbs ?? Math.abs(Number(position?.positionAmt || 0)));
-        const rawDir = position?.direction
-            || (Number(position?.positionAmt || 0) > 0 ? 'LONG' : (Number(position?.positionAmt || 0) < 0 ? 'SHORT' : null));
-        // 해당 방향 포지션이 없으면 첫 진입을 허용하고, 이미 보유 중일 때만 손실 여부를 검사한다.
-        if (sizeAbs > 0 && rawDir === cfg.direction) {
-            const entryPrice = Number(position?.entryPrice || 0);
-            if (!(entryPrice > 0)) {
-                return { ok: false, reason: '진입가 확인 대기 중' };
+    const own = readPositionInfo(position);
+    const hasOwnPosition = own.sizeAbs > 0 && own.direction === cfg.direction;
+
+    // 내 방향이 무포지션일 때 반대 방향 포지션이 손실 중이면 첫 진입을 보류한다 (기존 물타기는 유지).
+    if (!hasOwnPosition && oppositePosition) {
+        const oppDir = cfg.direction === 'LONG' ? 'SHORT' : 'LONG';
+        const opp = readPositionInfo(oppositePosition);
+        if (opp.sizeAbs > 0 && opp.direction === oppDir) {
+            const oppPnlUsd = computePositionPnlUsd(oppositePosition, refPrice);
+            if (oppPnlUsd !== null && oppPnlUsd < 0) {
+                return {
+                    ok: false,
+                    oppositeLossBlocked: true,
+                    reason: `반대(${oppDir}) 손실 중 (${oppPnlUsd.toFixed(1)}$) → 신규 보류`,
+                };
             }
-            const delta = cfg.direction === 'LONG' ? (refPrice - entryPrice) : (entryPrice - refPrice);
-            const pnlUsd = delta * sizeAbs;
-            if (!Number.isFinite(pnlUsd) || pnlUsd >= 0) {
-                return { ok: false, reason: `손실 상태 아님 (PnL ${Number.isFinite(pnlUsd) ? pnlUsd.toFixed(2) : '?'}$)` };
-            }
+        }
+    }
+
+    if (cfg.lossOnly && hasOwnPosition) {
+        if (!(own.entryPrice > 0)) {
+            return { ok: false, reason: '진입가 확인 대기 중' };
+        }
+        const pnlUsd = computePositionPnlUsd(position, refPrice);
+        if (pnlUsd === null || pnlUsd >= 0) {
+            return { ok: false, reason: `손실 상태 아님 (PnL ${pnlUsd !== null ? pnlUsd.toFixed(2) : '?'}$)` };
         }
     }
 
@@ -336,6 +365,7 @@ export function evaluateVolumeCandleSignal({
     contextExtremum = null,
     config,
     position = null,
+    oppositePosition = null,
     orderPrice = null,
     executedCount = 0,
     triggeredOpenTime = null,
@@ -385,6 +415,7 @@ export function evaluateVolumeCandleSignal({
         contextExtremum,
         config: cfg,
         position,
+        oppositePosition,
         orderPrice,
         lastFillPrice,
     });
@@ -406,6 +437,7 @@ export function evaluateVolCandleTrigger({
     contextExtremum = null,
     config,
     position = null,
+    oppositePosition = null,
     orderPrice = null,
     executedCount = 0,
     triggeredOpenTime = null,
@@ -423,6 +455,7 @@ export function evaluateVolCandleTrigger({
         contextExtremum,
         config: cfg,
         position,
+        oppositePosition,
         orderPrice,
         executedCount,
         triggeredOpenTime,
@@ -459,10 +492,13 @@ export function evaluateVolCandleTrigger({
             contextExtremum,
             config: cfg,
             position,
+            oppositePosition,
             orderPrice,
             lastFillPrice,
         });
-        if (!guard.ok) return null;
+        if (!guard.ok) {
+            return guard.oppositeLossBlocked ? { blockedReason: guard.reason } : null;
+        }
         const unitSign = cfg.flashUnit === 'USD' ? '$' : '%';
         return {
             matched: true,
@@ -475,9 +511,11 @@ export function evaluateVolCandleTrigger({
     };
 
     // 봉 진행 중(!isClosed)에는 피뢰침 급변 도달 시 즉시 1차 발동
+    let flashBlockedReason = null;
     if (!isClosed) {
         const flashHit = evaluateFlash();
-        if (flashHit) return flashHit;
+        if (flashHit?.matched) return flashHit;
+        if (flashHit?.blockedReason) flashBlockedReason = flashHit.blockedReason;
     }
 
     if (sig.matched) {
@@ -514,7 +552,8 @@ export function evaluateVolCandleTrigger({
     // 봉 마감 순간(isClosed) 일반 조건 미충족(예: 거래량 부족)이어도 피뢰침 기준은 달성됐으면 1회 발동
     if (isClosed) {
         const flashAtClose = evaluateFlash();
-        if (flashAtClose) return flashAtClose;
+        if (flashAtClose?.matched) return flashAtClose;
+        if (flashAtClose?.blockedReason) flashBlockedReason = flashAtClose.blockedReason;
     }
 
     if (flashTriggeredOpenTime === openTime && cfg.closeOnly && !isClosed) {
@@ -527,46 +566,21 @@ export function evaluateVolCandleTrigger({
         };
     }
 
-    return { matched: false, kind: null, waitClose: false, reason: sig.reason, metrics: sig.metrics };
+    return { matched: false, kind: null, waitClose: false, reason: flashBlockedReason || sig.reason, metrics: sig.metrics };
 }
 
 /**
  * 즉시 Maker 진입용 최우선 호가(LONG: bid - ticks, SHORT: ask + ticks)를 계산한다.
  */
 export function volEntryPrice({ direction, bidPrice, askPrice, rules, tickOffset = 0 }) {
-    if (!['LONG', 'SHORT'].includes(direction)) return { ok: false, reason: '방향이 올바르지 않습니다' };
-    return makerClosePrice({
-        direction: direction === 'LONG' ? 'SHORT' : 'LONG',
+    return resolveMakerQuotePrice({
+        intent: 'ENTRY',
+        direction,
         bidPrice,
         askPrice,
         rules,
         tickOffset,
     });
-}
-
-/** 입력 수량을 stepSize 배수로 내리고 minQty 이상인지 검증한다. */
-export function alignEntryQuantity({ quantity, rules }) {
-    if (!rules?.stepSize || !rules?.minQty) return { ok: false, reason: '심볼 수량 규칙이 없습니다' };
-    let qty;
-    let step;
-    let minQty;
-    try {
-        qty = D.fromString(String(quantity ?? '').trim());
-        step = D.fromString(rules.stepSize);
-        minQty = D.fromString(rules.minQty);
-    } catch {
-        return { ok: false, reason: '주문 수량을 읽을 수 없습니다' };
-    }
-    if (qty <= 0n || step <= 0n) return { ok: false, reason: '주문 수량은 0보다 커야 합니다' };
-
-    const aligned = D.floorToStep(qty, step);
-    if (aligned < minQty) {
-        return { ok: false, reason: `최소 주문 수량(${rules.minQty}) 미만입니다` };
-    }
-    return {
-        ok: true,
-        quantity: D.format(aligned, D.decimalsOf(rules.stepSize)),
-    };
 }
 
 /**
@@ -628,45 +642,19 @@ export function computeVolStepTotals({ baseQty, maxCount = 1, executedCount = 0,
 
 /** 거래량 분할 진입용 Post-Only(GTX) LIMIT 주문 파라미터를 생성·검증한다. */
 export function buildVolOrderParams({ symbol, positionSide = 'BOTH', direction, quantity, price, rules, clientOrderId = null }) {
-    if (!symbol || !['LONG', 'SHORT'].includes(direction)) {
-        return { ok: false, reason: '심볼 또는 방향이 올바르지 않습니다' };
-    }
-    if (!['BOTH', 'LONG', 'SHORT'].includes(positionSide)) {
-        return { ok: false, reason: `지원하지 않는 positionSide 입니다: ${positionSide}` };
-    }
-    const tradableReasons = checkSymbolTradable(rules);
-    if (tradableReasons.length) return { ok: false, reason: tradableReasons.join(' / ') };
-    if (rules.timeInForce?.length && !rules.timeInForce.includes('GTX')) {
-        return { ok: false, reason: '이 심볼은 Post-Only(GTX) 주문을 지원하지 않습니다' };
-    }
-
-    let notionalStr;
-    try {
-        notionalStr = D.trimDecimalText(D.mul(D.fromString(String(price)), D.fromString(String(quantity))), D.SCALE);
-    } catch {
-        return { ok: false, reason: '주문 가격·수량을 읽을 수 없습니다' };
-    }
-
-    const levelReason = checkLevel({ price: String(price), quantity: String(quantity), actualNotional: notionalStr }, rules);
-    if (levelReason) return { ok: false, reason: levelReason };
-
-    const orderSide = direction === 'LONG' ? 'BUY' : 'SELL';
-    const params = {
+    return buildManagedLimitOrderParams({
+        intent: 'ENTRY',
         symbol,
-        side: orderSide,
-        type: 'LIMIT',
+        positionSide,
+        direction,
+        quantity,
+        price,
+        rules,
         timeInForce: 'GTX',
-        quantity: String(quantity),
-        price: String(price),
-        newClientOrderId: clientOrderId || volClientOrderId(),
-    };
-    if (positionSide !== 'BOTH') {
-        params.positionSide = positionSide;
-    }
-
-    return {
-        ok: true,
-        orderSide,
-        params,
-    };
+        allowGtcFallback: false,
+        requireMinNotional: true,
+        reduceOnlyOnOneWay: false,
+        clientOrderId: clientOrderId || volClientOrderId(),
+        clientOrderPrefix: VOL_PREFIX,
+    });
 }

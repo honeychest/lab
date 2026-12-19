@@ -707,3 +707,81 @@ test('선형 회차 증량(+N%)은 체결 횟수에 따라 수량을 계산·정
     assert.equal(tiny.ok, true);
     assert.equal(tiny.quantity, '0.002');
 });
+
+test('내 방향 무포지션일 때 반대 방향 포지션이 손실 중이면 첫 진입을 보류하고, 수익 중이거나 이미 보유 중이면 허용한다', () => {
+    const cfgLong = {
+        symbol: 'ETHUSDC',
+        signalSymbol: 'ETHUSDT',
+        direction: 'LONG',
+        interval: '1m',
+        baselineBars: 20,
+        quantity: 0.1,
+        maxCount: 10,
+        volumeMultiplier: 2,
+        moveMode: 'DROP',
+        moveUnit: 'PCT',
+        moveThreshold: 0.1,
+        flashVal: 1,
+        flashUnit: 'PCT',
+        closeOnly: true,
+        lossOnly: false,
+    };
+    const candle = { openTime: 1000, open: 2000, close: 1990, volume: 300 };
+
+    // 1) LONG 무포지션 + SHORT 손실 중 (진입 1950, 현재 1990 -> SHORT PnL -40$) -> 보류
+    const oppLosingShort = { symbol: 'ETHUSDC', positionSide: 'SHORT', direction: 'SHORT', sizeAbs: '1', entryPrice: '1950' };
+    const blocked = evaluateVolCandleTrigger({
+        candle,
+        avgVolume: 100,
+        sampleCount: 20,
+        config: cfgLong,
+        position: null,
+        oppositePosition: oppLosingShort,
+        orderPrice: 1990,
+        isClosed: true,
+    });
+    assert.equal(blocked.matched, false);
+    assert.match(blocked.reason, /반대\(SHORT\) 손실 중/);
+
+    // 2) 피뢰침 급변(-1%)도 반대 SHORT 손실 중이면 보류 및 사유 표시
+    const flashBlocked = evaluateVolCandleTrigger({
+        candle: { openTime: 2000, open: 2000, close: 1975, volume: 50 },
+        avgVolume: 100,
+        sampleCount: 20,
+        config: cfgLong,
+        position: null,
+        oppositePosition: oppLosingShort,
+        orderPrice: 1975,
+        isClosed: false,
+    });
+    assert.equal(flashBlocked.matched, false);
+    assert.match(flashBlocked.reason, /반대\(SHORT\) 손실 중/);
+
+    // 3) SHORT가 수익 중(진입 2020, 현재 1990 -> SHORT PnL +30$)이면 LONG 첫 진입 허용
+    const oppWinningShort = { symbol: 'ETHUSDC', positionSide: 'SHORT', direction: 'SHORT', sizeAbs: '1', entryPrice: '2020' };
+    const allowedWin = evaluateVolCandleTrigger({
+        candle,
+        avgVolume: 100,
+        sampleCount: 20,
+        config: cfgLong,
+        position: null,
+        oppositePosition: oppWinningShort,
+        orderPrice: 1990,
+        isClosed: true,
+    });
+    assert.equal(allowedWin.matched, true);
+
+    // 4) 이미 LONG 보유 중이면(물타기) 반대 SHORT가 손실 중이어도 허용
+    const ownLong = { symbol: 'ETHUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.2', entryPrice: '2010' };
+    const allowedExisting = evaluateVolCandleTrigger({
+        candle,
+        avgVolume: 100,
+        sampleCount: 20,
+        config: cfgLong,
+        position: ownLong,
+        oppositePosition: oppLosingShort,
+        orderPrice: 1990,
+        isClosed: true,
+    });
+    assert.equal(allowedExisting.matched, true);
+});

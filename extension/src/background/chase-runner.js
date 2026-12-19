@@ -138,6 +138,7 @@ export async function executeChaseModify({
     }, modifyId);
     if (!preCheck.ok) return;
 
+    const trackedModifyIds = new Set([modifyId]);
     try {
         await exec.operationLock.run(lockName, async () => {
             const current = getCurrent();
@@ -182,13 +183,17 @@ export async function executeChaseModify({
                     return;
                 }
                 if (error?.kind === 'REJECTED') {
+                    const fallbackNow = Date.now();
+                    const fallbackModifyId = modifyIdGen.next(fallbackNow);
+                    trackedModifyIds.add(fallbackModifyId);
+                    current.expectedAmendments.push({ orderId: current.orderId, modifyId: fallbackModifyId, sentAt: fallbackNow });
                     const fallbackParams = {
                         symbol: current.symbol,
                         orderId: current.orderId,
                         side: current.side,
                         quantity: current.origQty,
                         price: String(bestSameSide),
-                        modifyId: modifyIdGen.next(Date.now()),
+                        modifyId: fallbackModifyId,
                     };
                     const response = await api.modifyOrder(fallbackParams).catch(() => null);
                     if (response && String(response.orderId) === String(current.orderId) && response.price) {
@@ -200,7 +205,7 @@ export async function executeChaseModify({
             } finally {
                 const latest = getCurrent();
                 if (latest && Array.isArray(latest.expectedAmendments)) {
-                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
+                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => !trackedModifyIds.has(item.modifyId));
                 }
             }
         });
@@ -208,7 +213,7 @@ export async function executeChaseModify({
         if (!(error instanceof MutexBusyError)) {
             const latest = getCurrent();
             if (latest && Array.isArray(latest.expectedAmendments)) {
-                latest.expectedAmendments = latest.expectedAmendments.filter((item) => item.modifyId !== modifyId);
+                latest.expectedAmendments = latest.expectedAmendments.filter((item) => !trackedModifyIds.has(item.modifyId));
             }
         }
     }
@@ -314,7 +319,9 @@ export function createKeyedChaseHelper({
     enqueue,
     chaseLockName,
     abortLockName,
+    settings = DEFAULT_CHASE_SETTINGS,
     syncStreams,
+    beforeChase = null,
     onChased,
     onTerminal,
     onMissing,
@@ -334,6 +341,7 @@ export function createKeyedChaseHelper({
             getCurrent: () => readActive(key),
             modifyIdGen,
             bestSameSide,
+            settings,
             onChased: (info) => onChased?.(key, info),
             onTerminal: (current, finalOrder) => onTerminal?.(key, current, finalOrder),
             onMissing: async (current) => {
@@ -346,24 +354,37 @@ export function createKeyedChaseHelper({
         });
     }
 
-    async function abortForKey(key, refPrice, reason) {
+    async function abortForKey(key, refPrice, reason, { useLock = true } = {}) {
+        const executeAbort = async () => {
+            const active = readActive(key);
+            if (!active) return;
+            const orderId = String(active.orderId);
+            selfCancelingOrderIds.add(orderId);
+            let finalOrder = null;
+            let cancelError = null;
+            try {
+                finalOrder = await api.cancelOrder(active.symbol, orderId);
+            } catch (error) {
+                cancelError = error;
+                selfCancelingOrderIds.delete(orderId);
+                finalOrder = await api.orderById(active.symbol, orderId).catch(() => null);
+            }
+            const orderConfirmedGone = !cancelError
+                || isTerminalOrderStatus(finalOrder?.status)
+                || isOrderAlreadyGoneError(cancelError);
+            if (!orderConfirmedGone) {
+                return;
+            }
+            removeActive(key);
+            await onAbortSettled?.({ key, active, orderId, finalOrder, refPrice, reason });
+            await syncStreams?.();
+        };
         try {
-            await exec.operationLock.run(abortLockName, async () => {
-                const active = readActive(key);
-                if (!active) return;
-                const orderId = String(active.orderId);
-                selfCancelingOrderIds.add(orderId);
-                let finalOrder = null;
-                try {
-                    finalOrder = await api.cancelOrder(active.symbol, orderId);
-                } catch {
-                    selfCancelingOrderIds.delete(orderId);
-                    finalOrder = await api.orderById(active.symbol, orderId).catch(() => null);
-                }
-                removeActive(key);
-                await onAbortSettled?.({ key, active, orderId, finalOrder, refPrice, reason });
-                await syncStreams?.();
-            });
+            if (useLock) {
+                await exec.operationLock.run(abortLockName, executeAbort);
+            } else {
+                await executeAbort();
+            }
         } catch {
             // 락 경합 시 다음 시세 틱에서 재검사된다.
         }
@@ -371,9 +392,9 @@ export function createKeyedChaseHelper({
 
     function dispatchBook(symbol, book) {
         for (const [key, active] of entriesOf()) {
-            if (active.symbol === symbol) {
-                enqueue(() => chaseForKey(key, book));
-            }
+            if (active.symbol !== symbol) continue;
+            if (beforeChase && beforeChase(key, book, active) === false) continue;
+            enqueue(() => chaseForKey(key, book));
         }
     }
 

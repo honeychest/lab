@@ -94,11 +94,16 @@ export function format(value, decimals) {
     return decimals > 0 ? `${sign}${intPart}.${fracStr}` : `${sign}${intPart}`;
 }
 
-/** 고정 소수 자릿수 포맷 뒤 끝자리 불필요한 0과 소수점을 제거한다. */
-export function trimDecimalText(value, decimals = SCALE) {
-    const raw = format(value, decimals);
+/** 문자열 소수의 끝자리 불필요한 0과 소수점을 제거한다. */
+export function trimFractionZeros(text) {
+    const raw = String(text ?? '');
     if (!raw.includes('.')) return raw;
     return raw.replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/** 고정 소수 자릿수 포맷 뒤 끝자리 불필요한 0과 소수점을 제거한다. */
+export function trimDecimalText(value, decimals = SCALE) {
+    return trimFractionZeros(format(value, decimals));
 }
 
 // 표시 전용. 계산에 다시 쓰지 않는다.

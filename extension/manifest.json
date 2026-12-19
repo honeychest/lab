@@ -37,7 +37,12 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["src/content/panel.css"],
+      "resources": [
+        "src/content/panel.css",
+        "src/content/*.js",
+        "src/content/views/*.js",
+        "src/core/*.js"
+      ],
       "matches": ["https://www.binance.com/*"]
     }
   ],

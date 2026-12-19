@@ -2,12 +2,19 @@
 // 네트워크나 크롬 API 를 모른다.
 
 import * as D from './decimal.js';
-import { checkLevel, checkPercentPrice, checkSymbolTradable } from './filters.js';
+import { checkSymbolTradable } from './filters.js';
+import { OPEN_ORDER_STATUSES, buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
+import {
+    SL_PREFIX,
+    TP_PREFIX,
+    buildManagedLimitOrderParams,
+    computeUnitDelta,
+    orderMatchesPositionSide,
+    remainingOrderQty,
+    remainingOrderQtyStrict,
+} from './order-strategy.js';
 
-const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const STOP_ORDER_TYPES = new Set(['STOP', 'STOP_MARKET', 'TRAILING_STOP_MARKET']);
-const TP_PREFIX = 'chs-tp-';
-const SL_PREFIX = 'chs-sl-';
 export const GLOBAL_BTC_RULE_KEY = '__GLOBAL_BTC__:ANY';
 export const GLOBAL_ALT_RULE_KEY = '__GLOBAL_ALT__:ANY';
 
@@ -154,13 +161,11 @@ export function evaluateTakeProfitReturn({
 }
 
 export function isManagedTakeProfitOrder(order) {
-    return typeof order?.clientOrderId === 'string' && order.clientOrderId.startsWith(TP_PREFIX);
+    return hasOrderPrefix(order, TP_PREFIX);
 }
 
 export function tpClientOrderId(seq = 0, now = Date.now()) {
-    const timePart = Number(now).toString(36);
-    const seqPart = Math.max(0, Number(seq) || 0).toString(36);
-    return `${TP_PREFIX}${timePart}-${seqPart}`.slice(0, 36);
+    return buildPrefixedOrderId(TP_PREFIX, seq, now);
 }
 
 export function buildTakeProfitPlan({
@@ -211,9 +216,7 @@ export function buildTakeProfitPlan({
     const priceDecimals = D.decimalsOf(rules.tickSize);
     const qtyDecimals = D.decimalsOf(rules.stepSize);
 
-    const priceDelta = unit === 'PCT'
-        ? D.mul(entry, D.div(deltaScaled, D.fromString('100')))
-        : deltaScaled;
+    const priceDelta = computeUnitDelta({ baseScaled: entry, deltaScaled, unit });
     const rawTarget = position.direction === 'LONG' ? entry + priceDelta : entry - priceDelta;
     if (rawTarget <= 0n) {
         return { ok: false, reason: '계산된 익절 목표가가 0 이하입니다' };
@@ -233,57 +236,38 @@ export function buildTakeProfitPlan({
 
     const priceStr = D.format(targetPrice, priceDecimals);
     const quantityStr = D.format(quantity, qtyDecimals);
-    const actualNotionalStr = D.trimDecimalText(D.mul(targetPrice, quantity), D.SCALE);
-
-    // reduceOnly 청산 주문도 minQty/maxQty/minPrice/maxPrice/step 배수는 맞아야 한다.
-    const levelReason = checkLevel(
-        { price: priceStr, quantity: quantityStr, actualNotional: actualNotionalStr },
-        { ...rules, minNotional: undefined },
-    );
-    if (levelReason) return { ok: false, reason: levelReason };
-
-    const orderSide = position.direction === 'LONG' ? 'SELL' : 'BUY';
-    const percentSide = orderSide === 'BUY' ? 'LONG' : 'SHORT';
-    const percentReason = checkPercentPrice(priceStr, markPrice ? String(markPrice) : null, rules, percentSide);
-    if (percentReason) return { ok: false, reason: `목표가가 거래소 허용범위 밖입니다 (${percentReason})` };
-
-    const resolvedTif = timeInForce === 'GTX' && rules.timeInForce?.length && !rules.timeInForce.includes('GTX')
-        ? 'GTC'
-        : (timeInForce || 'GTC');
-    const params = {
+    const built = buildManagedLimitOrderParams({
+        intent: 'CLOSE',
         symbol: position.symbol,
-        side: orderSide,
-        type: 'LIMIT',
-        timeInForce: resolvedTif,
+        positionSide: position.positionSide,
+        direction: position.direction,
         quantity: quantityStr,
         price: priceStr,
-        newClientOrderId: clientOrderId || tpClientOrderId(),
-    };
-    if (position.positionSide !== 'BOTH') {
-        params.positionSide = position.positionSide;
-    } else {
-        params.reduceOnly = 'true';
-    }
+        rules,
+        markPrice,
+        timeInForce: timeInForce || 'GTC',
+        allowGtcFallback: timeInForce === 'GTX',
+        requireMinNotional: false,
+        reduceOnlyOnOneWay: true,
+        clientOrderId: clientOrderId || tpClientOrderId(),
+        clientOrderPrefix: TP_PREFIX,
+    });
+    if (!built.ok) return built;
 
     return {
         ok: true,
         price: priceStr,
         quantity: quantityStr,
-        orderSide,
-        params,
+        orderSide: built.orderSide,
+        params: built.params,
     };
-}
-
-function orderMatchesPositionSide(order, positionSide) {
-    if (positionSide !== 'BOTH') return order?.positionSide === positionSide;
-    return order?.positionSide === 'BOTH' || order?.positionSide === undefined;
 }
 
 export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, targetPrice, targetQty }) {
     const list = Array.isArray(openOrders) ? openOrders : [];
     const matching = list.filter((order) => (
         order?.symbol === symbol
-        && OPEN_STATUSES.has(order?.status)
+        && OPEN_ORDER_STATUSES.has(order?.status)
         && isManagedTakeProfitOrder(order)
         && orderMatchesPositionSide(order, positionSide)
     ));
@@ -293,7 +277,7 @@ export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, 
         try {
             const existingPrice = D.fromString(existing.price);
             const expectedPrice = D.fromString(targetPrice);
-            const remaining = D.fromString(existing.origQty) - D.fromString(existing.executedQty ?? '0');
+            const remaining = remainingOrderQtyStrict(existing);
             const expectedQty = D.fromString(targetQty);
             if (existingPrice === expectedPrice && remaining === expectedQty) {
                 return { action: 'KEEP', order: existing, cancelOrders: [] };
@@ -306,17 +290,13 @@ export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, 
     return { action: 'REPLACE', order: null, cancelOrders: matching };
 }
 
-function isManagedStopLossOrder(order) {
-    return typeof order?.clientOrderId === 'string' && order.clientOrderId.startsWith(SL_PREFIX);
-}
-
 function isTruthyFlag(value) {
     return value === true || value === 'true';
 }
 
 export function isPositionCloseOrder(order, position) {
     if (!order || !position?.symbol || !position?.direction) return false;
-    if (order.symbol !== position.symbol || !OPEN_STATUSES.has(order.status)) return false;
+    if (order.symbol !== position.symbol || !OPEN_ORDER_STATUSES.has(order.status)) return false;
     if (STOP_ORDER_TYPES.has(order.type)) return false;
     if (!orderMatchesPositionSide(order, position.positionSide)) return false;
 
@@ -329,12 +309,13 @@ export function isPositionCloseOrder(order, position) {
 
 export function isAutoTpOrderUnmodified(order, placedOrders = {}) {
     if (!isManagedTakeProfitOrder(order)) return false;
-    const record = placedOrders?.[String(order.orderId ?? '')];
+    const orderId = String(order?.orderId ?? order?.i ?? '');
+    const record = placedOrders?.[orderId];
     // 기록이 없는 chs-tp- 주문(이전 버전·타 기기·수정 이력 유실)은 임의로 덮어쓰지 않고 보호한다.
     if (!record) return false;
     try {
-        return D.fromString(order.price) === D.fromString(record.price)
-            && D.fromString(order.origQty) === D.fromString(record.origQty);
+        return D.fromString(order?.price ?? order?.p) === D.fromString(record.price)
+            && D.fromString(order?.origQty ?? order?.q) === D.fromString(record.origQty);
     } catch {
         return false;
     }
@@ -353,13 +334,8 @@ export function hasAutoTpQtyChanged(order, placedOrders = {}) {
     }
 }
 
-function remainingOrderQty(order) {
-    try {
-        const remaining = D.fromString(order.origQty) - D.fromString(order.executedQty ?? '0');
-        return remaining > 0n ? remaining : 0n;
-    } catch {
-        return 0n;
-    }
+function isManagedStopLossOrder(order) {
+    return hasOrderPrefix(order, SL_PREFIX);
 }
 
 export function planTakeProfitAdjustment({

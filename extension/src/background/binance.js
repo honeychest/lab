@@ -119,7 +119,7 @@ export function parseWebsocketJsonWithStringIds(text) {
 }
 
 // 기존 호출부와 외부 시험의 REST 의미를 유지한다.
-export const parseJsonWithStringIds = parseRestJsonWithStringIds;
+const parseJsonWithStringIds = parseRestJsonWithStringIds;
 
 // 실패를 세 종류로 나눈다. 이 구분이 전송 정책을 결정한다.
 //   REJECTED    바이낸스가 확실히 거부했다. 다음 회차를 계속 보내도 된다.
@@ -171,10 +171,6 @@ function recordUsage(response) {
             at: Date.now(),
         };
     }
-}
-
-export function usage() {
-    return { ...lastUsage };
 }
 
 // 미리보기는 값이 바뀔 때마다 도는데 계좌·레버리지·포지션모드는 그 사이 거의 안 변한다.
@@ -265,14 +261,13 @@ async function readJson(response) {
     }
 }
 
-async function rawRequest(method, path, query) {
+async function executeFetch(url, fetchInit) {
     assertNotRateBlocked();
-    const url = `${BASE_URL}${path}${query ? `?${query}` : ''}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     let response;
     try {
-        response = await fetch(url, { method, signal: controller.signal });
+        response = await fetch(url, { ...fetchInit, signal: controller.signal });
     } catch (error) {
         // 네트워크 실패와 타임아웃은 접수 여부를 알 수 없다.
         throw new BinanceError('UNKNOWN', `요청이 끝나지 않았습니다: ${error.name}`);
@@ -285,11 +280,16 @@ async function rawRequest(method, path, query) {
     return readJson(response);
 }
 
-export async function publicRequest(method, path, params = {}) {
+async function rawRequest(method, path, query) {
+    const url = `${BASE_URL}${path}${query ? `?${query}` : ''}`;
+    return executeFetch(url, { method });
+}
+
+async function publicRequest(method, path, params = {}) {
     return rawRequest(method, path, toQuery(params));
 }
 
-export async function signedRequest(method, path, params = {}) {
+async function signedRequest(method, path, params = {}) {
     assertNotRateBlocked();
     const credentials = await loadCredentials();
     if (!credentials) throw new BinanceError('REJECTED', 'API 키가 없습니다');
@@ -298,48 +298,20 @@ export async function signedRequest(method, path, params = {}) {
     const query = toQuery(withTime);
     const signature = await sign(query, credentials.secretKey);
     const url = `${BASE_URL}${path}?${query}&signature=${signature}`;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    let response;
-    try {
-        response = await fetch(url, {
-            method,
-            headers: { 'X-MBX-APIKEY': credentials.apiKey },
-            signal: controller.signal,
-        });
-    } catch (error) {
-        throw new BinanceError('UNKNOWN', `요청이 끝나지 않았습니다: ${error.name}`);
-    } finally {
-        clearTimeout(timer);
-    }
-
-    recordUsage(response);
-    if (!response.ok) throw await toError(response);
-    return readJson(response);
+    return executeFetch(url, {
+        method,
+        headers: { 'X-MBX-APIKEY': credentials.apiKey },
+    });
 }
 
 async function apiKeyRequest(method, path) {
     assertNotRateBlocked();
     const credentials = await loadCredentials();
     if (!credentials) throw new BinanceError('REJECTED', 'API 키가 없습니다');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    let response;
-    try {
-        response = await fetch(`${BASE_URL}${path}`, {
-            method,
-            headers: { 'X-MBX-APIKEY': credentials.apiKey },
-            signal: controller.signal,
-        });
-    } catch (error) {
-        throw new BinanceError('UNKNOWN', `요청이 끝나지 않았습니다: ${error.name}`);
-    } finally {
-        clearTimeout(timer);
-    }
-    recordUsage(response);
-    if (!response.ok) throw await toError(response);
-    return readJson(response);
+    return executeFetch(`${BASE_URL}${path}`, {
+        method,
+        headers: { 'X-MBX-APIKEY': credentials.apiKey },
+    });
 }
 
 async function exchangeTimeMs() {
@@ -400,29 +372,8 @@ export async function positionRiskFresh() {
     return signedRequest('GET', '/fapi/v3/positionRisk');
 }
 
-export async function premiumIndexAll() {
-    return publicRequest('GET', '/fapi/v1/premiumIndex');
-}
-
-export async function tickerPriceAll() {
-    return publicRequest('GET', '/fapi/v1/ticker/price');
-}
-
 export async function tickerPrice(symbol) {
     return publicRequest('GET', '/fapi/v1/ticker/price', { symbol });
-}
-
-export async function premiumIndex(symbol) {
-    return markPrice(symbol);
-}
-
-export async function klines(symbol, start, end) {
-    return publicRequest('GET', '/fapi/v1/klines', {
-        symbol,
-        interval: '1m',
-        startTime: start,
-        endTime: end,
-    });
 }
 
 export async function recentKlines(symbol, interval = '1m', limit = 20) {
@@ -433,15 +384,6 @@ export async function recentKlines(symbol, interval = '1m', limit = 20) {
     });
 }
 
-export async function markPriceKlines(symbol, start, end) {
-    return publicRequest('GET', '/fapi/v1/markPriceKlines', {
-        symbol,
-        interval: '1m',
-        startTime: start,
-        endTime: end,
-    });
-}
-
 export async function positionMode() {
     const response = await cached('positionMode', 30_000, () =>
         signedRequest('GET', '/fapi/v1/positionSide/dual'),
@@ -449,22 +391,8 @@ export async function positionMode() {
     return response.dualSidePosition === true ? 'HEDGE' : 'ONE_WAY';
 }
 
-export async function futuresAccount() {
-    return cached('account', 5_000, () => signedRequest('GET', '/fapi/v3/account'));
-}
-
-export async function positionRisk(symbol) {
-    return cached(`positionRisk:${symbol}`, 5_000, () =>
-        signedRequest('GET', '/fapi/v2/positionRisk', { symbol }),
-    );
-}
-
 export async function openOrders(symbol) {
     return signedRequest('GET', '/fapi/v1/openOrders', { symbol });
-}
-
-export async function orderByClientId(symbol, origClientOrderId) {
-    return signedRequest('GET', '/fapi/v1/order', { symbol, origClientOrderId });
 }
 
 export async function modifyOrder(params) {
@@ -475,23 +403,10 @@ export async function orderById(symbol, orderId) {
     return signedRequest('GET', '/fapi/v1/order', { symbol, orderId });
 }
 
-// 심볼 없이 전체 미체결 주문을 조회한다. 바이낸스 가중치가 40이라 자동 반복하지 않는다.
-export async function allOpenOrders() {
-    return signedRequest('GET', '/fapi/v1/openOrders');
-}
-
-export async function orderAmendments(symbol, orderId) {
-    return signedRequest('GET', '/fapi/v1/orderAmendment', { symbol, orderId });
-}
-
 export async function placeOrder(params, { test = false } = {}) {
     return signedRequest('POST', test ? '/fapi/v1/order/test' : '/fapi/v1/order', params);
 }
 
 export async function cancelOrder(symbol, orderId) {
     return signedRequest('DELETE', '/fapi/v1/order', { symbol, orderId: String(orderId) });
-}
-
-export async function cancelAllOpenOrders(symbol) {
-    return signedRequest('DELETE', '/fapi/v1/allOpenOrders', { symbol });
 }

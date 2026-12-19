@@ -1,9 +1,10 @@
-import { fromString } from './decimal.js';
+import { fromString, trimFractionZeros } from './decimal.js';
 
 export const DEFAULT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20 });
 export const CHASE_RETRY_OFFSETS = Object.freeze([0, 0, 1, 2]);
 export const CHASE_RETRY_DELAY_MS = 120;
 export const STALE_PRICE_MS = 15_000;
+export const OPEN_ORDER_STATUSES = Object.freeze(new Set(['NEW', 'PARTIALLY_FILLED']));
 export const TERMINAL_ORDER_STATUSES = Object.freeze(new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']));
 
 export function isTerminalOrderStatus(status) {
@@ -71,7 +72,6 @@ export function isPostOnlyRejectError(error) {
     return Number(error?.code) === -5022;
 }
 
-const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const ORDER_FIELDS = [
     'orderId',
     'symbol',
@@ -89,7 +89,7 @@ const DECIMAL_FIELDS = new Set(['price', 'origQty', 'executedQty']);
 
 export function chaseParamsOf(order, modifyId) {
     if (order?.type !== 'LIMIT') return { ok: false, reason: 'LIMIT 주문만 Chase할 수 있습니다' };
-    if (!OPEN_STATUSES.has(order.status)) {
+    if (!OPEN_ORDER_STATUSES.has(order.status)) {
         return { ok: false, reason: '미체결 또는 부분 체결 주문만 Chase할 수 있습니다' };
     }
 
@@ -112,12 +112,6 @@ export function chaseParamsOf(order, modifyId) {
             modifyId,
         },
     };
-}
-
-function trimFractionZeros(value) {
-    const [intPart, fraction = ''] = value.split('.');
-    const trimmed = fraction.replace(/0+$/, '');
-    return trimmed ? `${intPart}.${trimmed}` : intPart;
 }
 
 function validDecimal(value) {
@@ -236,7 +230,7 @@ export function classifyModifyResponse(sent, response) {
     if (response?.price === undefined || response?.price === null || response.price === '') {
         return { kind: 'MISMATCH', reason: '수정 응답에 가격이 없습니다' };
     }
-    if (!OPEN_STATUSES.has(response.status)) {
+    if (!OPEN_ORDER_STATUSES.has(response.status)) {
         return { kind: 'MISMATCH', reason: '수정 응답의 주문 상태가 미체결이 아닙니다' };
     }
     return { kind: 'CHASED', price: response.price, status: response.status, modifyId: response.modifyId };

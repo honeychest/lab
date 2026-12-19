@@ -79,15 +79,15 @@ export function checkLevel(level, rules) {
 // 마크가를 못 받았으면 검사하지 않고 null 을 돌려준다(막지 않는다).
 //
 // 방향마다 막는 쪽이 다르다. 양쪽을 다 보면 안 된다.
-//   매수(BUY)  price <= 마크가 * multiplierUp    시장가보다 너무 위에서 사는 것만 막는다
-//   매도(SELL) price >= 마크가 * multiplierDown  시장가보다 너무 아래서 파는 것만 막는다
+//   매수(BUY / LONG)  price <= 마크가 * multiplierUp    시장가보다 너무 위에서 사는 것만 막는다
+//   매도(SELL / SHORT) price >= 마크가 * multiplierDown  시장가보다 너무 아래서 파는 것만 막는다
 // 마크가보다 한참 아래에 매수 지정가를 거는 것은 제한이 없다 — 분할 매수의 본질이 그것이다.
 export function checkPercentPrice(priceStr, referencePriceStr, rules, side) {
     if (!referencePriceStr) return null;
     const price = D.fromString(priceStr);
     const reference = D.fromString(referencePriceStr);
 
-    if (side === 'LONG') {
+    if (side === 'LONG' || side === 'BUY') {
         if (!rules.multiplierUp) return null;
         const upper = D.mul(reference, D.fromString(rules.multiplierUp));
         return price > upper ? '허용범위 초과' : null;

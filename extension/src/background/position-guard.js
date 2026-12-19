@@ -2,6 +2,7 @@
 
 import * as api from './binance.js';
 import { createPersistedStore } from './storage-state.js';
+import { createUiNotifier } from './strategy-runtime.js';
 import {
     computeExposureByKey,
     computeTargetExposureUsd,
@@ -11,9 +12,9 @@ import {
 } from '../core/position-guard.js';
 
 const STORAGE_KEY = 'globalAutoGuardState';
+const notifier = createUiNotifier({ throttleMs: 0 });
 
 let config = { maxPositionUsd: 0 };
-let onMutatedCallback = null;
 
 const store = createPersistedStore(STORAGE_KEY, {
     onLoad: (saved) => {
@@ -23,7 +24,7 @@ const store = createPersistedStore(STORAGE_KEY, {
 });
 
 export function setOnMutated(cb) {
-    onMutatedCallback = cb;
+    notifier.setOnMutated(cb);
 }
 
 export function ensureReady() {
@@ -38,7 +39,7 @@ export async function setConfig(raw = {}) {
     await ensureReady();
     config = normalizeGlobalGuardConfig(raw);
     await store.persist();
-    onMutatedCallback?.();
+    notifier.notify({ force: true });
     return { ...config };
 }
 

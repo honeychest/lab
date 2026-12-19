@@ -3,8 +3,20 @@ import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
-import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
+import {
+    cancelOrdersSafe,
+    createKeyedChaseHelper,
+    placeGtxCloseWithRetry,
+    syncActiveOrderEvent,
+} from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
+import {
+    createActiveOrderRecord,
+    createPositionTracker,
+    createUiNotifier,
+    matchTrackedOrderEvent,
+    runLockedPositionCommand,
+} from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
 import {
@@ -24,7 +36,6 @@ import {
     resolveRuleForPosition,
 } from '../core/take-profit.js';
 import {
-    buildStopLossOrderParams,
     computeSliceQuantity,
     findOpenStopLossOrders,
     findTpOrdersToCancelForSl,
@@ -53,14 +64,7 @@ const store = createPersistedStore(STORAGE_KEY, {
             marketStreams,
             publicStreams,
             onPrice: (symbol, update, combined) => {
-                const prev = latestPrices.get(symbol) || {};
-                const now = Date.now();
-                latestPrices.set(symbol, {
-                    ...prev,
-                    ...combined,
-                    ...(update?.LAST !== undefined ? { lastAt: now } : {}),
-                    ...(update?.MARK !== undefined ? { markAt: now } : {}),
-                });
+                tracker.updatePrice(symbol, update, combined);
                 for (const [key, pos] of positions.entries()) {
                     const resolved = resolveRuleForPosition(config.rules, pos);
                     if (pos.symbol === symbol && resolved?.rule?.slEnabled) {
@@ -68,19 +72,12 @@ const store = createPersistedStore(STORAGE_KEY, {
                     }
                 }
             },
-            onBook: (symbol, book) => {
-                for (const [key, active] of activeOrders.entries()) {
-                    if (active.symbol === symbol) {
-                        const best = active.side === 'BUY' ? book.bid : book.ask;
-                        enqueue(() => sendChaseModify(key, best));
-                    }
-                }
-            },
+            onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
             onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
             onOrder: (order) => enqueue(() => handleOrderEvent(order)),
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
-                    enqueue(() => reconcileState());
+                    return enqueue(() => reconcileState());
                 }
             },
         });
@@ -88,19 +85,18 @@ const store = createPersistedStore(STORAGE_KEY, {
     getSnapshot: () => config,
 });
 const enqueue = createSerialQueue();
-let onMutatedCallback = null;
-
+const notifier = createUiNotifier({ throttleMs: 0 });
 const modifyIdGen = createModifyIdGenerator();
-const positions = new Map();
-const latestPrices = new Map();
+const tracker = createPositionTracker();
+const { positions, latestPrices } = tracker;
 const activeOrders = new Map();
 const cooldowns = new Map();
 const cooldownTimers = new Map();
 const settledOrders = createSettledOrderTracker(200);
-let lastStatus = null;
+const selfCancelingOrderIds = new Set();
 
 export function setOnMutated(cb) {
-    onMutatedCallback = cb;
+    notifier.setOnMutated(cb);
 }
 
 function saveConfig() {
@@ -183,21 +179,11 @@ function scheduleCooldownRecheck(key, cooldownSec) {
 }
 
 function registerActiveSlOrder(key, order, fallbackSide) {
-    activeOrders.set(key, {
-        key,
-        symbol: order.symbol,
-        orderId: String(order.orderId),
-        clientOrderId: String(order.clientOrderId || ''),
-        side: order.side || fallbackSide,
-        positionSide: order.positionSide || splitPositionKey(key).positionSide,
-        type: order.type || 'LIMIT',
-        price: String(order.price),
-        origQty: String(order.origQty),
-        executedQty: String(order.executedQty ?? '0'),
-        status: order.status || 'NEW',
-        modifyTimes: [],
-        expectedAmendments: [],
-    });
+    activeOrders.set(key, createActiveOrderRecord(order, {
+        fallbackSide,
+        fallbackPositionSide: splitPositionKey(key).positionSide,
+        extras: { key },
+    }));
 }
 
 async function runStopLossOrder({ position, rule }) {
@@ -251,7 +237,7 @@ async function runStopLossOrder({ position, rule }) {
 
     registerActiveSlOrder(key, placed.order, placed.orderSide);
     api.clearAccountCache();
-    onMutatedCallback?.();
+    notifier.notify({ force: true });
     await watchService.syncStreams();
 
     return {
@@ -293,16 +279,14 @@ async function settleTerminalSlOrder({
         positionSide,
     })?.rule || {};
     const effectiveQty = executedQty ?? active?.executedQty ?? '0';
-    const effectiveSide = side || active?.side || (positions.get(key)?.direction === 'LONG' ? 'SELL' : 'BUY');
-    const posDirection = effectiveSide === 'SELL' ? 'LONG' : 'SHORT';
     const fillPrice = Number(avgPrice) > 0
         ? String(avgPrice)
         : (Number(lastPrice) > 0 ? String(lastPrice) : String(price ?? active?.price ?? ''));
 
     if (status === 'FILLED') {
-        lastStatus = { at: Date.now(), message: `${symbol} 손절 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})` };
+        notifier.setStatus(`${symbol} 손절 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})`);
         api.clearAccountCache();
-        onMutatedCallback?.();
+        notifier.notify({ force: true });
         await watchService.syncStreams();
         if (rule.slEnabled) {
             scheduleCooldownRecheck(key, rule.slCooldown);
@@ -310,8 +294,8 @@ async function settleTerminalSlOrder({
         return true;
     }
 
-    lastStatus = { at: Date.now(), message: `${symbol} 손절 주문 종료(${status})` };
-    onMutatedCallback?.();
+    notifier.setStatus(`${symbol} 손절 주문 종료(${status})`);
+    notifier.notify({ force: true });
     await watchService.syncStreams();
     if (rule.slEnabled && status !== 'CANCELED') {
         scheduleCooldownRecheck(key, rule.slCooldown);
@@ -319,36 +303,30 @@ async function settleTerminalSlOrder({
     return true;
 }
 
-async function sendChaseModify(key, bestSameSide) {
-    return runTrackedChaseModify({
-        lockName: 'sl-chase',
-        enqueue,
-        getCurrent: () => activeOrders.get(key),
-        modifyIdGen,
-        bestSameSide,
-        onChased: ({ current, price }) => {
-            lastStatus = { at: Date.now(), message: `${current.symbol} 손절 Chase: → ${price}` };
-            onMutatedCallback?.();
-        },
-        onTerminal: (current, finalOrder) => settleTerminalSlOrder({
-            key,
-            symbol: current.symbol,
-            positionSide: current.positionSide,
-            side: current.side,
-            orderId: current.orderId,
-            status: finalOrder.status,
-            price: finalOrder?.price ?? current.price,
-            avgPrice: finalOrder?.avgPrice,
-            executedQty: finalOrder?.executedQty ?? current.executedQty,
-        }),
-        onMissing: async (current) => {
-            if (activeOrders.get(key)?.orderId === String(current.orderId)) {
-                activeOrders.delete(key);
-                await watchService.syncStreams();
-            }
-        },
-    });
-}
+const chaseHelper = createKeyedChaseHelper({
+    activeOrders,
+    selfCancelingOrderIds,
+    modifyIdGen,
+    enqueue,
+    chaseLockName: 'sl-chase',
+    abortLockName: 'sl-abort',
+    syncStreams: () => watchService.syncStreams(),
+    onChased: (_key, { current, price }) => {
+        notifier.setStatus(`${current.symbol} 손절 Chase: → ${price}`);
+        notifier.notify({ force: true });
+    },
+    onTerminal: (key, current, finalOrder) => settleTerminalSlOrder({
+        key,
+        symbol: current.symbol,
+        positionSide: current.positionSide,
+        side: current.side,
+        orderId: current.orderId,
+        status: finalOrder.status,
+        price: finalOrder?.price ?? current.price,
+        avgPrice: finalOrder?.avgPrice,
+        executedQty: finalOrder?.executedQty ?? current.executedQty,
+    }),
+});
 
 async function evaluateKey(key) {
     if (!(await hasCredentials())) return;
@@ -391,21 +369,17 @@ async function evaluateKey(key) {
     try {
         const result = await exec.operationLock.run('sl-auto', async () => {
             if (activeOrders.has(key)) return null;
-            const rawPositions = await api.positionRiskFresh();
-            const { symbol, positionSide } = splitPositionKey(key);
-            const fresh = pickPosition(rawPositions, symbol, positionSide);
-            if (!fresh) {
-                positions.delete(key);
-                positionOpenedAt.delete(key);
-                setBaselineFor(key, '0');
-                return null;
-            }
-            const freshPos = { ...fresh, key, symbol };
-            positions.set(key, freshPos);
+            const freshPos = await tracker.refreshFreshPosition(key, {
+                onMissing: () => {
+                    positionOpenedAt.delete(key);
+                    setBaselineFor(key, '0');
+                },
+            });
+            if (!freshPos) return null;
 
             const confirmPrice = rule.slBasis === 'LAST'
-                ? (await api.tickerPrice(symbol))?.price
-                : (await api.premiumIndex(symbol))?.markPrice;
+                ? (await api.tickerPrice(freshPos.symbol))?.price
+                : (await api.markPrice(freshPos.symbol))?.markPrice;
             if (!confirmPrice) return null;
 
             const recheck = shouldTriggerStopLoss({
@@ -435,13 +409,13 @@ async function evaluateKey(key) {
             return placed;
         });
         if (result?.message) {
-            lastStatus = { at: Date.now(), message: result.message };
+            notifier.setStatus(result.message);
         }
     } catch (error) {
         if (error instanceof MutexBusyError) {
             scheduleCooldownRecheck(key, 1);
         } else {
-            lastStatus = { at: Date.now(), message: `자동 손절 오류(${pos.symbol}): ${error.message}` };
+            notifier.setStatus(`자동 손절 오류(${pos.symbol}): ${error.message}`);
             scheduleCooldownRecheck(key, Math.max(5, Number(rule.slCooldown) || 10));
         }
     }
@@ -450,13 +424,8 @@ async function evaluateKey(key) {
 async function handleOrderEvent(order) {
     const cid = order?.c;
     const orderId = String(order?.i ?? '');
-    let matchedKey = null;
-    for (const [key, active] of activeOrders.entries()) {
-        if ((cid && active.clientOrderId === cid) || active.orderId === orderId) {
-            matchedKey = key;
-            break;
-        }
-    }
+    const matched = matchTrackedOrderEvent(order, activeOrders.entries());
+    let matchedKey = matched?.key || null;
     if (!matchedKey && !isManagedStopLossOrder({ c: cid })) return;
     if (!matchedKey) {
         matchedKey = order?.s ? positionKeyOf(order.s, order.ps || 'BOTH') : null;
@@ -465,11 +434,7 @@ async function handleOrderEvent(order) {
 
     const active = activeOrders.get(matchedKey) || null;
     const status = order?.X;
-    if (active) {
-        if (order?.p) active.price = String(order.p);
-        if (order?.z !== undefined) active.executedQty = String(order.z);
-        if (status) active.status = status;
-    }
+    if (active) syncActiveOrderEvent(active, order);
 
     if (isTerminalOrderStatus(status)) {
         await settleTerminalSlOrder({
@@ -489,7 +454,7 @@ async function handleOrderEvent(order) {
 
 async function handleAccountPositions(rawUpdates) {
     const parsed = parseAccountUpdatePositions(rawUpdates);
-    if (parsed.length) onMutatedCallback?.();
+    if (parsed.length) notifier.notify({ force: true });
     let streamNeedsRefresh = false;
 
     for (const pos of parsed) {
@@ -533,7 +498,7 @@ async function reconcileState() {
         for (const raw of rawPositions) {
             const found = pickPosition([raw], raw?.symbol, raw?.positionSide);
             if (!found) continue;
-            const key = `${raw.symbol}:${found.positionSide}`;
+            const key = positionKeyOf(raw.symbol, found.positionSide);
             seenKeys.add(key);
             const resolved = resolveRuleForPosition(config.rules, { key, symbol: raw.symbol, positionSide: found.positionSide });
             if (!resolved?.rule?.slEnabled) continue;
@@ -558,7 +523,7 @@ async function reconcileState() {
         const openOrders = await api.openOrders(symbol).catch(() => []);
         for (const order of openOrders) {
             if (!isManagedStopLossOrder(order)) continue;
-            const key = `${symbol}:${order.positionSide || 'BOTH'}`;
+            const key = positionKeyOf(symbol, order.positionSide || 'BOTH');
             if (!activeOrders.has(key)) registerActiveSlOrder(key, order, order.side);
         }
     }
@@ -592,34 +557,13 @@ export async function setConfig({ rules } = {}) {
 }
 
 export function syncSnapshotPositions(enrichedPositions) {
-    if (!Array.isArray(enrichedPositions)) return;
-    const presentKeys = new Set();
-    for (const pos of enrichedPositions) {
-        presentKeys.add(pos.key);
-        positions.set(pos.key, {
-            key: pos.key,
-            symbol: pos.symbol,
-            positionSide: pos.positionSide,
-            direction: pos.direction,
-            sizeAbs: pos.sizeAbs,
-            entryPrice: pos.entryPrice,
-        });
-        setBaselineFor(pos.key, pos.sizeAbs);
-        if (pos.lastPrice || pos.markPrice) {
-            const now = Date.now();
-            latestPrices.set(pos.symbol, {
-                ...(latestPrices.get(pos.symbol) || {}),
-                ...(pos.lastPrice ? { LAST: pos.lastPrice, lastAt: now } : {}),
-                ...(pos.markPrice ? { MARK: pos.markPrice, markAt: now } : {}),
-            });
-        }
-    }
-    for (const key of [...positions.keys()]) {
-        if (!presentKeys.has(key)) {
-            positions.delete(key);
+    tracker.syncSnapshotPositions(enrichedPositions, {
+        onPresent: (pos) => setBaselineFor(pos.key, pos.sizeAbs),
+        onRemoved: (key) => {
             setBaselineFor(key, '0');
-        }
-    }
+            return false;
+        },
+    });
 }
 
 export function status() {
@@ -663,31 +607,23 @@ export function status() {
         globalSlLosses,
         lastTrigger: config.lastTrigger ? { ...config.lastTrigger } : null,
         streams: watchService.streamStates(),
-        lastStatus,
+        lastStatus: notifier.getLastStatus(),
     };
 }
 
 export async function executeStopLossNow({ key, rule }) {
-    await ensureReady();
-    if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
-    const { symbol, positionSide } = splitPositionKey(key);
-    if (!symbol) return { kind: 'REJECTED', message: '선택된 포지션이 없습니다' };
-
-    return exec.operationLock.run('sl-place', async () => {
-        const rawPositions = await api.positionRiskFresh();
-        const found = pickPosition(rawPositions, symbol, positionSide);
-        if (!found) {
-            positions.delete(key);
-            setBaselineFor(key, '0');
-            return { kind: 'REJECTED', message: `보유 중인 포지션이 없습니다 (${symbol} ${positionSide})` };
-        }
-        const position = { ...found, key, symbol };
-        positions.set(key, position);
-        return runStopLossOrder({ position, rule: rule || config.rules?.[key] || { slPct: '10' } });
-    }).catch((error) => {
-        if (error instanceof MutexBusyError) {
-            return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };
-        }
-        throw error;
+    return runLockedPositionCommand({
+        lockName: 'sl-place',
+        key,
+        ensureReady,
+        handler: async ({ key: targetKey, symbol, positionSide }) => {
+            const position = await tracker.refreshFreshPosition(targetKey, {
+                onMissing: () => setBaselineFor(targetKey, '0'),
+            });
+            if (!position) {
+                return { kind: 'REJECTED', message: `보유 중인 포지션이 없습니다 (${symbol} ${positionSide})` };
+            }
+            return runStopLossOrder({ position, rule: rule || config.rules?.[targetKey] || { slPct: '10' } });
+        },
     });
 }

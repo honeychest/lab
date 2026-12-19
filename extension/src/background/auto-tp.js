@@ -2,10 +2,24 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import * as watchService from './watch.js';
-import { cancelOrdersSafe, placeGtxCloseWithRetry, runTrackedChaseModify } from './chase-runner.js';
+import {
+    cancelOrdersSafe,
+    createKeyedChaseHelper,
+    placeGtxCloseWithRetry,
+    syncActiveOrderEvent,
+} from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
+import {
+    createActiveOrderRecord,
+    createPositionTracker,
+    createUiNotifier,
+    matchTrackedOrderEvent,
+    runLockedPositionCommand,
+} from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { toSymbolRules } from '../core/filters.js';
+import { orderMatchesPositionSide } from '../core/order-strategy.js';
+import { isManagedStopLossOrder } from '../core/stop-loss.js';
 import {
     STALE_PRICE_MS,
     createModifyIdGenerator,
@@ -48,7 +62,7 @@ const store = createPersistedStore(STORAGE_KEY, {
             publicStreams,
             onPrice: (symbol, update) => {
                 if (update?.LAST === undefined) return;
-                setLastPrice(symbol, update.LAST);
+                tracker.updatePrice(symbol, update);
                 for (const [key, wait] of exceededWaits.entries()) {
                     if (wait.symbol === symbol && !pendingWaitEvalKeys.has(key)) {
                         pendingWaitEvalKeys.add(key);
@@ -57,19 +71,12 @@ const store = createPersistedStore(STORAGE_KEY, {
                     }
                 }
             },
-            onBook: (symbol, book) => {
-                for (const [key, active] of activeChaseOrders.entries()) {
-                    if (active.symbol === symbol) {
-                        const best = active.side === 'BUY' ? book.bid : book.ask;
-                        enqueue(() => sendTpChaseModify(key, best));
-                    }
-                }
-            },
+            onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
             onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
             onOrder: (order) => enqueue(() => handleOrderEvent(order)),
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
-                    enqueue(() => reconcileActiveRules());
+                    return enqueue(() => reconcileActiveRules());
                 }
             },
         });
@@ -77,10 +84,10 @@ const store = createPersistedStore(STORAGE_KEY, {
     getSnapshot: () => config,
 });
 const enqueue = createSerialQueue();
-let onMutatedCallback = null;
+const notifier = createUiNotifier({ throttleMs: 0 });
 const modifyIdGen = createModifyIdGenerator();
-const positions = new Map();
-const latestPrices = new Map();
+const tracker = createPositionTracker();
+const { positions, latestPrices } = tracker;
 const exceededWaits = new Map();
 const activeChaseOrders = new Map();
 const pendingWaitEvalKeys = new Set();
@@ -89,14 +96,18 @@ const selfCancelingOrderIds = new Set();
 const settledChaseOrders = createSettledOrderTracker(200);
 const cancelGraceTimers = new Map();
 const cancelGraceUntil = new Map();
-let lastStatus = null;
 
 export function invalidateKey(key) {
     lastSynced.delete(key);
 }
 
 export function setOnMutated(cb) {
-    onMutatedCallback = cb;
+    notifier.setOnMutated(cb);
+}
+
+function recordTpStatus(message, { notify = false } = {}) {
+    notifier.setStatus(message);
+    if (notify) notifier.notify({ force: true });
 }
 
 function wantsPrivate() {
@@ -120,27 +131,12 @@ function publicStreams() {
     return [...streams];
 }
 
-function setLastPrice(symbol, price) {
-    if (!symbol || price === undefined || price === null) return;
-    latestPrices.set(symbol, { LAST: String(price), lastAt: Date.now() });
-}
-
 function registerActiveTpChase(key, order, fallbackSide) {
-    activeChaseOrders.set(key, {
-        key,
-        symbol: order.symbol,
-        orderId: String(order.orderId),
-        clientOrderId: String(order.clientOrderId || ''),
-        side: order.side || fallbackSide,
-        positionSide: order.positionSide || splitPositionKey(key).positionSide,
-        type: order.type || 'LIMIT',
-        price: String(order.price),
-        origQty: String(order.origQty),
-        executedQty: String(order.executedQty ?? '0'),
-        status: order.status || 'NEW',
-        modifyTimes: [],
-        expectedAmendments: [],
-    });
+    activeChaseOrders.set(key, createActiveOrderRecord(order, {
+        fallbackSide,
+        fallbackPositionSide: splitPositionKey(key).positionSide,
+        extras: { key },
+    }));
 }
 
 async function settleTerminalTpChase({ key, symbol, positionSide, orderId, status, price }) {
@@ -158,11 +154,7 @@ async function settleTerminalTpChase({ key, symbol, positionSide, orderId, statu
         await clearExceededWait(key);
         api.clearAccountCache();
         await watchService.syncStreams().catch(() => {});
-        lastStatus = {
-            at: Date.now(),
-            message: `${symbol} 익절 Chase 체결 완료 (${price})`,
-        };
-        onMutatedCallback?.();
+        recordTpStatus(`${symbol} 익절 Chase 체결 완료 (${price})`, { notify: true });
         return;
     }
     await watchService.syncStreams().catch(() => {});
@@ -171,47 +163,39 @@ async function settleTerminalTpChase({ key, symbol, positionSide, orderId, statu
     if (resolved?.rule?.autoTp && status === 'CANCELED') {
         lastSynced.delete(key);
         scheduleCancelGraceRecheck(key, CANCEL_GRACE_MS);
-        lastStatus = {
-            at: Date.now(),
-            message: `${symbol} 익절 Chase 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
-        };
-        onMutatedCallback?.();
+        recordTpStatus(`${symbol} 익절 Chase 주문 취소 감지 — 15초 후 미커버 물량 재계산`, { notify: true });
     }
 }
 
-async function sendTpChaseModify(key, bestSameSide) {
-    return runTrackedChaseModify({
-        lockName: 'tp-chase',
-        enqueue,
-        getCurrent: () => activeChaseOrders.get(key),
-        modifyIdGen,
-        bestSameSide,
-        onChased: ({ current, price }) => {
-            if (config.placedOrders?.[current.orderId]) {
-                config.placedOrders[current.orderId].price = price;
-            }
-            lastStatus = { at: Date.now(), message: `${current.symbol} 익절 Chase: → ${price}` };
-            onMutatedCallback?.();
-        },
-        onTerminal: (current, finalOrder) => {
-            const fillPrice = Number(finalOrder?.avgPrice) > 0
-                ? String(finalOrder.avgPrice)
-                : String(finalOrder?.price ?? current.price);
-            return settleTerminalTpChase({
-                key,
-                symbol: current.symbol,
-                positionSide: current.positionSide,
-                orderId: current.orderId,
-                status: finalOrder.status,
-                price: fillPrice,
-            });
-        },
-        onMissing: async () => {
-            activeChaseOrders.delete(key);
-            await watchService.syncStreams();
-        },
-    });
-}
+const chaseHelper = createKeyedChaseHelper({
+    activeOrders: activeChaseOrders,
+    selfCancelingOrderIds,
+    modifyIdGen,
+    enqueue,
+    chaseLockName: 'tp-chase',
+    abortLockName: 'tp-abort',
+    syncStreams: () => watchService.syncStreams(),
+    onChased: (_key, { current, price }) => {
+        if (config.placedOrders?.[current.orderId]) {
+            config.placedOrders[current.orderId].price = price;
+            saveConfig().catch(() => {});
+        }
+        recordTpStatus(`${current.symbol} 익절 Chase: → ${price}`, { notify: true });
+    },
+    onTerminal: (key, current, finalOrder) => {
+        const fillPrice = Number(finalOrder?.avgPrice) > 0
+            ? String(finalOrder.avgPrice)
+            : String(finalOrder?.price ?? current.price);
+        return settleTerminalTpChase({
+            key,
+            symbol: current.symbol,
+            positionSide: current.positionSide,
+            orderId: current.orderId,
+            status: finalOrder.status,
+            price: fillPrice,
+        });
+    },
+});
 
 function saveConfig() {
     return store.persist();
@@ -271,6 +255,66 @@ async function clearExceededWait(key) {
     return true;
 }
 
+async function prepareTpPlanAndAdjustment({
+    position,
+    tpDelta,
+    tpUnit = 'USD',
+    timeInForce = 'GTC',
+    forceReplaceModified = false,
+    includeBook = false,
+}) {
+    const [info, mark, ticker, openOrders, book] = await Promise.all([
+        api.symbolInfo(position.symbol),
+        api.markPrice(position.symbol).catch(() => null),
+        api.tickerPrice(position.symbol).catch(() => null),
+        api.openOrders(position.symbol),
+        includeBook ? api.bookTicker(position.symbol).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (ticker?.price) tracker.updatePrice(position.symbol, { LAST: ticker.price });
+
+    const rules = toSymbolRules(info);
+    const resolvedTif = typeof timeInForce === 'function' ? timeInForce(rules) : timeInForce;
+    const plan = buildTakeProfitPlan({
+        position,
+        delta: tpDelta,
+        unit: tpUnit,
+        rules,
+        markPrice: mark?.markPrice ?? null,
+        clientOrderId: tpClientOrderId(++tpSequence),
+        timeInForce: resolvedTif,
+    });
+    if (!plan.ok) return { ok: false, reason: plan.reason };
+
+    const configDirty = prunePlacedOrders(position.symbol, position.positionSide, openOrders);
+    const adj = planTakeProfitAdjustment({
+        openOrders,
+        position,
+        targetPrice: plan.price,
+        rules,
+        placedOrders: config.placedOrders,
+        forceReplaceModified,
+    });
+
+    const finalPlan = (adj.action !== 'REPLACE' || adj.targetQty === plan.quantity)
+        ? plan
+        : buildTakeProfitPlan({
+            position,
+            delta: tpDelta,
+            unit: tpUnit,
+            rules,
+            markPrice: mark?.markPrice ?? null,
+            clientOrderId: tpClientOrderId(++tpSequence),
+            targetQty: adj.targetQty,
+            timeInForce: resolvedTif,
+        });
+    if (!finalPlan.ok) {
+        if (configDirty) await saveConfig();
+        return { ok: false, reason: finalPlan.reason };
+    }
+
+    return { ok: true, rules, mark, ticker, book, openOrders, configDirty, adj, plan: finalPlan };
+}
+
 async function syncTakeProfitWithPosition({
     position,
     tpDelta,
@@ -285,35 +329,17 @@ async function syncTakeProfitWithPosition({
         ? Boolean(resolvedRule?.tpExceededChase)
         : Boolean(tpExceededChase);
 
-    const [info, mark, ticker] = await Promise.all([
-        api.symbolInfo(position.symbol),
-        api.markPrice(position.symbol).catch(() => null),
-        api.tickerPrice(position.symbol).catch(() => null),
-    ]);
-    if (ticker?.price) setLastPrice(position.symbol, ticker.price);
-
-    const rules = toSymbolRules(info);
-    const plan = buildTakeProfitPlan({
+    const prepared = await prepareTpPlanAndAdjustment({
         position,
-        delta: tpDelta,
-        unit: tpUnit,
-        rules,
-        markPrice: mark?.markPrice ?? null,
-        clientOrderId: tpClientOrderId(++tpSequence),
+        tpDelta,
+        tpUnit,
         timeInForce,
-    });
-    if (!plan.ok) return { kind: 'REJECTED', message: plan.reason };
-
-    const openOrders = await api.openOrders(position.symbol);
-    let configDirty = prunePlacedOrders(position.symbol, position.positionSide, openOrders);
-    const adj = planTakeProfitAdjustment({
-        openOrders,
-        position,
-        targetPrice: plan.price,
-        rules,
-        placedOrders: config.placedOrders,
         forceReplaceModified,
     });
+    if (!prepared.ok) return { kind: 'REJECTED', message: prepared.reason };
+
+    const { ticker, openOrders, adj, plan: finalPlan } = prepared;
+    let { configDirty } = prepared;
 
     const key = positionKeyOf(position.symbol, position.positionSide);
     const existingChase = activeChaseOrders.get(key);
@@ -350,7 +376,7 @@ async function syncTakeProfitWithPosition({
         if (adj.cancelOrders.length) {
             await cancelStaleOrders(position.symbol, adj.cancelOrders);
             api.clearAccountCache();
-            onMutatedCallback?.();
+            notifier.notify({ force: true });
             configDirty = true;
         }
         if (configDirty) await saveConfig();
@@ -364,9 +390,9 @@ async function syncTakeProfitWithPosition({
             kind: 'TP_KEPT',
             key,
             order: null,
-            price: plan.price,
+            price: finalPlan.price,
             quantity: '0',
-            side: plan.orderSide,
+            side: finalPlan.orderSide,
             message: `${position.symbol} 기존 수동/수정 익절 주문(${adj.protectedCount}건)으로 전량 커버되어 자동 익절을 유지합니다`,
         };
     }
@@ -395,28 +421,11 @@ async function syncTakeProfitWithPosition({
             kind: 'TP_KEPT',
             key,
             order: adj.order,
-            price: plan.price,
+            price: finalPlan.price,
             quantity: adj.targetQty,
-            side: plan.orderSide,
-            message: `이미 동일한 목표가 익절 주문이 대기 중입니다 (${plan.price})`,
+            side: finalPlan.orderSide,
+            message: `이미 동일한 목표가 익절 주문이 대기 중입니다 (${finalPlan.price})`,
         };
-    }
-
-    const finalPlan = adj.targetQty === plan.quantity
-        ? plan
-        : buildTakeProfitPlan({
-            position,
-            delta: tpDelta,
-            unit: tpUnit,
-            rules,
-            markPrice: mark?.markPrice ?? null,
-            clientOrderId: tpClientOrderId(++tpSequence),
-            targetQty: adj.targetQty,
-            timeInForce,
-        });
-    if (!finalPlan.ok) {
-        if (configDirty) await saveConfig();
-        return { kind: 'REJECTED', message: finalPlan.reason };
     }
 
     const lastPrice = ticker?.price ?? latestPrices.get(position.symbol)?.LAST ?? null;
@@ -454,7 +463,7 @@ async function syncTakeProfitWithPosition({
             tpDelta: String(tpDelta),
             tpUnit,
         });
-        onMutatedCallback?.();
+        notifier.notify({ force: true });
         const modeHint = chaseOption ? 'Chase 청산' : '지정가 복귀';
         return {
             kind: 'TP_EXCEEDED_WAIT',
@@ -496,7 +505,7 @@ async function syncTakeProfitWithPosition({
                 lastPrice: fallbackLast,
                 createdAt: Date.now(),
             });
-            onMutatedCallback?.();
+            notifier.notify({ force: true });
             return {
                 kind: 'TP_EXCEEDED_WAIT',
                 key,
@@ -519,7 +528,7 @@ async function syncTakeProfitWithPosition({
     };
     await saveConfig();
     api.clearAccountCache();
-    onMutatedCallback?.();
+    notifier.notify({ force: true });
     lastSynced.set(key, {
         sizeAbs: position.sizeAbs,
         entryPrice: position.entryPrice,
@@ -540,15 +549,13 @@ async function syncTakeProfitWithPosition({
 
 async function cleanupClosedPositionOrders(symbol, positionSide) {
     const openOrders = await api.openOrders(symbol);
-    const stale = (Array.isArray(openOrders) ? openOrders : []).filter((order) => {
-        if (!isManagedTakeProfitOrder(order)) return false;
-        if (positionSide !== 'BOTH') return order.positionSide === positionSide;
-        return order.positionSide === 'BOTH' || order.positionSide === undefined;
-    });
+    const stale = (Array.isArray(openOrders) ? openOrders : []).filter((order) => (
+        isManagedTakeProfitOrder(order) && orderMatchesPositionSide(order, positionSide)
+    ));
     if (!stale.length) return;
     await cancelStaleOrders(symbol, stale);
     api.clearAccountCache();
-    onMutatedCallback?.();
+    notifier.notify({ force: true });
 }
 
 async function evaluateExceededWait(key) {
@@ -565,7 +572,7 @@ async function evaluateExceededWait(key) {
     const rule = resolved?.rule;
     if (!rule?.autoTp && !wait.manualWait) {
         await clearExceededWait(key);
-        onMutatedCallback?.();
+        notifier.notify({ force: true });
         return;
     }
 
@@ -584,16 +591,13 @@ async function evaluateExceededWait(key) {
             const currentWait = exceededWaits.get(key);
             if (!currentWait) return;
 
-            const rawPositions = await api.positionRiskFresh();
-            const found = pickPosition(rawPositions, currentWait.symbol, currentWait.positionSide);
-            if (!found) {
-                positions.delete(key);
-                await clearExceededWait(key);
-                onMutatedCallback?.();
-                return;
-            }
-            const pos = { ...found, key, symbol: currentWait.symbol };
-            positions.set(key, pos);
+            const pos = await tracker.refreshFreshPosition(key, {
+                onMissing: async () => {
+                    await clearExceededWait(key);
+                    notifier.notify({ force: true });
+                },
+            });
+            if (!pos) return;
 
             const latestResolved = resolveRuleForPosition(config.rules, pos);
             const activeRule = latestResolved?.rule;
@@ -610,41 +614,24 @@ async function evaluateExceededWait(key) {
                 activeChase = Boolean(currentWait.chaseOnReturn);
             } else {
                 await clearExceededWait(key);
-                onMutatedCallback?.();
+                notifier.notify({ force: true });
                 return;
             }
 
-            const [info, mark, ticker, book, openOrders] = await Promise.all([
-                api.symbolInfo(pos.symbol),
-                api.markPrice(pos.symbol).catch(() => null),
-                api.tickerPrice(pos.symbol).catch(() => null),
-                api.bookTicker(pos.symbol).catch(() => null),
-                api.openOrders(pos.symbol),
-            ]);
-            const confirmLast = ticker?.price || latest.LAST;
-            if (ticker?.price) setLastPrice(pos.symbol, ticker.price);
-
-            const rules = toSymbolRules(info);
-            const basePlan = buildTakeProfitPlan({
+            const prepared = await prepareTpPlanAndAdjustment({
                 position: pos,
-                delta: tpDelta,
-                unit: tpUnit,
-                rules,
-                markPrice: mark?.markPrice ?? null,
-                clientOrderId: tpClientOrderId(++tpSequence),
-                timeInForce: rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC',
-            });
-            if (!basePlan.ok) return;
-
-            let configDirty = prunePlacedOrders(pos.symbol, pos.positionSide, openOrders);
-            const adj = planTakeProfitAdjustment({
-                openOrders,
-                position: pos,
-                targetPrice: basePlan.price,
-                rules,
-                placedOrders: config.placedOrders,
+                tpDelta,
+                tpUnit,
+                timeInForce: (rules) => (rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC'),
                 forceReplaceModified: false,
+                includeBook: true,
             });
+            if (!prepared.ok) return;
+
+            const { rules, ticker, book, adj, plan: finalPlan } = prepared;
+            let { configDirty } = prepared;
+            const confirmLast = ticker?.price || latest.LAST;
+
             if (adj.action === 'SKIP' || adj.action === 'KEEP') {
                 await clearExceededWait(key);
                 if (adj.action === 'SKIP' && adj.cancelOrders.length) {
@@ -653,23 +640,9 @@ async function evaluateExceededWait(key) {
                     configDirty = true;
                 }
                 if (configDirty) await saveConfig();
-                onMutatedCallback?.();
+                notifier.notify({ force: true });
                 return;
             }
-
-            const finalPlan = adj.targetQty === basePlan.quantity
-                ? basePlan
-                : buildTakeProfitPlan({
-                    position: pos,
-                    delta: tpDelta,
-                    unit: tpUnit,
-                    rules,
-                    markPrice: mark?.markPrice ?? null,
-                    clientOrderId: tpClientOrderId(++tpSequence),
-                    targetQty: adj.targetQty,
-                    timeInForce: rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC',
-                });
-            if (!finalPlan.ok) return;
 
             currentWait.targetPrice = finalPlan.price;
             currentWait.targetQty = finalPlan.quantity;
@@ -703,7 +676,7 @@ async function evaluateExceededWait(key) {
                 });
                 if (!placed.ok) {
                     if (configDirty) await saveConfig();
-                    lastStatus = { at: Date.now(), message: `익절 Chase 발주 실패(${pos.symbol}): ${placed.reason}` };
+                    notifier.setStatus(`익절 Chase 발주 실패(${pos.symbol}): ${placed.reason}`);
                     return;
                 }
                 exceededWaits.delete(key);
@@ -718,11 +691,7 @@ async function evaluateExceededWait(key) {
                 await saveConfig();
                 api.clearAccountCache();
                 await watchService.syncStreams().catch(() => {});
-                lastStatus = {
-                    at: Date.now(),
-                    message: `${pos.symbol} 초과 복귀 GTX Chase 시작: ${placed.orderSide} ${finalPlan.quantity} @ ${placed.price}`,
-                };
-                onMutatedCallback?.();
+                recordTpStatus(`${pos.symbol} 초과 복귀 GTX Chase 시작: ${placed.orderSide} ${finalPlan.quantity} @ ${placed.price}`, { notify: true });
                 return;
             }
 
@@ -754,15 +723,11 @@ async function evaluateExceededWait(key) {
                 tpDelta: String(tpDelta),
                 tpUnit,
             });
-            lastStatus = {
-                at: Date.now(),
-                message: `${pos.symbol} 초과 복귀 지정가 익절 발주: ${finalPlan.orderSide} ${finalPlan.quantity} @ ${finalPlan.price}`,
-            };
-            onMutatedCallback?.();
+            recordTpStatus(`${pos.symbol} 초과 복귀 지정가 익절 발주: ${finalPlan.orderSide} ${finalPlan.quantity} @ ${finalPlan.price}`, { notify: true });
         });
     } catch (error) {
         if (!(error instanceof MutexBusyError)) {
-            lastStatus = { at: Date.now(), message: `익절 복귀 감시 실패(${wait.symbol}): ${error.message}` };
+            notifier.setStatus(`익절 복귀 감시 실패(${wait.symbol}): ${error.message}`);
         }
     }
 }
@@ -771,7 +736,7 @@ async function handleAccountPositions(rawPositions) {
     await ensureReady();
     if (!(await hasCredentials())) return;
     const parsed = parseAccountUpdatePositions(rawPositions);
-    if (parsed.length) onMutatedCallback?.();
+    if (parsed.length) notifier.notify({ force: true });
     let streamsChanged = false;
     for (const pos of parsed) {
         const resolved = resolveRuleForPosition(config.rules, pos);
@@ -813,10 +778,10 @@ async function handleAccountPositions(rawPositions) {
             const result = await exec.operationLock.run('tp-auto', () =>
                 syncTakeProfitWithPosition({ position: pos, tpDelta: rule.tpDelta, tpUnit: unit }),
             );
-            lastStatus = { at: Date.now(), message: result.message };
+            notifier.setStatus(result.message);
         } catch (error) {
             if (!(error instanceof MutexBusyError)) {
-                lastStatus = { at: Date.now(), message: `자동 익절 실패(${pos.symbol}): ${error.message}` };
+                notifier.setStatus(`자동 익절 실패(${pos.symbol}): ${error.message}`);
             }
         }
     }
@@ -870,10 +835,10 @@ async function reconcileActiveRules(onlyKeys = null) {
                     manualWait,
                 }),
             );
-            lastStatus = { at: Date.now(), message: result.message };
+            notifier.setStatus(result.message);
         } catch (error) {
             if (!(error instanceof MutexBusyError)) {
-                lastStatus = { at: Date.now(), message: `자동 익절 실패(${raw.symbol}): ${error.message}` };
+                notifier.setStatus(`자동 익절 실패(${raw.symbol}): ${error.message}`);
             }
         }
     }
@@ -882,33 +847,20 @@ async function reconcileActiveRules(onlyKeys = null) {
 async function handleOrderEvent(order) {
     await ensureReady();
     const orderId = String(order?.i ?? '');
-    const clientOrderId = String(order?.c ?? '');
     const symbol = order?.s;
     const positionSide = order?.ps || 'BOTH';
     const key = symbol ? positionKeyOf(symbol, positionSide) : '';
     const status = order?.X;
-    const isTp = isManagedTakeProfitOrder({ clientOrderId });
-    const isSl = typeof clientOrderId === 'string' && clientOrderId.startsWith('chs-sl-');
+    const isTp = isManagedTakeProfitOrder(order);
+    const isSl = isManagedStopLossOrder(order);
 
-    let chaseKey = null;
-    for (const [k, active] of activeChaseOrders.entries()) {
-        if ((clientOrderId && active.clientOrderId === clientOrderId) || active.orderId === orderId) {
-            chaseKey = k;
-            break;
+    const matched = matchTrackedOrderEvent(order, activeChaseOrders.entries());
+    if (matched) {
+        const { key: chaseKey, active } = matched;
+        if (order?.p && config.placedOrders?.[orderId]) {
+            config.placedOrders[orderId].price = String(order.p);
         }
-    }
-    if (chaseKey) {
-        const active = activeChaseOrders.get(chaseKey);
-        if (order?.p) {
-            active.price = String(order.p);
-            if (config.placedOrders?.[orderId]) {
-                config.placedOrders[orderId].price = String(order.p);
-            }
-        }
-        if (order?.z !== undefined) active.executedQty = String(order.z);
-        if (status) active.status = status;
-
-        if (isTerminalOrderStatus(status)) {
+        if (syncActiveOrderEvent(active, order)) {
             await settleTerminalTpChase({
                 key: chaseKey,
                 symbol,
@@ -937,11 +889,7 @@ async function handleOrderEvent(order) {
                 lastSynced.delete(key);
                 await clearExceededWait(key);
             }
-            lastStatus = {
-                at: Date.now(),
-                message: `${symbol} 익절 체결 완료 (${order.p})`,
-            };
-            onMutatedCallback?.();
+            recordTpStatus(`${symbol} 익절 체결 완료 (${order.p})`, { notify: true });
         }
         return;
     }
@@ -963,11 +911,7 @@ async function handleOrderEvent(order) {
 
         lastSynced.delete(key);
         scheduleCancelGraceRecheck(key, CANCEL_GRACE_MS);
-        lastStatus = {
-            at: Date.now(),
-            message: `${symbol} 익절 주문 취소 감지 — 15초 후 미커버 물량 재계산`,
-        };
-        onMutatedCallback?.();
+        recordTpStatus(`${symbol} 익절 주문 취소 감지 — 15초 후 미커버 물량 재계산`, { notify: true });
         return;
     }
 
@@ -994,11 +938,7 @@ async function handleOrderEvent(order) {
 
     lastSynced.delete(key);
     scheduleCancelGraceRecheck(key, AMEND_RECHECK_MS);
-    lastStatus = {
-        at: Date.now(),
-        message: `${symbol} 익절 주문 수량 수정 감지 — 2초 후 미커버 물량 재계산`,
-    };
-    onMutatedCallback?.();
+    recordTpStatus(`${symbol} 익절 주문 수량 수정 감지 — 2초 후 미커버 물량 재계산`, { notify: true });
 }
 
 export function ensureReady() {
@@ -1037,30 +977,13 @@ export async function setConfig({ rules } = {}) {
 }
 
 export function syncSnapshotPositions(enrichedPositions) {
-    if (!Array.isArray(enrichedPositions)) return;
-    const presentKeys = new Set();
-    let streamsChanged = false;
-    for (const pos of enrichedPositions) {
-        presentKeys.add(pos.key);
-        positions.set(pos.key, {
-            key: pos.key,
-            symbol: pos.symbol,
-            positionSide: pos.positionSide,
-            direction: pos.direction,
-            sizeAbs: pos.sizeAbs,
-            entryPrice: pos.entryPrice,
-        });
-        if (pos.lastPrice && !latestPrices.get(pos.symbol)?.lastAt) {
-            setLastPrice(pos.symbol, pos.lastPrice);
-        }
-    }
-    for (const key of [...positions.keys()]) {
-        if (!presentKeys.has(key)) {
-            positions.delete(key);
-            if (exceededWaits.delete(key)) streamsChanged = true;
-            if (activeChaseOrders.delete(key)) streamsChanged = true;
-        }
-    }
+    const streamsChanged = tracker.syncSnapshotPositions(enrichedPositions, {
+        onRemoved: (key) => {
+            const waitRemoved = exceededWaits.delete(key);
+            const chaseRemoved = activeChaseOrders.delete(key);
+            return waitRemoved || chaseRemoved;
+        },
+    });
     if (streamsChanged) {
         watchService.syncStreams().catch(() => {});
     }
@@ -1092,39 +1015,33 @@ export function status() {
         privateStream: watchService.privateStreamState(),
         exceededWaits: waitEntries,
         activeChaseOrders: chaseEntries,
-        lastStatus,
+        lastStatus: notifier.getLastStatus(),
     };
 }
 
 export async function placeTakeProfitNow({ key, tpDelta, tpUnit = 'USD', tpExceededChase = null }) {
-    await ensureReady();
-    if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
-    const { symbol, positionSide } = splitPositionKey(key);
-    if (!symbol) return { kind: 'REJECTED', message: '선택된 포지션이 없습니다' };
-    clearCancelGrace(key);
-
-    return exec.operationLock.run('tp-place', async () => {
-        const rawPositions = await api.positionRiskFresh();
-        const found = pickPosition(rawPositions, symbol, positionSide);
-        if (!found) {
-            positions.delete(key);
-            await clearExceededWait(key);
-            return { kind: 'REJECTED', message: `보유 중인 포지션이 없습니다 (${symbol} ${positionSide})` };
-        }
-        const position = { ...found, key, symbol };
-        positions.set(key, position);
-        return syncTakeProfitWithPosition({
-            position,
-            tpDelta,
-            tpUnit,
-            tpExceededChase,
-            forceReplaceModified: true,
-            manualWait: true,
-        });
-    }).catch((error) => {
-        if (error instanceof MutexBusyError) {
-            return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };
-        }
-        throw error;
+    return runLockedPositionCommand({
+        lockName: 'tp-place',
+        key,
+        ensureReady,
+        handler: async ({ key: targetKey, symbol, positionSide }) => {
+            clearCancelGrace(targetKey);
+            const position = await tracker.refreshFreshPosition(targetKey, {
+                onMissing: async () => {
+                    await clearExceededWait(targetKey);
+                },
+            });
+            if (!position) {
+                return { kind: 'REJECTED', message: `보유 중인 포지션이 없습니다 (${symbol} ${positionSide})` };
+            }
+            return syncTakeProfitWithPosition({
+                position,
+                tpDelta,
+                tpUnit,
+                tpExceededChase,
+                forceReplaceModified: true,
+                manualWait: true,
+            });
+        },
     });
 }

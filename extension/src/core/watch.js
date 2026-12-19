@@ -1,10 +1,8 @@
 import * as D from './decimal.js';
+import { OPEN_ORDER_STATUSES as OPEN_STATUSES, sameOrder } from './chase.js';
 
-const OPEN_STATUSES = new Set(['NEW', 'PARTIALLY_FILLED']);
 const ACTIVE_STATES = new Set(['ARMED', 'TRIGGERED', 'CHASING']);
-const DECIMAL_ORDER_FIELDS = new Set(['price', 'origQty', 'executedQty']);
 const STREAM_BASE = 'wss://fstream.binance.com';
-const ORDER_FIELDS = ['orderId', 'symbol', 'side', 'positionSide', 'type', 'timeInForce', 'reduceOnly', 'price', 'origQty', 'executedQty', 'status'];
 const STOP_CANCELLED_REASON = '전체 정지 뒤 취소됨';
 
 function decimal(value) {
@@ -25,11 +23,7 @@ export function createSerialQueue() {
     };
 }
 
-function decimalText(value) {
-    const raw = D.format(value, D.SCALE);
-    if (!raw.includes('.')) return raw;
-    return raw.replace(/0+$/, '').replace(/\.$/, '');
-}
+const decimalText = (value) => D.trimDecimalText(value, D.SCALE);
 
 function decimalAbs(value) {
     const parsed = decimal(value);
@@ -44,13 +38,7 @@ function decimalEqual(a, b) {
     }
 }
 
-function orderChanges(expected, actual) {
-    return ORDER_FIELDS.filter((field) => {
-        if (DECIMAL_ORDER_FIELDS.has(field)) return !decimalEqual(expected?.[field], actual?.[field]);
-        if (field === 'orderId') return String(expected?.[field]) !== String(actual?.[field]);
-        return expected?.[field] !== actual?.[field];
-    });
-}
+const orderChanges = sameOrder;
 
 function copyWatch(watch) {
     return {

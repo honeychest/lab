@@ -1,16 +1,20 @@
 // 메시지 라우팅. content script 는 여기에 요청만 보내고 키는 절대 받지 않는다.
 
 import * as api from './binance.js';
+import { positionKeyOf } from '../core/chase.js';
+import { toSymbolRules } from '../core/filters.js';
+import { isManagedStopLossOrder } from '../core/stop-loss.js';
+import { autoRuleSchema, isManagedTakeProfitOrder } from '../core/take-profit.js';
 import { isCloseOrder, pickPosition, pnlAt } from '../core/watch.js';
 import * as D from '../core/decimal.js';
-import { decimalsOf } from '../core/decimal.js';
-import { autoRuleSchema } from '../core/take-profit.js';
+import { decimalsOf, trimDecimalText } from '../core/decimal.js';
 import { validateExpectedPnlOrders } from '../core/expected-pnl-validation.js';
 import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
 import * as autoVol from './auto-vol.js';
+import * as autoBreakout from './auto-breakout.js';
 import * as positionGuard from './position-guard.js';
 
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
@@ -53,7 +57,7 @@ const invalidateSnapshots = () => {
     schedulePanelNotify('AUTO_DIRTY');
 };
 
-const AUTO_STRATEGIES = [autoTp, autoSl, autoVol, positionGuard];
+const AUTO_STRATEGIES = [autoTp, autoSl, autoVol, autoBreakout, positionGuard];
 
 for (const strategy of AUTO_STRATEGIES) {
     strategy.setOnMutated((strategy === autoVol || strategy === positionGuard)
@@ -138,6 +142,12 @@ async function handle(message, _sender) {
             return autoVol.updateConfig(message.config || message, { mirrorOpposite: Boolean(message.mirrorOpposite) });
         case 'VOL_STOP':
             return autoVol.stop(message);
+        case 'BREAKOUT_START':
+            return autoBreakout.start(message.config || message);
+        case 'BREAKOUT_UPDATE_CONFIG':
+            return autoBreakout.updateConfig(message.config || message);
+        case 'BREAKOUT_STOP':
+            return autoBreakout.stop(message);
         default:
             return { kind: 'FAILED', message: `알 수 없는 요청입니다: ${message?.kind}` };
     }
@@ -168,7 +178,7 @@ async function displayPositions() {
             })
             .catch(() => {
                 if (gen === snapshotGeneration) {
-                    positionDisplayCache = { at: Date.now(), value: null };
+                    positionDisplayCache = { at: 0, value: null };
                 }
                 return null;
             })
@@ -180,15 +190,10 @@ async function displayPositions() {
     return positionDisplayPending;
 }
 
-function decimalText(value) {
-    const raw = D.format(value, D.SCALE);
-    return raw.includes('.') ? raw.replace(/0+$/, '').replace(/\.$/, '') : raw;
-}
-
 function remainingQuantity(order) {
     try {
         const left = D.fromString(order?.origQty) - D.fromString(order?.executedQty ?? '0');
-        return left > 0n ? decimalText(left) : null;
+        return left > 0n ? trimDecimalText(left) : null;
     } catch {
         return null;
     }
@@ -200,7 +205,7 @@ function expectedPnlForOrder(order, positions) {
     const qtyLeft = remainingQuantity(order);
     if (!position || !qtyLeft) return null;
     try {
-        return decimalText(pnlAt({ ...position, sizeAbs: qtyLeft }, order.price));
+        return trimDecimalText(pnlAt({ ...position, sizeAbs: qtyLeft }, order.price));
     } catch {
         return null;
     }
@@ -212,7 +217,10 @@ async function autoSnapshot(message = {}) {
         (Array.isArray(message?.symbols) ? message.symbols : [])
             .filter((s) => typeof s === 'string' && /^[A-Z0-9]{4,20}$/.test(s)),
     )].sort();
-    const cacheKey = extraSymbols.join(',');
+    const targetSymbol = typeof message?.targetSymbol === 'string' && /^[A-Z0-9]{4,20}$/.test(message.targetSymbol)
+        ? message.targetSymbol
+        : (extraSymbols[0] || null);
+    const cacheKey = `${targetSymbol || ''}|${extraSymbols.join(',')}`;
     if (
         autoSnapshotCache.value
         && autoSnapshotCache.cacheKey === cacheKey
@@ -223,7 +231,7 @@ async function autoSnapshot(message = {}) {
     if (autoSnapshotPending && autoSnapshotPendingKey === cacheKey) return autoSnapshotPending;
     const gen = snapshotGeneration;
     autoSnapshotPendingKey = cacheKey;
-    const pending = buildAutoSnapshot(extraSymbols)
+    const pending = buildAutoSnapshot(extraSymbols, targetSymbol)
         .then((value) => {
             if (gen === snapshotGeneration) {
                 autoSnapshotCache = { at: Date.now(), cacheKey, value };
@@ -240,7 +248,7 @@ async function autoSnapshot(message = {}) {
     return autoSnapshotPending;
 }
 
-async function buildAutoSnapshot(extraSymbols = []) {
+async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
     const [mode, positions] = await Promise.all([
         api.positionMode(),
         displayPositions(),
@@ -253,14 +261,14 @@ async function buildAutoSnapshot(extraSymbols = []) {
         const hasPosition = positionSymbols.has(symbol);
         const [last, mark, info, orders] = await Promise.all([
             api.tickerPrice(symbol).catch(() => null),
-            hasPosition ? api.premiumIndex(symbol).catch(() => null) : Promise.resolve(null),
+            hasPosition ? api.markPrice(symbol).catch(() => null) : Promise.resolve(null),
             api.symbolInfo(symbol).catch(() => null),
             hasPosition ? api.openOrders(symbol).catch(() => []) : Promise.resolve([]),
         ]);
-        const lotFilter = info?.filters?.find((f) => f.filterType === 'LOT_SIZE');
-        const tickSize = info?.filters?.find((f) => f.filterType === 'PRICE_FILTER')?.tickSize;
-        const stepSize = lotFilter?.stepSize;
-        const minQty = lotFilter?.minQty;
+        const rules = info ? toSymbolRules(info) : {};
+        const tickSize = rules.tickSize;
+        const stepSize = rules.stepSize;
+        const minQty = rules.minQty;
         return [symbol, {
             lastPrice: last?.price ?? null,
             markPrice: mark?.markPrice ?? null,
@@ -278,17 +286,16 @@ async function buildAutoSnapshot(extraSymbols = []) {
         let pnlLast = null;
         let pnlMark = null;
         try {
-            if (meta.lastPrice) pnlLast = decimalText(pnlAt(pos, meta.lastPrice));
+            if (meta.lastPrice) pnlLast = trimDecimalText(pnlAt(pos, meta.lastPrice));
         } catch { pnlLast = null; }
         try {
-            if (meta.markPrice) pnlMark = decimalText(pnlAt(pos, meta.markPrice));
+            if (meta.markPrice) pnlMark = trimDecimalText(pnlAt(pos, meta.markPrice));
         } catch { pnlMark = null; }
         const managedOrders = (meta.orders || [])
-            .filter((order) => {
-                if (pos.positionSide !== 'BOTH' && order.positionSide !== pos.positionSide) return false;
-                const cid = String(order.clientOrderId || '');
-                return cid.startsWith('chs-tp-') || cid.startsWith('chs-sl-');
-            })
+            .filter((order) => (
+                (pos.positionSide === 'BOTH' || order.positionSide === pos.positionSide)
+                && (isManagedTakeProfitOrder(order) || isManagedStopLossOrder(order))
+            ))
             .map((order) => ({
                 orderId: order.orderId,
                 clientOrderId: order.clientOrderId,
@@ -301,7 +308,7 @@ async function buildAutoSnapshot(extraSymbols = []) {
                 status: order.status,
             }));
         return {
-            key: `${pos.symbol}:${pos.positionSide}`,
+            key: positionKeyOf(pos.symbol, pos.positionSide),
             symbol: pos.symbol,
             positionSide: pos.positionSide,
             direction: pos.direction,
@@ -319,10 +326,14 @@ async function buildAutoSnapshot(extraSymbols = []) {
             managedOrders,
         };
     });
-    autoTp.syncSnapshotPositions(enriched);
-    autoSl.syncSnapshotPositions(enriched);
+    if (hasValidPositions) {
+        autoTp.syncSnapshotPositions(enriched);
+        autoSl.syncSnapshotPositions(enriched);
+    }
+    const breakoutTargetSymbol = targetSymbol || extraSymbols[0] || null;
     return {
         kind: 'AUTO_SNAPSHOT',
+        targetSymbol: breakoutTargetSymbol,
         positionMode: mode,
         positions: enriched,
         marketMeta: Object.fromEntries([...bySymbol.entries()].map(([symbol, meta]) => [symbol, {
@@ -335,6 +346,7 @@ async function buildAutoSnapshot(extraSymbols = []) {
         }])),
         autoTpStatus: autoTp.status(),
         autoSlStatus: autoSl.status(),
+        autoBreakoutStatus: autoBreakout.status(breakoutTargetSymbol),
         guard: {
             ...positionGuard.getConfig(),
             exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
@@ -390,8 +402,7 @@ async function expectedPnl(orders) {
     const list = validation.orders;
     const priceDecimals = new Map(await Promise.all([...new Set(list.map((order) => order.symbol))].map(async (symbol) => {
         try {
-            const info = await api.symbolInfo(symbol);
-            const tickSize = info.filters?.find((filter) => filter.filterType === 'PRICE_FILTER')?.tickSize;
+            const { tickSize } = toSymbolRules(await api.symbolInfo(symbol));
             return [symbol, typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null];
         } catch {
             return [symbol, null];
