@@ -1,134 +1,115 @@
-// 수동 Post-Only(GTX) 주문 탭 뷰: A) 입력 지정가 GTX 발주, B) 현재 1호가 즉시 GTX 발주(선택 Chase).
+// 독립 드래그 가능 초소형 수동 Post-Only(GTX) 플로팅 미니 창: 가격·수량·진입/청산·롱/숏·지정가 GTX / 1호가 GTX.
 
 import { send } from '../messaging.js';
-import { formatFinalUsdTag, formatPrice, formatQuantity } from '../format.js';
+import { formatPrice, formatQuantity } from '../format.js';
 import { quoteStrategyFor } from '../../core/order-strategy.js';
 import {
+    applyPosition,
     el,
+    enableDrag,
     makeActionButton,
-    makeAutoField,
     makeCheckLabel,
     makeNumInput,
-    makeSelectBox,
-    setRichText,
 } from '../dom.js';
 
-const INTENT_OPTIONS = [
-    ['ENTRY', '신규 진입 (Open)'],
-    ['CLOSE', '포지션 청산 (Close)'],
-];
-
-const DIR_OPTIONS = [
-    ['LONG', 'LONG'],
-    ['SHORT', 'SHORT'],
-];
-
-export function buildGtxView({
+export function buildGtxMiniPanel({
     state,
-    renderData,
-    updateMessageBanner,
-    reclampPosition,
+    savePrefs,
     refreshGtxSnapshot,
+    onToggleOpen,
 }) {
-    const wrap = el('div', 'auto-wrap');
+    const miniRoot = el('div', 'gtx-mini-panel');
+    miniRoot.hidden = true;
 
-    // 0) 공통 주문 설정 카드 (구분 · 방향 · 수량 · 실시간 1호가)
-    const commonCard = el('div', 'auto-card');
-    const commonHead = el('div', 'auto-card-head');
-    commonHead.append(el('span', 'auto-title', '수동 Post-Only 주문 (Maker 100%)'));
-    const sideBadge = el('span', 'auto-badge long', 'BUY');
-    commonHead.append(sideBadge);
+    const posAdapter = {
+        get position() {
+            return state.gtxMiniPos;
+        },
+        set position(value) {
+            state.gtxMiniPos = value;
+        },
+    };
 
-    const quoteBar = el('div', 'gtx-quote-bar');
-    const bidText = el('span', 'gtx-quote-bid', 'Bid1 -');
-    const askText = el('span', 'gtx-quote-ask', 'Ask1 -');
-    const spreadText = el('span', 'gtx-quote-spread', '스프레드 -');
-    quoteBar.append(bidText, askText, spreadText);
+    // 1. 드래그 헤더: 심볼 + 실시간 Bid1/Ask1 + 닫기
+    const head = el('div', 'gtx-mini-head');
+    const symEl = el('span', 'gtx-mini-sym', '-');
+    const quoteWrap = el('span', 'gtx-mini-quotes');
+    const bidEl = el('span', 'gtx-quote-bid', '-');
+    const sepEl = el('span', 'gtx-quote-sep', '/');
+    const askEl = el('span', 'gtx-quote-ask', '-');
+    quoteWrap.append(bidEl, sepEl, askEl);
+    const closeBtn = makeActionButton('×', 'gtx-mini-close');
+    closeBtn.title = '미니 GTX 창 닫기';
+    closeBtn.addEventListener('click', () => onToggleOpen?.(false));
+    head.append(symEl, quoteWrap, closeBtn);
+    enableDrag(head, miniRoot, posAdapter, savePrefs);
 
-    const commonGrid = el('div', 'auto-grid-2');
-    const intentSelect = makeSelectBox(INTENT_OPTIONS, 'ENTRY', 'auto-select wide');
-    const dirSelect = makeSelectBox(DIR_OPTIONS, 'LONG', 'auto-select wide');
+    // 2. 토글 줄: [진입 | 청산] + [LONG | SHORT]
+    const segRow = el('div', 'gtx-mini-seg-row');
+    const intentGroup = el('div', 'gtx-seg');
+    const entryPill = makeActionButton('진입', 'gtx-seg-btn on');
+    const closePill = makeActionButton('청산', 'gtx-seg-btn');
+    intentGroup.append(entryPill, closePill);
+
+    const dirGroup = el('div', 'gtx-seg');
+    const longPill = makeActionButton('LONG', 'gtx-seg-btn long on');
+    const shortPill = makeActionButton('SHORT', 'gtx-seg-btn short');
+    dirGroup.append(longPill, shortPill);
+    segRow.append(intentGroup, dirGroup);
+
+    // 3. 입력 줄: [가격 + 1호가채움] + [수량 + 전량]
+    const inputRow = el('div', 'gtx-mini-inputs');
+
+    const priceBox = el('label', 'gtx-mini-field');
+    priceBox.append(el('span', 'gtx-mini-lbl', '가'));
+    const priceInput = makeNumInput({ value: '', step: 'any', min: '0', placeholder: '지정가' });
+    const fillBboBtn = makeActionButton('1', 'gtx-mini-inline-btn');
+    fillBboBtn.title = '현재 1호가 입력';
+    priceBox.append(priceInput, fillBboBtn);
+
+    const qtyBox = el('label', 'gtx-mini-field');
+    qtyBox.append(el('span', 'gtx-mini-lbl', '량'));
     const qtyInput = makeNumInput({ value: '0.02', step: 'any', min: '0', placeholder: '수량' });
-    const qtyField = makeAutoField('주문 수량', qtyInput);
-    qtyField.classList.add('span-2');
-    commonGrid.append(
-        makeAutoField('구분', intentSelect),
-        makeAutoField('포지션 방향', dirSelect),
-        qtyField,
-    );
+    const maxQtyBtn = makeActionButton('전', 'gtx-mini-inline-btn');
+    maxQtyBtn.title = '보유 수량 전량 입력';
+    maxQtyBtn.hidden = true;
+    qtyBox.append(qtyInput, maxQtyBtn);
 
-    const closePresetsRow = el('div', 'auto-inline spread');
-    const heldPosHint = el('span', 'auto-hint', '');
-    const closePresets = el('div', 'auto-presets');
-    for (const [ratio, label] of [[0.25, '25%'], [0.5, '50%'], [1, '전량']]) {
-        const pBtn = makeActionButton(label, 'auto-preset');
-        pBtn.addEventListener('click', () => {
-            const matchedPos = findMatchingPosition();
-            if (!matchedPos) return;
-            const raw = Number(matchedPos.sizeAbs) * ratio;
-            const stepDecimals = state.gtxSnapshot?.stepDecimals;
-            const qtyVal = ratio === 1
-                ? matchedPos.sizeAbs
-                : (Number.isInteger(stepDecimals) ? raw.toFixed(stepDecimals) : String(raw));
-            qtyInput.value = String(Number(qtyVal) > 0 ? Number(qtyVal) : matchedPos.sizeAbs);
-            saveDraft();
-            sync();
-        });
-        closePresets.append(pBtn);
-    }
-    closePresetsRow.append(heldPosHint, closePresets);
-    commonCard.append(commonHead, quoteBar, commonGrid, closePresetsRow);
+    inputRow.append(priceBox, qtyBox);
 
-    // A) 지정가 Post-Only (입력한 가격 그대로 발주 · 블루 점선 카드)
-    const fixedCard = el('div', 'auto-card gtx-card-fixed');
-    const fixedHead = el('div', 'auto-card-head');
-    fixedHead.append(el('span', 'auto-title gtx-title-fixed', 'A. 지정가 Post-Only (입력 가격)'));
-    fixedHead.append(el('span', 'auto-badge gtx-badge-fixed', '직접 가격 지정'));
+    // 4. 두 가지 실행 버튼 (점선 아웃라인 지정가 vs 원색 솔리드 1호가)
+    const btnRow = el('div', 'gtx-mini-actions');
+    const fixedBtn = makeActionButton('지정가 GTX', 'auto-btn gtx-btn-fixed is-long');
+    const bboBtn = makeActionButton('⚡ 1호가', 'auto-btn gtx-btn-bbo is-long');
+    btnRow.append(fixedBtn, bboBtn);
 
-    const fixedInputRow = el('div', 'gtx-fixed-row');
-    const fixedPriceInput = makeNumInput({ value: '', step: 'any', min: '0', placeholder: '지정 가격' });
-    const fixedPriceField = makeAutoField('지정 가격', fixedPriceInput, '$');
-    fixedPriceField.classList.add('gtx-fixed-price-field');
-    const fillBboBtn = makeActionButton('현재 1호가 넣기', 'auto-btn gtx-fill-btn');
-    fixedInputRow.append(fixedPriceField, fillBboBtn);
+    // 5. 하단 초간단 Chase 옵션 + 결과 1줄
+    const footRow = el('div', 'gtx-mini-foot');
+    const { label: chaseLabel, checkbox: chaseCheck } = makeCheckLabel('1호가 Chase', false);
+    chaseLabel.classList.add('gtx-mini-chase');
+    const stopBtn = makeActionButton('추격정지', 'auto-btn gtx-stop-btn');
+    stopBtn.hidden = true;
+    footRow.append(chaseLabel, stopBtn);
 
-    const fixedHint = el('div', 'auto-hint', '');
-    const fixedBtn = makeActionButton('지정가 Post-Only 발주', 'auto-btn block gtx-btn-fixed');
-    fixedCard.append(fixedHead, fixedInputRow, fixedHint, fixedBtn);
+    const statusLine = el('div', 'gtx-mini-status', '');
+    statusLine.hidden = true;
 
-    // B) 1호가 즉시 Post-Only (시장 1호가 자동 발주 · 골드 고대비 카드)
-    const bboCard = el('div', 'auto-card gtx-card-bbo');
-    const bboHead = el('div', 'auto-card-head');
-    bboHead.append(el('span', 'auto-title gtx-title-bbo', 'B. 1호가 즉시 Post-Only (자동 호가)'));
-    bboHead.append(el('span', 'auto-badge gtx-badge-bbo', '⚡ 1호가 즉시'));
+    miniRoot.append(head, segRow, inputRow, btnRow, footRow, statusLine);
 
-    const bboPreview = el('div', 'gtx-bbo-preview', '현재 1호가 조회 중...');
-    const { label: bboChaseLabel, checkbox: bboChaseCheck } = makeCheckLabel('미체결 시 체결될 때까지 1호가 Chase 추적', false);
-    bboChaseLabel.classList.add('gtx-chase-check');
-
-    const bboBtnRow = el('div', 'gtx-bbo-actions');
-    const bboBtn = makeActionButton('⚡ 1호가 GTX 즉시 발주', 'auto-btn block gtx-btn-bbo');
-    const bboStopBtn = makeActionButton('Chase 정지', 'auto-btn gtx-stop-btn');
-    bboStopBtn.hidden = true;
-    bboBtnRow.append(bboBtn, bboStopBtn);
-
-    const bboActiveHint = el('div', 'auto-hint', '');
-    bboActiveHint.hidden = true;
-    bboCard.append(bboHead, bboPreview, bboChaseLabel, bboBtnRow, bboActiveHint);
-
-    const lastLine = el('div', 'auto-hint', '');
-    lastLine.hidden = true;
-    wrap.append(commonCard, fixedCard, bboCard, lastLine);
+    const uiState = {
+        intent: 'ENTRY',
+        direction: 'LONG',
+    };
 
     const saveDraft = () => {
         const sym = state.symbol;
         if (!sym) return;
         state.gtxDrafts[sym] = {
-            intent: intentSelect.value === 'CLOSE' ? 'CLOSE' : 'ENTRY',
-            direction: dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG',
+            intent: uiState.intent,
+            direction: uiState.direction,
             quantity: qtyInput.value,
-            fixedPrice: fixedPriceInput.value,
-            chase: bboChaseCheck.checked,
+            fixedPrice: priceInput.value,
+            chase: chaseCheck.checked,
         };
     };
 
@@ -136,49 +117,74 @@ export function buildGtxView({
         if (!sym) return;
         const draft = state.gtxDrafts[sym];
         if (draft) {
-            intentSelect.value = draft.intent === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-            dirSelect.value = draft.direction === 'SHORT' ? 'SHORT' : 'LONG';
+            uiState.intent = draft.intent === 'CLOSE' ? 'CLOSE' : 'ENTRY';
+            uiState.direction = draft.direction === 'SHORT' ? 'SHORT' : 'LONG';
             qtyInput.value = draft.quantity ?? '0.02';
-            fixedPriceInput.value = draft.fixedPrice ?? '';
-            bboChaseCheck.checked = Boolean(draft.chase);
+            priceInput.value = draft.fixedPrice ?? '';
+            chaseCheck.checked = Boolean(draft.chase);
         } else {
-            intentSelect.value = 'ENTRY';
-            dirSelect.value = 'LONG';
+            uiState.intent = 'ENTRY';
+            uiState.direction = 'LONG';
             qtyInput.value = '0.02';
-            fixedPriceInput.value = '';
-            bboChaseCheck.checked = false;
+            priceInput.value = '';
+            chaseCheck.checked = false;
         }
     };
 
     function findMatchingPosition() {
         const snap = state.gtxSnapshot?.symbol === state.symbol ? state.gtxSnapshot : null;
-        const dir = dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG';
-        return (snap?.positions || []).find((p) => p.direction === dir) || null;
+        return (snap?.positions || []).find((p) => p.direction === uiState.direction) || null;
     }
 
     function currentOrderSide() {
-        const intent = intentSelect.value === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-        const dir = dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG';
-        return quoteStrategyFor(intent, dir)?.orderSide || 'BUY';
+        return quoteStrategyFor(uiState.intent, uiState.direction)?.orderSide || 'BUY';
     }
 
-    fillBboBtn.addEventListener('click', () => {
-        const snap = state.gtxSnapshot?.symbol === state.symbol ? state.gtxSnapshot : null;
-        const side = currentOrderSide();
-        const bbo = side === 'BUY' ? snap?.bidPrice : snap?.askPrice;
-        if (!bbo) return;
-        fixedPriceInput.value = String(bbo);
+    entryPill.addEventListener('click', () => {
+        uiState.intent = 'ENTRY';
+        saveDraft();
+        sync();
+    });
+    closePill.addEventListener('click', () => {
+        uiState.intent = 'CLOSE';
+        saveDraft();
+        sync();
+    });
+    longPill.addEventListener('click', () => {
+        uiState.direction = 'LONG';
+        saveDraft();
+        sync();
+    });
+    shortPill.addEventListener('click', () => {
+        uiState.direction = 'SHORT';
         saveDraft();
         sync();
     });
 
-    for (const ctrl of [intentSelect, dirSelect, bboChaseCheck]) {
-        ctrl.addEventListener('change', () => {
-            saveDraft();
-            sync();
-        });
-    }
-    for (const input of [qtyInput, fixedPriceInput]) {
+    fillBboBtn.addEventListener('click', (event) => {
+        event.preventDefault();
+        const snap = state.gtxSnapshot?.symbol === state.symbol ? state.gtxSnapshot : null;
+        const bbo = currentOrderSide() === 'BUY' ? snap?.bidPrice : snap?.askPrice;
+        if (!bbo) return;
+        priceInput.value = String(bbo);
+        saveDraft();
+        sync();
+    });
+
+    maxQtyBtn.addEventListener('click', (event) => {
+        event.preventDefault();
+        const matched = findMatchingPosition();
+        if (!matched) return;
+        qtyInput.value = String(matched.sizeAbs);
+        saveDraft();
+        sync();
+    });
+
+    chaseCheck.addEventListener('change', () => {
+        saveDraft();
+        sync();
+    });
+    for (const input of [priceInput, qtyInput]) {
         input.addEventListener('input', () => {
             saveDraft();
             sync();
@@ -188,31 +194,29 @@ export function buildGtxView({
     fixedBtn.addEventListener('click', async () => {
         if (state.busy || !state.symbol) return;
         const sym = state.symbol;
-        const intent = intentSelect.value === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-        const direction = dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG';
         const quantity = Number(qtyInput.value);
-        const price = Number(fixedPriceInput.value);
+        const price = Number(priceInput.value);
         if (!(quantity > 0) || !(price > 0)) {
-            state.message = '지정 가격과 주문 수량은 0보다 커야 합니다';
-            updateMessageBanner();
+            state.gtxLastMessage = '가격과 수량을 입력하세요';
+            sync();
             return;
         }
         state.busy = true;
-        renderData();
+        sync();
         try {
             const res = await send({
                 kind: 'MANUAL_GTX_PLACE_FIXED',
                 symbol: sym,
-                intent,
-                direction,
+                intent: uiState.intent,
+                direction: uiState.direction,
                 price,
                 quantity,
             });
             if (res?.kind === 'NEED_KEY') {
                 state.needKey = true;
-                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+                state.gtxLastMessage = 'API 키가 없습니다';
             } else {
-                state.message = res?.message || '지정가 Post-Only 주문 처리 완료';
+                state.gtxLastMessage = res?.message || '지정가 발주 완료';
             }
         } finally {
             state.busy = false;
@@ -223,30 +227,28 @@ export function buildGtxView({
     bboBtn.addEventListener('click', async () => {
         if (state.busy || !state.symbol) return;
         const sym = state.symbol;
-        const intent = intentSelect.value === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-        const direction = dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG';
         const quantity = Number(qtyInput.value);
         if (!(quantity > 0)) {
-            state.message = '주문 수량은 0보다 커야 합니다';
-            updateMessageBanner();
+            state.gtxLastMessage = '수량을 입력하세요';
+            sync();
             return;
         }
         state.busy = true;
-        renderData();
+        sync();
         try {
             const res = await send({
                 kind: 'MANUAL_GTX_PLACE_BBO',
                 symbol: sym,
-                intent,
-                direction,
+                intent: uiState.intent,
+                direction: uiState.direction,
                 quantity,
-                chase: Boolean(bboChaseCheck.checked),
+                chase: Boolean(chaseCheck.checked),
             });
             if (res?.kind === 'NEED_KEY') {
                 state.needKey = true;
-                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+                state.gtxLastMessage = 'API 키가 없습니다';
             } else {
-                state.message = res?.message || '1호가 Post-Only 주문 처리 완료';
+                state.gtxLastMessage = res?.message || '1호가 발주 완료';
             }
         } finally {
             state.busy = false;
@@ -254,13 +256,13 @@ export function buildGtxView({
         await refreshGtxSnapshot({ silent: true, keepMessage: true });
     });
 
-    bboStopBtn.addEventListener('click', async () => {
+    stopBtn.addEventListener('click', async () => {
         if (state.busy || !state.symbol) return;
         state.busy = true;
-        renderData();
+        sync();
         try {
             const res = await send({ kind: 'MANUAL_GTX_STOP', symbol: state.symbol });
-            state.message = res?.message || '1호가 GTX Chase 정지';
+            state.gtxLastMessage = res?.message || 'Chase 정지됨';
         } finally {
             state.busy = false;
         }
@@ -268,91 +270,68 @@ export function buildGtxView({
     });
 
     function sync() {
+        const visible = Boolean(state.gtxMiniOpen && state.symbol);
+        miniRoot.hidden = !visible;
+        if (!visible) return;
+
         const sym = state.symbol;
-        const snap = sym && state.gtxSnapshot?.symbol === sym ? state.gtxSnapshot : null;
-        if (sym && state.gtxLoadedSymbol !== sym) {
+        const snap = state.gtxSnapshot?.symbol === sym ? state.gtxSnapshot : null;
+        if (state.gtxLoadedSymbol !== sym) {
             loadForSymbol(sym);
             state.gtxLoadedSymbol = sym;
         }
 
-        const intent = intentSelect.value === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-        const direction = dirSelect.value === 'SHORT' ? 'SHORT' : 'LONG';
-        const orderSide = quoteStrategyFor(intent, direction)?.orderSide || 'BUY';
-        const isBuy = orderSide === 'BUY';
-        dirSelect.className = `auto-select wide ${direction === 'SHORT' ? 'short' : 'long'}`;
-        sideBadge.textContent = `${intent === 'CLOSE' ? '청산' : '진입'} · ${orderSide} (${isBuy ? '매수' : '매도'})`;
-        sideBadge.className = `auto-badge ${isBuy ? 'long' : 'short'}`;
-
+        symEl.textContent = sym;
         const decimals = snap?.priceDecimals ?? null;
         const bidStr = snap?.bidPrice ? formatPrice(String(snap.bidPrice), decimals) : '-';
         const askStr = snap?.askPrice ? formatPrice(String(snap.askPrice), decimals) : '-';
-        const spreadNum = (snap?.bidPrice && snap?.askPrice)
-            ? Number(snap.askPrice) - Number(snap.bidPrice)
-            : null;
-        bidText.textContent = `Bid1 ${bidStr}`;
-        askText.textContent = `Ask1 ${askStr}`;
-        spreadText.textContent = (spreadNum !== null && Number.isFinite(spreadNum))
-            ? `폭 ${spreadNum.toFixed(decimals ?? 2)}$`
-            : '스프레드 -';
+        bidEl.textContent = bidStr;
+        askEl.textContent = askStr;
+
+        entryPill.classList.toggle('on', uiState.intent === 'ENTRY');
+        closePill.classList.toggle('on', uiState.intent === 'CLOSE');
+        longPill.classList.toggle('on', uiState.direction === 'LONG');
+        shortPill.classList.toggle('on', uiState.direction === 'SHORT');
+
+        const orderSide = currentOrderSide();
+        const isBuy = orderSide === 'BUY';
+        const sideClass = isBuy ? 'is-long' : 'is-short';
 
         const matchedPos = findMatchingPosition();
-        closePresetsRow.hidden = intent !== 'CLOSE' || !matchedPos;
-        if (intent === 'CLOSE' && matchedPos) {
-            heldPosHint.textContent = `${direction} 보유 ${formatQuantity(matchedPos.sizeAbs)} (${formatPrice(matchedPos.entryPrice, decimals)})`;
+        maxQtyBtn.hidden = uiState.intent !== 'CLOSE' || !matchedPos;
+        if (matchedPos) {
+            maxQtyBtn.title = `보유 ${formatQuantity(matchedPos.sizeAbs)} 전량 입력`;
         }
 
         const qtyVal = Number(qtyInput.value);
-        const fixedPriceVal = Number(fixedPriceInput.value);
-        const fixedUsdTag = formatFinalUsdTag(qtyVal, fixedPriceVal, null);
-        if (fixedPriceVal > 0 && qtyVal > 0) {
-            setRichText(
-                fixedHint,
-                `입력가 ${fixedPriceVal} 그대로 Post-Only(${orderSide}) ${qtyVal}${fixedUsdTag ? ` (${fixedUsdTag})` : ''} 대기 · 상대 호가 겹치면 즉시 취소`,
-            );
-            fixedBtn.textContent = `[지정가 GTX] ${orderSide} ${qtyVal} @ ${fixedPriceVal} 발주`;
-        } else {
-            setRichText(fixedHint, '직접 입력한 가격에만 Maker로 주문합니다 (즉시 체결 방어)');
-            fixedBtn.textContent = `[지정가 GTX] 입력 가격으로 ${orderSide} 발주`;
-        }
-        fixedBtn.disabled = state.busy || state.needKey || !sym || !(qtyVal > 0) || !(fixedPriceVal > 0);
+        const priceVal = Number(priceInput.value);
+        fixedBtn.className = `auto-btn gtx-btn-fixed ${sideClass}`;
+        fixedBtn.textContent = `지정가 (${orderSide})`;
+        fixedBtn.disabled = state.busy || state.needKey || !(qtyVal > 0) || !(priceVal > 0);
         fillBboBtn.disabled = state.busy || !snap?.bidPrice;
 
         const targetBboRaw = isBuy ? snap?.bidPrice : snap?.askPrice;
-        const targetBboStr = targetBboRaw ? formatPrice(String(targetBboRaw), decimals) : '-';
-        const bboUsdTag = formatFinalUsdTag(qtyVal, Number(targetBboRaw), null);
-        const refLabel = isBuy ? 'Bid1(매수1호가)' : 'Ask1(매도1호가)';
-        setRichText(
-            bboPreview,
-            `현재 ${refLabel} ${targetBboStr} (${orderSide})${bboUsdTag ? ` · ${bboUsdTag}` : ''} · -5022 시 안쪽 틱 재시도`,
-        );
+        const targetBboStr = targetBboRaw ? formatPrice(String(targetBboRaw), decimals) : '';
+        bboBtn.className = `auto-btn gtx-btn-bbo ${sideClass}`;
+        bboBtn.textContent = targetBboStr ? `⚡ 1호가 ${targetBboStr}` : `⚡ 1호가 (${orderSide})`;
+        bboBtn.disabled = state.busy || state.needKey || !(qtyVal > 0);
 
         const activeChases = snap?.activeChases || [];
-        bboStopBtn.hidden = activeChases.length === 0;
-        bboStopBtn.disabled = state.busy;
-        bboActiveHint.hidden = activeChases.length === 0;
-        if (activeChases.length) {
-            setRichText(
-                bboActiveHint,
-                `추격 중: ${activeChases.map((c) => `${c.side} ${formatQuantity(c.origQty)} @ ${formatPrice(String(c.price), decimals)}`).join(' / ')}`,
-            );
-        }
+        stopBtn.hidden = activeChases.length === 0;
+        stopBtn.disabled = state.busy;
 
-        bboBtn.textContent = targetBboRaw && qtyVal > 0
-            ? `⚡ [1호가 GTX] ${orderSide} ${qtyVal} @ ${targetBboStr} 즉시 발주`
-            : `⚡ [1호가 GTX] 현재 1호가(${orderSide}) 즉시 발주`;
-        bboBtn.disabled = state.busy || state.needKey || !sym || !(qtyVal > 0);
+        const activeText = activeChases.length
+            ? `추격: ${activeChases.map((c) => `${c.side} ${formatQuantity(c.origQty)}@${formatPrice(String(c.price), decimals)}`).join(', ')}`
+            : '';
+        const msgText = activeText || state.gtxLastMessage || snap?.symbolLastStatus?.message || '';
+        statusLine.hidden = !msgText;
+        statusLine.textContent = msgText;
 
-        const lastNotice = snap?.symbolLastStatus?.message || '';
-        lastLine.hidden = !lastNotice;
-        if (lastNotice) {
-            setRichText(lastLine, `최근: ${lastNotice}`);
-        }
-        reclampPosition?.();
+        applyPosition(miniRoot, posAdapter);
     }
 
     return {
-        root: wrap,
-        loadForSymbol,
+        root: miniRoot,
         sync,
     };
 }

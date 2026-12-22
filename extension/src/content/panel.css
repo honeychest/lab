@@ -586,15 +586,78 @@
     font-variant-numeric: tabular-nums;
 }
 
-.gtx-quote-bar {
+.gtx-launch-btn {
+    padding: 4px 8px;
+    border: 1px solid #38bdf8;
+    border-radius: 4px;
+    background: #102030;
+    color: #7dd3fc;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.gtx-launch-btn.on {
+    border-color: #f0b90b;
+    background: #f0b90b;
+    color: #12161c;
+}
+
+/* 독립 드래그 가능한 초소형 GTX 플로팅 창 */
+.gtx-mini-panel {
+    position: fixed;
+    top: 108px;
+    right: 16px;
+    z-index: 2147483001;
+    width: 286px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid #3b424c;
+    border-radius: 8px;
+    background: #12161c;
+    color: #eaecef;
+    font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
+    font-size: 11px;
+    line-height: 1.35;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.gtx-mini-panel * {
+    box-sizing: border-box;
+    font-family: inherit;
+    font-size: inherit;
+}
+
+.gtx-mini-panel [hidden] {
+    display: none !important;
+}
+
+.gtx-mini-head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 5px 8px;
-    border: 1px solid #2b3139;
-    border-radius: 4px;
-    background: #101419;
+    gap: 6px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid #2b3139;
+    cursor: move;
+    touch-action: none;
+    user-select: none;
+}
+
+.gtx-mini-sym {
+    font-size: 12px;
+    font-weight: 700;
+    color: #eaecef;
+}
+
+.gtx-mini-quotes {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
     font-variant-numeric: tabular-nums;
     font-size: 11px;
 }
@@ -604,115 +667,203 @@
     font-weight: 700;
 }
 
+.gtx-quote-sep {
+    color: #5e6673;
+}
+
 .gtx-quote-ask {
     color: #f6465d;
     font-weight: 700;
 }
 
-.gtx-quote-spread {
+.gtx-mini-close {
+    padding: 1px 6px;
+    border: 1px solid #2b3139;
+    border-radius: 4px;
+    background: #1e2329;
     color: #848e9c;
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1.2;
 }
 
-/* A. 지정가 GTX 카드: 차분한 스카이블루 점선 테마 */
-.gtx-card-fixed {
-    border: 1px dashed rgba(56, 189, 248, 0.55);
-    border-left: 4px solid #38bdf8;
-    background: linear-gradient(180deg, rgba(56, 189, 248, 0.08), rgba(16, 20, 25, 0.96));
-}
-
-.gtx-title-fixed {
-    color: #7dd3fc;
-}
-
-.gtx-badge-fixed {
-    border-color: rgba(56, 189, 248, 0.65);
-    background: #0c2233;
-    color: #38bdf8;
-}
-
-.gtx-fixed-row {
+.gtx-mini-seg-row {
     display: flex;
-    align-items: stretch;
+    align-items: center;
+    justify-content: space-between;
     gap: 6px;
 }
 
-.gtx-fixed-price-field {
-    flex: 1 1 auto;
+.gtx-seg {
+    display: flex;
+    flex: 1;
+    border: 1px solid #2b3139;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #181c23;
 }
 
-.gtx-fixed-price-field input {
+.gtx-seg-btn {
+    flex: 1;
+    padding: 4px 6px;
+    border: none;
+    background: transparent;
+    color: #848e9c;
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.gtx-seg-btn.on {
+    background: #2b3139;
+    color: #eaecef;
+    font-weight: 700;
+}
+
+.gtx-seg-btn.long.on {
+    background: rgba(14, 203, 129, 0.18);
+    color: #0ecb81;
+}
+
+.gtx-seg-btn.short.on {
+    background: rgba(246, 70, 93, 0.18);
+    color: #ff7888;
+}
+
+.gtx-mini-inputs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+}
+
+.gtx-mini-field {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border: 1px solid #2b3139;
+    border-radius: 4px;
+    background: #0d1117;
+}
+
+.gtx-mini-lbl {
+    color: #848e9c;
+    font-size: 10px;
+    flex: 0 0 auto;
+}
+
+.gtx-mini-field input {
     flex: 1 1 0;
     width: 0;
-    min-width: 72px;
+    min-width: 44px;
+    border: none;
+    background: transparent;
+    color: #eaecef;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    outline: none;
 }
 
-.gtx-fill-btn {
-    white-space: nowrap;
-    border-color: rgba(56, 189, 248, 0.45);
-    color: #7dd3fc;
-    background: #101d2b;
+.gtx-mini-field input[type="number"] {
+    -moz-appearance: textfield;
 }
 
+.gtx-mini-field input[type="number"]::-webkit-outer-spin-button,
+.gtx-mini-field input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+.gtx-mini-inline-btn {
+    padding: 1px 5px;
+    border: 1px solid #363d47;
+    border-radius: 3px;
+    background: #1e2329;
+    color: #cbd5e1;
+    cursor: pointer;
+    font-size: 10px;
+    flex: 0 0 auto;
+}
+
+.gtx-mini-inline-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.gtx-mini-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+/* 왼쪽: 지정가 GTX (어두운 바탕 + 점선 아웃라인) */
 .gtx-btn-fixed {
-    padding: 7px 10px;
-    border: 1px solid #38bdf8;
+    padding: 7px 6px;
+    border: 1.5px dashed #38bdf8;
     background: #0f273c;
     color: #bae6fd;
     font-weight: 700;
 }
 
-/* B. 1호가 즉시 GTX 카드: 선명한 골드 고대비 테마 */
-.gtx-card-bbo {
-    border: 1px solid rgba(240, 185, 11, 0.78);
-    border-left: 4px solid #f0b90b;
-    background: linear-gradient(180deg, rgba(240, 185, 11, 0.13), rgba(22, 19, 12, 0.97));
+.gtx-btn-fixed.is-long {
+    border-color: #0ecb81;
+    background: rgba(14, 203, 129, 0.11);
+    color: #0ecb81;
 }
 
-.gtx-title-bbo {
-    color: #f0b90b;
+.gtx-btn-fixed.is-short {
+    border-color: #f6465d;
+    background: rgba(246, 70, 93, 0.11);
+    color: #ff7888;
 }
 
-.gtx-badge-bbo {
-    border-color: #f0b90b;
-    background: #f0b90b;
-    color: #12161c;
+/* 오른쪽: ⚡ 1호가 GTX (꽉 찬 원색 솔리드) */
+.gtx-btn-bbo {
+    padding: 7px 6px;
+    border: 1px solid #0ecb81;
+    background: #0ecb81;
+    color: #0b1210;
     font-weight: 800;
 }
 
-.gtx-bbo-preview {
-    padding: 6px 8px;
-    border: 1px solid rgba(240, 185, 11, 0.32);
-    border-radius: 4px;
-    background: rgba(18, 22, 28, 0.85);
-    color: #fde68a;
-    font-size: 11px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
+.gtx-btn-bbo.is-long {
+    border-color: #0ecb81;
+    background: #0ecb81;
+    color: #0b1210;
 }
 
-.gtx-chase-check {
-    color: #eaecef;
-    font-size: 11px;
+.gtx-btn-bbo.is-short {
+    border-color: #f6465d;
+    background: #f6465d;
+    color: #ffffff;
 }
 
-.gtx-bbo-actions {
+.gtx-mini-foot {
     display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 6px;
 }
 
-.gtx-btn-bbo {
-    flex: 1 1 auto;
-    padding: 8px 10px;
-    border: 1px solid #f0b90b;
-    background: #f0b90b;
-    color: #12161c;
-    font-weight: 800;
+.gtx-mini-chase {
+    color: #848e9c;
+    font-size: 10px;
 }
 
 .gtx-stop-btn {
-    white-space: nowrap;
+    padding: 2px 7px;
     border-color: #f6465d;
     background: #2b1216;
     color: #f6465d;
+    font-size: 10px;
     font-weight: 700;
+}
+
+.gtx-mini-status {
+    color: #cbd5e1;
+    font-size: 10px;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }

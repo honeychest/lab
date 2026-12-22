@@ -13,7 +13,7 @@ import {
 } from './auto-rules.js';
 import { buildAutoView } from './views/auto-view.js';
 import { buildAccumView } from './views/accum-view.js';
-import { buildGtxView } from './views/gtx-view.js';
+import { buildGtxMiniPanel } from './views/gtx-view.js';
 
 const HOST_ID = 'chs-scale-order-host';
 const PREFS_KEY = 'panelPrefs';
@@ -47,6 +47,9 @@ if (!document.getElementById(HOST_ID)) {
     gtxLoading: false,
     gtxLoadedSymbol: null,
     gtxDrafts: {},
+    gtxMiniOpen: false,
+    gtxMiniPos: null,
+    gtxLastMessage: '',
     globalGuard: { maxPositionUsd: 0, exposureUsd: 0, exposureByKey: {} },
     transientErrorMessage: null,
 };
@@ -70,7 +73,31 @@ const boxes = {
 boxes.body.className = 'panel-body';
 boxes.body.append(boxes.table);
 root.append(boxes.header, boxes.banner, boxes.tabs, boxes.message, boxes.body);
-shadow.append(style, root);
+let gtxMiniView = null;
+
+function syncGtxMini() {
+    if (!gtxMiniView) return;
+    gtxMiniView.sync();
+}
+
+function setGtxMiniOpen(nextOpen) {
+    state.gtxMiniOpen = Boolean(nextOpen);
+    savePrefs();
+    syncHeader();
+    syncGtxMini();
+    updateWatchPolling();
+    if (activeGtxView()) {
+        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
+    }
+}
+
+gtxMiniView = buildGtxMiniPanel({
+    state,
+    savePrefs,
+    refreshGtxSnapshot,
+    onToggleOpen: setGtxMiniOpen,
+});
+shadow.append(style, root, gtxMiniView.root);
 document.documentElement.append(host);
 
 const expectedPnl = createExpectedPnlController();
@@ -87,7 +114,6 @@ let accumSnapshotSeq = 0;
 let gtxSnapshotSeq = 0;
 let autoView = null;
 let accumView = null;
-let gtxView = null;
 
 function savePrefs() {
     chrome.storage.local.set({
@@ -95,6 +121,8 @@ function savePrefs() {
             tab: state.tab,
             collapsed: state.collapsed,
             position: state.position,
+            gtxMiniOpen: state.gtxMiniOpen,
+            gtxMiniPos: state.gtxMiniPos,
             autoRules: state.autoRules,
             lastAutoValues: state.lastAutoValues,
             accumVolSyncBySymbol: state.accumVolSyncBySymbol,
@@ -106,9 +134,11 @@ async function loadPrefs() {
     const stored = await chrome.storage.local.get(PREFS_KEY);
     const prefs = stored[PREFS_KEY];
     if (!prefs) return;
-    if (['auto', 'accum', 'gtx'].includes(prefs.tab)) state.tab = prefs.tab;
+    if (['auto', 'accum'].includes(prefs.tab)) state.tab = prefs.tab;
     if (typeof prefs.collapsed === 'boolean') state.collapsed = prefs.collapsed;
     if (prefs.position) state.position = prefs.position;
+    if (typeof prefs.gtxMiniOpen === 'boolean') state.gtxMiniOpen = prefs.gtxMiniOpen;
+    if (prefs.gtxMiniPos && typeof prefs.gtxMiniPos === 'object') state.gtxMiniPos = prefs.gtxMiniPos;
     if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
     if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
         state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
@@ -136,7 +166,7 @@ function activeAccumView() {
 }
 
 function activeGtxView() {
-    return state.tab === 'gtx' && !state.collapsed && Boolean(state.symbol);
+    return Boolean(state.gtxMiniOpen && state.symbol);
 }
 
 function banner() {
@@ -173,11 +203,18 @@ let headerUi = null;
 
 function syncHeader() {
     const showRefresh = !state.collapsed && Boolean(state.symbol);
-    const headerSig = `${state.collapsed ? '1' : '0'}|${showRefresh ? '1' : '0'}`;
+    const showGtxToggle = Boolean(state.symbol);
+    const headerSig = `${state.collapsed ? '1' : '0'}|${showRefresh ? '1' : '0'}|${showGtxToggle ? '1' : '0'}`;
     if (!headerUi || headerUi.sig !== headerSig) {
         const bar = el('div', 'header');
         const symbolSpan = el('span', 'symbol', state.symbol ?? '-');
         const metaSpan = el('span', 'meta', '');
+        let gtxBtn = null;
+        if (showGtxToggle) {
+            gtxBtn = el('button', 'gtx-launch-btn', 'GTX');
+            gtxBtn.title = '독립 GTX 미니 주문창 열기/닫기';
+            gtxBtn.addEventListener('click', () => setGtxMiniOpen(!state.gtxMiniOpen));
+        }
         const toggle = el('button', 'toggle', state.collapsed ? '펼치기' : '접기');
         toggle.addEventListener('click', () => {
             state.collapsed = !state.collapsed;
@@ -186,29 +223,30 @@ function syncHeader() {
             if (!state.collapsed && state.symbol) {
                 if (state.tab === 'auto' && !state.autoSnapshot) refreshAutoSnapshot();
                 else if (state.tab === 'accum' && !state.accumSnapshot) refreshAccumSnapshot();
-                else if (state.tab === 'gtx' && !state.gtxSnapshot) refreshGtxSnapshot();
             }
         });
-        bar.append(symbolSpan, metaSpan, toggle);
+        if (gtxBtn) bar.append(symbolSpan, metaSpan, gtxBtn, toggle);
+        else bar.append(symbolSpan, metaSpan, toggle);
         let refresh = null;
         if (showRefresh) {
             refresh = el('button', 'resume', '새로고침');
             refresh.addEventListener('click', () => {
                 if (state.tab === 'accum') refreshAccumSnapshot();
-                else if (state.tab === 'gtx') refreshGtxSnapshot();
                 else refreshAutoSnapshot();
+                if (activeGtxView()) refreshGtxSnapshot({ silent: true, keepMessage: true });
             });
             bar.append(refresh);
         }
         if (state.collapsed) enableDrag(bar, root, state, savePrefs);
-        headerUi = { sig: headerSig, bar, symbolSpan, refresh };
+        headerUi = { sig: headerSig, bar, symbolSpan, refresh, gtxBtn };
         fill(boxes.header, bar);
     }
     headerUi.symbolSpan.textContent = state.symbol ?? '-';
+    if (headerUi.gtxBtn) {
+        headerUi.gtxBtn.classList.toggle('on', Boolean(state.gtxMiniOpen));
+    }
     if (headerUi.refresh) {
-        const loading = state.tab === 'accum'
-            ? state.accumLoading
-            : (state.tab === 'gtx' ? state.gtxLoading : state.autoLoading);
+        const loading = state.tab === 'accum' ? state.accumLoading : state.autoLoading;
         headerUi.refresh.textContent = loading ? '읽는 중' : '새로고침';
         headerUi.refresh.disabled = Boolean(loading);
     }
@@ -220,7 +258,6 @@ function tabBar() {
     for (const [tab, label] of [
         ['auto', '자동관리'],
         ['accum', '거래량주문'],
-        ['gtx', 'GTX주문'],
     ]) {
         const button = el('button', `tab ${state.tab === tab ? 'on' : ''}`, label);
         button.addEventListener('click', () => {
@@ -235,8 +272,6 @@ function tabBar() {
                 }
             } else if (tab === 'accum') {
                 refreshAccumSnapshot({ silent: Boolean(state.accumSnapshot) });
-            } else if (tab === 'gtx') {
-                refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
             }
         });
         bar.append(button);
@@ -321,21 +356,17 @@ async function refreshGtxSnapshot({ silent = false, keepMessage = false } = {}) 
     const seq = ++gtxSnapshotSeq;
     if (!silent) {
         state.gtxLoading = true;
-        renderData();
+        syncGtxMini();
     }
     const response = await send({ kind: 'MANUAL_GTX_SNAPSHOT', symbol: state.symbol });
     if (!activeGtxView() || seq !== gtxSnapshotSeq) return;
     state.gtxLoading = false;
     if (response?.kind === 'MANUAL_GTX_SNAPSHOT') {
         state.gtxSnapshot = response;
-        if (!keepMessage && state.transientErrorMessage && state.message === state.transientErrorMessage) {
-            state.message = '';
-            state.transientErrorMessage = null;
-        }
     } else if (response?.kind === 'NEED_KEY') {
         state.needKey = true;
     }
-    renderData();
+    syncGtxMini();
 }
 
 function updateWatchPolling() {
@@ -437,8 +468,10 @@ function updateWatchPolling() {
 
 function renderData() {
     syncHeader();
+    syncGtxMini();
     if (state.collapsed) {
         applyPosition(root, state);
+        updateWatchPolling();
         return;
     }
     updateMessageBanner();
@@ -457,18 +490,6 @@ function renderData() {
             fill(boxes.table, accumView.root);
         }
         accumView.sync();
-    } else if (state.tab === 'gtx') {
-        if (!gtxView || !boxes.table.contains(gtxView.root)) {
-            gtxView = buildGtxView({
-                state,
-                renderData,
-                updateMessageBanner,
-                reclampPosition: () => applyPosition(root, state),
-                refreshGtxSnapshot,
-            });
-            fill(boxes.table, gtxView.root);
-        }
-        gtxView.sync();
     } else {
         if (!autoView || !boxes.table.contains(autoView.root)) {
             autoView = buildAutoView({
@@ -505,7 +526,6 @@ function render() {
         fill(boxes.tabs, tabBar());
         autoView = null;
         accumView = null;
-        gtxView = null;
         state.accumLoadedSymbol = null;
         state.breakoutLoadedSymbol = null;
         state.gtxLoadedSymbol = null;
@@ -518,6 +538,7 @@ function render() {
         fill(boxes.tabs);
         fill(boxes.table, note('선물 거래 화면에서 열어 주세요'));
     }
+    syncGtxMini();
     applyPosition(root, state);
     updateWatchPolling();
 }
@@ -530,6 +551,7 @@ async function onSymbolChanged() {
     state.accumLoadedSymbol = null;
     state.breakoutLoadedSymbol = null;
     state.gtxLoadedSymbol = null;
+    state.gtxLastMessage = '';
     if (symbol) {
         syncSelectedAutoKey({ reloadInputs: true });
     }
@@ -540,9 +562,10 @@ async function onSymbolChanged() {
         } else if (state.tab === 'accum') {
             state.accumLoadedSymbol = null;
             refreshAccumSnapshot();
-        } else if (state.tab === 'gtx') {
-            refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
         }
+    }
+    if (activeGtxView()) {
+        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
     }
 }
 
