@@ -20,6 +20,7 @@ import {
     buildManualGtxOrderParams,
     isManagedManualGtxOrder,
     manualGtxClientOrderId,
+    resolveOffsetMakerQuotePrice,
 } from '../src/core/order-strategy.js';
 import { formatFinalUsdTag, formatPrice, previewStopLossSlice } from '../src/content/format.js';
 import { findTpOrdersToCancelForSl } from '../src/core/stop-loss.js';
@@ -376,4 +377,39 @@ test('수동 GTX 지정가 주문은 항상 GTX 전용으로 호가·수량을 M
     });
     assert.equal(noGtx.ok, false);
     assert.match(noGtx.reason, /Post-Only|GTX/);
+
+    // USD 이격(offsetUsd) 계산: 진입 LONG은 Bid1 - 100$, 진입 SHORT는 Ask1 + 100$
+    const offLong = resolveOffsetMakerQuotePrice({
+        intent: 'ENTRY',
+        direction: 'LONG',
+        bidPrice: '96500.25',
+        askPrice: '96500.75',
+        offsetUsd: 100,
+        rules: ETH_RULES,
+    });
+    assert.equal(offLong.ok, true);
+    assert.equal(offLong.price, '96400.25');
+
+    const offShort = resolveOffsetMakerQuotePrice({
+        intent: 'ENTRY',
+        direction: 'SHORT',
+        bidPrice: '96500.25',
+        askPrice: '96500.75',
+        offsetUsd: 50,
+        rules: ETH_RULES,
+    });
+    assert.equal(offShort.ok, true);
+    assert.equal(offShort.price, '96550.75');
+
+    // 청산 LONG은 Ask1 + offset$, 청산 SHORT는 Bid1 - offset$
+    const offCloseLong = resolveOffsetMakerQuotePrice({
+        intent: 'CLOSE',
+        direction: 'LONG',
+        bidPrice: '96500.25',
+        askPrice: '96500.75',
+        offsetUsd: 100,
+        rules: ETH_RULES,
+    });
+    assert.equal(offCloseLong.ok, true);
+    assert.equal(offCloseLong.price, '96600.75');
 });

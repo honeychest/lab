@@ -313,3 +313,45 @@ export function buildManualGtxOrderParams({
         params: built.params,
     };
 }
+
+/** 현재 1호가(Bid1/Ask1) 기준 USD 이격(offsetUsd >= 0)을 적용한 Maker 안전 지정가를 계산한다. */
+export function resolveOffsetMakerQuotePrice({
+    intent = 'ENTRY',
+    direction = 'LONG',
+    bidPrice,
+    askPrice,
+    offsetUsd = 0,
+    rules,
+}) {
+    const strategy = quoteStrategyFor(intent, direction);
+    if (!strategy) return { ok: false, reason: '주문 구분 또는 방향이 올바르지 않습니다' };
+    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
+
+    let offset;
+    let tickSize;
+    let priceDecimals;
+    try {
+        const cleanOffset = String(offsetUsd ?? '0').trim() || '0';
+        offset = D.fromString(cleanOffset);
+        tickSize = D.fromString(rules.tickSize);
+        priceDecimals = D.decimalsOf(rules.tickSize);
+    } catch {
+        return { ok: false, reason: '이격 금액($)을 읽을 수 없습니다' };
+    }
+    if (offset < 0n || tickSize <= 0n) {
+        return { ok: false, reason: '이격 금액($)은 0 이상이어야 합니다' };
+    }
+
+    try {
+        const refRaw = strategy.refField === 'askPrice' ? askPrice : bidPrice;
+        const ref = D.fromString(refRaw);
+        if (ref <= 0n) return { ok: false, reason: strategy.missingMsg };
+        const raw = ref + strategy.offsetSign * offset;
+        if (raw <= 0n) return { ok: false, reason: '계산된 이격 가격이 0 이하입니다' };
+        const price = strategy.roundFn(raw, tickSize);
+        if (price <= 0n) return { ok: false, reason: '계산된 이격 가격이 0 이하입니다' };
+        return { ok: true, price: D.format(price, priceDecimals) };
+    } catch {
+        return { ok: false, reason: '최우선 호가를 읽을 수 없습니다' };
+    }
+}

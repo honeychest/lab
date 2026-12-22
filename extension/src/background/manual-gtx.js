@@ -28,6 +28,7 @@ import {
     buildManualGtxOrderParams,
     manualGtxClientOrderId,
     resolveMakerQuotePrice,
+    resolveOffsetMakerQuotePrice,
 } from '../core/order-strategy.js';
 
 const BACKUP_RECONCILE_MS = 3_000;
@@ -188,14 +189,16 @@ export function setOnMutated(cb) {
     notifier.setOnMutated(cb);
 }
 
-/** 지정가(입력가 고정) Post-Only(GTX) 주문을 즉시 1회 발주한다. */
-export async function placeFixedOrder({
+async function runManualGtxPlacement({
+    lockName,
     symbol,
     intent = 'ENTRY',
     direction = 'LONG',
-    price,
     quantity,
-} = {}) {
+    resolvePrice,
+    modeTag = '지정가',
+    failFallback = 'GTX 주문 실패',
+}) {
     await ensureReady();
     if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
     const cleanSymbol = normalizeSymbol(symbol);
@@ -203,22 +206,36 @@ export async function placeFixedOrder({
     const cleanDir = direction === 'SHORT' ? 'SHORT' : 'LONG';
     if (!cleanSymbol) return { kind: 'REJECTED', message: '심볼을 확인할 수 없습니다' };
 
+    let attemptedPrice = null;
     try {
-        return await exec.operationLock.run('manual-gtx-fixed', async () => {
-            const [info, mode, mark] = await Promise.all([
+        return await exec.operationLock.run(lockName, async () => {
+            const [info, mode, mark, resolvedTarget] = await Promise.all([
                 api.symbolInfo(cleanSymbol),
                 api.positionMode(),
                 api.markPrice(cleanSymbol).catch(() => null),
+                resolvePrice({ cleanSymbol, cleanIntent, cleanDir }),
             ]);
+            if (!resolvedTarget?.ok) {
+                return { kind: 'REJECTED', message: resolvedTarget?.reason || '주문 가격을 계산할 수 없습니다' };
+            }
+            attemptedPrice = resolvedTarget.price;
             const rules = toSymbolRules(info);
             const positionSide = mode === 'HEDGE' ? cleanDir : 'BOTH';
+            const finalPrice = resolvedTarget.recomputeWithRules
+                ? resolvedTarget.recomputeWithRules(rules)
+                : resolvedTarget;
+            if (!finalPrice?.ok) {
+                return { kind: 'REJECTED', message: finalPrice?.reason || '주문 가격을 계산할 수 없습니다' };
+            }
+            attemptedPrice = finalPrice.price;
+
             const built = buildManualGtxOrderParams({
                 intent: cleanIntent,
                 symbol: cleanSymbol,
                 positionSide,
                 direction: cleanDir,
                 quantity,
-                price,
+                price: finalPrice.price,
                 rules,
                 markPrice: mark?.markPrice ?? null,
                 clientOrderId: manualGtxClientOrderId(++orderSeq),
@@ -228,7 +245,7 @@ export async function placeFixedOrder({
             const order = await api.placeOrder(built.params, { test: false });
             api.clearAccountCache();
             const label = cleanIntent === 'CLOSE' ? '청산' : '진입';
-            const msg = `${cleanSymbol} 지정가 Post-Only ${label} 완료: ${built.orderSide} ${built.quantity} @ ${built.price} (GTX)`;
+            const msg = `${cleanSymbol} ${modeTag} Post-Only ${cleanDir} ${label}: ${built.orderSide} ${built.quantity} @ ${built.price} (GTX)`;
             notifier.setStatus(msg, { symbol: cleanSymbol });
             notifier.notify({ force: true });
             return {
@@ -247,11 +264,69 @@ export async function placeFixedOrder({
         if (isPostOnlyRejectError(error)) {
             return {
                 kind: 'REJECTED',
-                message: `즉시체결 거부(-5022): 입력가(${price})가 상대 호가와 겹쳐 Post-Only 주문이 취소되었습니다`,
+                message: `즉시체결 거부(-5022): 계산가(${attemptedPrice ?? '-'})가 상대 호가와 겹쳐 취소되었습니다`,
             };
         }
-        return { kind: 'REJECTED', message: error?.message || '지정가 GTX 주문 실패' };
+        return { kind: 'REJECTED', message: error?.message || failFallback };
     }
+}
+
+/** 지정가(입력가 고정) Post-Only(GTX) 주문을 즉시 1회 발주한다. */
+export async function placeFixedOrder({
+    symbol,
+    intent = 'ENTRY',
+    direction = 'LONG',
+    price,
+    quantity,
+} = {}) {
+    return runManualGtxPlacement({
+        lockName: 'manual-gtx-fixed',
+        symbol,
+        intent,
+        direction,
+        quantity,
+        modeTag: '지정가',
+        failFallback: '지정가 GTX 주문 실패',
+        resolvePrice: async () => ({ ok: true, price }),
+    });
+}
+
+/** 현재 1호가 기준 USD 이격(offsetUsd)으로 Post-Only(GTX) 주문을 발주한다. */
+export async function placeOffsetOrder({
+    symbol,
+    intent = 'ENTRY',
+    direction = 'LONG',
+    offsetUsd = 100,
+    quantity,
+} = {}) {
+    const cleanOffset = Number(offsetUsd);
+    return runManualGtxPlacement({
+        lockName: 'manual-gtx-offset',
+        symbol,
+        intent,
+        direction,
+        quantity,
+        modeTag: `이격(${Number.isFinite(cleanOffset) ? cleanOffset : 0}$)`,
+        failFallback: '이격 GTX 주문 실패',
+        resolvePrice: async ({ cleanSymbol, cleanIntent, cleanDir }) => {
+            const book = await api.bookTicker(cleanSymbol);
+            if (!book?.bidPrice || !book?.askPrice) {
+                return { ok: false, reason: '최우선 호가를 읽을 수 없습니다' };
+            }
+            return {
+                ok: true,
+                price: book.bidPrice,
+                recomputeWithRules: (rules) => resolveOffsetMakerQuotePrice({
+                    intent: cleanIntent,
+                    direction: cleanDir,
+                    bidPrice: book.bidPrice,
+                    askPrice: book.askPrice,
+                    offsetUsd,
+                    rules,
+                }),
+            };
+        },
+    });
 }
 
 /** 현재 최우선 1호가(Bid1/Ask1)에 Post-Only(GTX) 주문을 즉시 발주한다(선택 시 체결까지 Chase 추적). */

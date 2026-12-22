@@ -609,7 +609,7 @@
     top: 108px;
     right: 16px;
     z-index: 2147483001;
-    width: 286px;
+    width: 300px;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -631,6 +631,7 @@
     font-size: inherit;
 }
 
+.gtx-mini-panel[hidden],
 .gtx-mini-panel [hidden] {
     display: none !important;
 }
@@ -687,20 +688,23 @@
     line-height: 1.2;
 }
 
-.gtx-mini-seg-row {
+.gtx-mini-top-row,
+.gtx-mini-offset-row {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+    align-items: stretch;
+    gap: 5px;
 }
 
 .gtx-seg {
     display: flex;
-    flex: 1;
     border: 1px solid #2b3139;
     border-radius: 4px;
     overflow: hidden;
     background: #181c23;
+}
+
+.gtx-seg-compact {
+    flex: 0 0 88px;
 }
 
 .gtx-seg-btn {
@@ -720,22 +724,6 @@
     font-weight: 700;
 }
 
-.gtx-seg-btn.long.on {
-    background: rgba(14, 203, 129, 0.18);
-    color: #0ecb81;
-}
-
-.gtx-seg-btn.short.on {
-    background: rgba(246, 70, 93, 0.18);
-    color: #ff7888;
-}
-
-.gtx-mini-inputs {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 5px;
-}
-
 .gtx-mini-field {
     display: flex;
     align-items: center;
@@ -746,16 +734,24 @@
     background: #0d1117;
 }
 
-.gtx-mini-lbl {
+.gtx-mini-qty-field,
+.gtx-mini-offset-field {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.gtx-mini-lbl,
+.gtx-mini-unit {
     color: #848e9c;
     font-size: 10px;
     flex: 0 0 auto;
+    white-space: nowrap;
 }
 
 .gtx-mini-field input {
     flex: 1 1 0;
     width: 0;
-    min-width: 44px;
+    min-width: 36px;
     border: none;
     background: transparent;
     color: #eaecef;
@@ -782,27 +778,58 @@
     color: #cbd5e1;
     cursor: pointer;
     font-size: 10px;
+    font-weight: 700;
     flex: 0 0 auto;
 }
 
-.gtx-mini-inline-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
+.gtx-fill-long {
+    border-color: rgba(14, 203, 129, 0.5);
+    color: #0ecb81;
+}
+
+.gtx-fill-short {
+    border-color: rgba(246, 70, 93, 0.5);
+    color: #ff7888;
+}
+
+.gtx-offset-presets {
+    display: flex;
+    gap: 4px;
+    flex: 0 0 auto;
+}
+
+.gtx-mini-preset {
+    padding: 4px 8px;
+    border: 1px solid #2b3139;
+    border-radius: 4px;
+    background: #1e2329;
+    color: #848e9c;
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.gtx-mini-preset.on {
+    border-color: #38bdf8;
+    background: #0f273c;
+    color: #7dd3fc;
 }
 
 .gtx-mini-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
+    gap: 5px;
 }
 
-/* 왼쪽: 지정가 GTX (어두운 바탕 + 점선 아웃라인) */
+/* 1줄: 이격 Post-Only (어두운 배경 + 점선 아웃라인) */
 .gtx-btn-fixed {
-    padding: 7px 6px;
+    padding: 6px 5px;
     border: 1.5px dashed #38bdf8;
     background: #0f273c;
     color: #bae6fd;
     font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 .gtx-btn-fixed.is-long {
@@ -817,13 +844,15 @@
     color: #ff7888;
 }
 
-/* 오른쪽: ⚡ 1호가 GTX (꽉 찬 원색 솔리드) */
+/* 2줄: ⚡ 1호가 즉시 Post-Only (꽉 찬 원색 솔리드) */
 .gtx-btn-bbo {
-    padding: 7px 6px;
+    padding: 7px 5px;
     border: 1px solid #0ecb81;
     background: #0ecb81;
     color: #0b1210;
     font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 .gtx-btn-bbo.is-long {

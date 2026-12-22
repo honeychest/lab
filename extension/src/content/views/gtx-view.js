@@ -1,8 +1,8 @@
-// 독립 드래그 가능 초소형 수동 Post-Only(GTX) 플로팅 미니 창: 가격·수량·진입/청산·롱/숏·지정가 GTX / 1호가 GTX.
+// 독립 드래그 가능 1클릭 수동 Post-Only(GTX) 미니 창: 이격(LONG/SHORT) + ⚡ 1호가(LONG/SHORT).
 
 import { send } from '../messaging.js';
 import { formatPrice, formatQuantity } from '../format.js';
-import { quoteStrategyFor } from '../../core/order-strategy.js';
+import { quoteStrategyFor, resolveOffsetMakerQuotePrice } from '../../core/order-strategy.js';
 import {
     applyPosition,
     el,
@@ -44,46 +44,57 @@ export function buildGtxMiniPanel({
     head.append(symEl, quoteWrap, closeBtn);
     enableDrag(head, miniRoot, posAdapter, savePrefs);
 
-    // 2. 토글 줄: [진입 | 청산] + [LONG | SHORT]
-    const segRow = el('div', 'gtx-mini-seg-row');
-    const intentGroup = el('div', 'gtx-seg');
+    // 2. 상단 1줄: [진입 | 청산] + 수량(청산 시 보유 L/S 버튼)
+    const topRow = el('div', 'gtx-mini-top-row');
+    const intentGroup = el('div', 'gtx-seg gtx-seg-compact');
     const entryPill = makeActionButton('진입', 'gtx-seg-btn on');
     const closePill = makeActionButton('청산', 'gtx-seg-btn');
     intentGroup.append(entryPill, closePill);
 
-    const dirGroup = el('div', 'gtx-seg');
-    const longPill = makeActionButton('LONG', 'gtx-seg-btn long on');
-    const shortPill = makeActionButton('SHORT', 'gtx-seg-btn short');
-    dirGroup.append(longPill, shortPill);
-    segRow.append(intentGroup, dirGroup);
-
-    // 3. 입력 줄: [가격 + 1호가채움] + [수량 + 전량]
-    const inputRow = el('div', 'gtx-mini-inputs');
-
-    const priceBox = el('label', 'gtx-mini-field');
-    priceBox.append(el('span', 'gtx-mini-lbl', '가'));
-    const priceInput = makeNumInput({ value: '', step: 'any', min: '0', placeholder: '지정가' });
-    const fillBboBtn = makeActionButton('1', 'gtx-mini-inline-btn');
-    fillBboBtn.title = '현재 1호가 입력';
-    priceBox.append(priceInput, fillBboBtn);
-
-    const qtyBox = el('label', 'gtx-mini-field');
-    qtyBox.append(el('span', 'gtx-mini-lbl', '량'));
+    const qtyBox = el('label', 'gtx-mini-field gtx-mini-qty-field');
+    qtyBox.append(el('span', 'gtx-mini-lbl', '수량'));
     const qtyInput = makeNumInput({ value: '0.02', step: 'any', min: '0', placeholder: '수량' });
-    const maxQtyBtn = makeActionButton('전', 'gtx-mini-inline-btn');
-    maxQtyBtn.title = '보유 수량 전량 입력';
-    maxQtyBtn.hidden = true;
-    qtyBox.append(qtyInput, maxQtyBtn);
+    const closeLongFill = makeActionButton('L', 'gtx-mini-inline-btn gtx-fill-long');
+    const closeShortFill = makeActionButton('S', 'gtx-mini-inline-btn gtx-fill-short');
+    closeLongFill.hidden = true;
+    closeShortFill.hidden = true;
+    qtyBox.append(qtyInput, closeLongFill, closeShortFill);
+    topRow.append(intentGroup, qtyBox);
 
-    inputRow.append(priceBox, qtyBox);
+    // 3. 이격 폭($) 설정 줄: [이격 $] + [50$] [100$]
+    const offsetRow = el('div', 'gtx-mini-offset-row');
+    const offsetBox = el('label', 'gtx-mini-field gtx-mini-offset-field');
+    offsetBox.append(el('span', 'gtx-mini-lbl', '이격'));
+    const offsetInput = makeNumInput({ value: '100', step: 'any', min: '0', placeholder: '100' });
+    offsetBox.append(offsetInput, el('span', 'gtx-mini-unit', '$'));
 
-    // 4. 두 가지 실행 버튼 (점선 아웃라인 지정가 vs 원색 솔리드 1호가)
-    const btnRow = el('div', 'gtx-mini-actions');
-    const fixedBtn = makeActionButton('지정가 GTX', 'auto-btn gtx-btn-fixed is-long');
-    const bboBtn = makeActionButton('⚡ 1호가', 'auto-btn gtx-btn-bbo is-long');
-    btnRow.append(fixedBtn, bboBtn);
+    const presetWrap = el('div', 'gtx-offset-presets');
+    const presetButtons = [50, 100].map((usd) => {
+        const pBtn = makeActionButton(`${usd}$`, 'gtx-mini-preset');
+        pBtn.dataset.usd = String(usd);
+        pBtn.addEventListener('click', (event) => {
+            event.preventDefault();
+            offsetInput.value = String(usd);
+            saveDraft({ immediate: true });
+            sync();
+        });
+        presetWrap.append(pBtn);
+        return pBtn;
+    });
+    offsetRow.append(offsetBox, presetWrap);
 
-    // 5. 하단 초간단 Chase 옵션 + 결과 1줄
+    // 4. 1클릭 실행 버튼 2줄 (모두 롱·숏 바로 노출, 디자인 완전 분리)
+    const offsetActions = el('div', 'gtx-mini-actions');
+    const offsetLongBtn = makeActionButton('LONG 이격', 'auto-btn gtx-btn-fixed is-long');
+    const offsetShortBtn = makeActionButton('SHORT 이격', 'auto-btn gtx-btn-fixed is-short');
+    offsetActions.append(offsetLongBtn, offsetShortBtn);
+
+    const bboActions = el('div', 'gtx-mini-actions');
+    const bboLongBtn = makeActionButton('⚡ LONG 1호가', 'auto-btn gtx-btn-bbo is-long');
+    const bboShortBtn = makeActionButton('⚡ SHORT 1호가', 'auto-btn gtx-btn-bbo is-short');
+    bboActions.append(bboLongBtn, bboShortBtn);
+
+    // 5. 하단 Chase 옵션 + 1줄 결과
     const footRow = el('div', 'gtx-mini-foot');
     const { label: chaseLabel, checkbox: chaseCheck } = makeCheckLabel('1호가 Chase', false);
     chaseLabel.classList.add('gtx-mini-chase');
@@ -94,23 +105,34 @@ export function buildGtxMiniPanel({
     const statusLine = el('div', 'gtx-mini-status', '');
     statusLine.hidden = true;
 
-    miniRoot.append(head, segRow, inputRow, btnRow, footRow, statusLine);
+    miniRoot.append(head, topRow, offsetRow, offsetActions, bboActions, footRow, statusLine);
 
     const uiState = {
         intent: 'ENTRY',
-        direction: 'LONG',
     };
+    let persistTimer = null;
 
-    const saveDraft = () => {
+    const saveDraft = ({ immediate = true } = {}) => {
         const sym = state.symbol;
         if (!sym) return;
         state.gtxDrafts[sym] = {
             intent: uiState.intent,
-            direction: uiState.direction,
+            offsetUsd: offsetInput.value,
             quantity: qtyInput.value,
-            fixedPrice: priceInput.value,
             chase: chaseCheck.checked,
         };
+        if (persistTimer) {
+            clearTimeout(persistTimer);
+            persistTimer = null;
+        }
+        if (immediate) {
+            savePrefs?.();
+        } else {
+            persistTimer = setTimeout(() => {
+                persistTimer = null;
+                savePrefs?.();
+            }, 250);
+        }
     };
 
     const loadForSymbol = (sym) => {
@@ -118,86 +140,79 @@ export function buildGtxMiniPanel({
         const draft = state.gtxDrafts[sym];
         if (draft) {
             uiState.intent = draft.intent === 'CLOSE' ? 'CLOSE' : 'ENTRY';
-            uiState.direction = draft.direction === 'SHORT' ? 'SHORT' : 'LONG';
+            offsetInput.value = draft.offsetUsd ?? '100';
             qtyInput.value = draft.quantity ?? '0.02';
-            priceInput.value = draft.fixedPrice ?? '';
             chaseCheck.checked = Boolean(draft.chase);
         } else {
             uiState.intent = 'ENTRY';
-            uiState.direction = 'LONG';
+            offsetInput.value = '100';
             qtyInput.value = '0.02';
-            priceInput.value = '';
             chaseCheck.checked = false;
         }
     };
 
-    function findMatchingPosition() {
+    function findPositionsByDir() {
         const snap = state.gtxSnapshot?.symbol === state.symbol ? state.gtxSnapshot : null;
-        return (snap?.positions || []).find((p) => p.direction === uiState.direction) || null;
-    }
-
-    function currentOrderSide() {
-        return quoteStrategyFor(uiState.intent, uiState.direction)?.orderSide || 'BUY';
+        const list = snap?.positions || [];
+        return {
+            LONG: list.find((p) => p.direction === 'LONG') || null,
+            SHORT: list.find((p) => p.direction === 'SHORT') || null,
+        };
     }
 
     entryPill.addEventListener('click', () => {
         uiState.intent = 'ENTRY';
-        saveDraft();
+        saveDraft({ immediate: true });
         sync();
     });
     closePill.addEventListener('click', () => {
         uiState.intent = 'CLOSE';
-        saveDraft();
-        sync();
-    });
-    longPill.addEventListener('click', () => {
-        uiState.direction = 'LONG';
-        saveDraft();
-        sync();
-    });
-    shortPill.addEventListener('click', () => {
-        uiState.direction = 'SHORT';
-        saveDraft();
+        saveDraft({ immediate: true });
         sync();
     });
 
-    fillBboBtn.addEventListener('click', (event) => {
+    closeLongFill.addEventListener('click', (event) => {
         event.preventDefault();
-        const snap = state.gtxSnapshot?.symbol === state.symbol ? state.gtxSnapshot : null;
-        const bbo = currentOrderSide() === 'BUY' ? snap?.bidPrice : snap?.askPrice;
-        if (!bbo) return;
-        priceInput.value = String(bbo);
-        saveDraft();
+        const pos = findPositionsByDir().LONG;
+        if (!pos) return;
+        qtyInput.value = String(pos.sizeAbs);
+        saveDraft({ immediate: true });
         sync();
     });
-
-    maxQtyBtn.addEventListener('click', (event) => {
+    closeShortFill.addEventListener('click', (event) => {
         event.preventDefault();
-        const matched = findMatchingPosition();
-        if (!matched) return;
-        qtyInput.value = String(matched.sizeAbs);
-        saveDraft();
+        const pos = findPositionsByDir().SHORT;
+        if (!pos) return;
+        qtyInput.value = String(pos.sizeAbs);
+        saveDraft({ immediate: true });
         sync();
     });
 
     chaseCheck.addEventListener('change', () => {
-        saveDraft();
+        saveDraft({ immediate: true });
         sync();
     });
-    for (const input of [priceInput, qtyInput]) {
+    for (const input of [offsetInput, qtyInput]) {
         input.addEventListener('input', () => {
-            saveDraft();
+            saveDraft({ immediate: false });
             sync();
         });
     }
 
-    fixedBtn.addEventListener('click', async () => {
+    async function fireOffset(direction) {
         if (state.busy || !state.symbol) return;
+        saveDraft({ immediate: true });
         const sym = state.symbol;
         const quantity = Number(qtyInput.value);
-        const price = Number(priceInput.value);
-        if (!(quantity > 0) || !(price > 0)) {
-            state.gtxLastMessage = '가격과 수량을 입력하세요';
+        const rawOffset = String(offsetInput.value ?? '').trim();
+        const offsetUsd = rawOffset === '' ? 0 : Number(rawOffset);
+        if (!(quantity > 0)) {
+            state.gtxLastMessage = '수량을 입력하세요';
+            sync();
+            return;
+        }
+        if (!Number.isFinite(offsetUsd) || offsetUsd < 0) {
+            state.gtxLastMessage = '이격($)은 0 이상이어야 합니다';
             sync();
             return;
         }
@@ -205,27 +220,28 @@ export function buildGtxMiniPanel({
         sync();
         try {
             const res = await send({
-                kind: 'MANUAL_GTX_PLACE_FIXED',
+                kind: 'MANUAL_GTX_PLACE_OFFSET',
                 symbol: sym,
                 intent: uiState.intent,
-                direction: uiState.direction,
-                price,
+                direction,
+                offsetUsd,
                 quantity,
             });
             if (res?.kind === 'NEED_KEY') {
                 state.needKey = true;
                 state.gtxLastMessage = 'API 키가 없습니다';
             } else {
-                state.gtxLastMessage = res?.message || '지정가 발주 완료';
+                state.gtxLastMessage = res?.message || `${direction} 이격 발주 완료`;
             }
         } finally {
             state.busy = false;
         }
         await refreshGtxSnapshot({ silent: true, keepMessage: true });
-    });
+    }
 
-    bboBtn.addEventListener('click', async () => {
+    async function fireBbo(direction) {
         if (state.busy || !state.symbol) return;
+        saveDraft({ immediate: true });
         const sym = state.symbol;
         const quantity = Number(qtyInput.value);
         if (!(quantity > 0)) {
@@ -240,7 +256,7 @@ export function buildGtxMiniPanel({
                 kind: 'MANUAL_GTX_PLACE_BBO',
                 symbol: sym,
                 intent: uiState.intent,
-                direction: uiState.direction,
+                direction,
                 quantity,
                 chase: Boolean(chaseCheck.checked),
             });
@@ -248,13 +264,18 @@ export function buildGtxMiniPanel({
                 state.needKey = true;
                 state.gtxLastMessage = 'API 키가 없습니다';
             } else {
-                state.gtxLastMessage = res?.message || '1호가 발주 완료';
+                state.gtxLastMessage = res?.message || `${direction} 1호가 발주 완료`;
             }
         } finally {
             state.busy = false;
         }
         await refreshGtxSnapshot({ silent: true, keepMessage: true });
-    });
+    }
+
+    offsetLongBtn.addEventListener('click', () => void fireOffset('LONG'));
+    offsetShortBtn.addEventListener('click', () => void fireOffset('SHORT'));
+    bboLongBtn.addEventListener('click', () => void fireBbo('LONG'));
+    bboShortBtn.addEventListener('click', () => void fireBbo('SHORT'));
 
     stopBtn.addEventListener('click', async () => {
         if (state.busy || !state.symbol) return;
@@ -268,6 +289,19 @@ export function buildGtxMiniPanel({
         }
         await refreshGtxSnapshot({ silent: true, keepMessage: true });
     });
+
+    function previewOffsetPrice(snap, direction, offsetUsd) {
+        if (!snap?.bidPrice || !snap?.askPrice || !snap?.tickSize) return null;
+        const res = resolveOffsetMakerQuotePrice({
+            intent: uiState.intent,
+            direction,
+            bidPrice: snap.bidPrice,
+            askPrice: snap.askPrice,
+            offsetUsd,
+            rules: { tickSize: snap.tickSize },
+        });
+        return res.ok ? res.price : null;
+    }
 
     function sync() {
         const visible = Boolean(state.gtxMiniOpen && state.symbol);
@@ -288,33 +322,62 @@ export function buildGtxMiniPanel({
         bidEl.textContent = bidStr;
         askEl.textContent = askStr;
 
-        entryPill.classList.toggle('on', uiState.intent === 'ENTRY');
-        closePill.classList.toggle('on', uiState.intent === 'CLOSE');
-        longPill.classList.toggle('on', uiState.direction === 'LONG');
-        shortPill.classList.toggle('on', uiState.direction === 'SHORT');
+        const isClose = uiState.intent === 'CLOSE';
+        entryPill.classList.toggle('on', !isClose);
+        closePill.classList.toggle('on', isClose);
 
-        const orderSide = currentOrderSide();
-        const isBuy = orderSide === 'BUY';
-        const sideClass = isBuy ? 'is-long' : 'is-short';
-
-        const matchedPos = findMatchingPosition();
-        maxQtyBtn.hidden = uiState.intent !== 'CLOSE' || !matchedPos;
-        if (matchedPos) {
-            maxQtyBtn.title = `보유 ${formatQuantity(matchedPos.sizeAbs)} 전량 입력`;
-        }
+        const posByDir = findPositionsByDir();
+        closeLongFill.hidden = !isClose || !posByDir.LONG;
+        closeShortFill.hidden = !isClose || !posByDir.SHORT;
+        if (posByDir.LONG) closeLongFill.title = `LONG 보유 ${formatQuantity(posByDir.LONG.sizeAbs)} 채움`;
+        if (posByDir.SHORT) closeShortFill.title = `SHORT 보유 ${formatQuantity(posByDir.SHORT.sizeAbs)} 채움`;
 
         const qtyVal = Number(qtyInput.value);
-        const priceVal = Number(priceInput.value);
-        fixedBtn.className = `auto-btn gtx-btn-fixed ${sideClass}`;
-        fixedBtn.textContent = `지정가 (${orderSide})`;
-        fixedBtn.disabled = state.busy || state.needKey || !(qtyVal > 0) || !(priceVal > 0);
-        fillBboBtn.disabled = state.busy || !snap?.bidPrice;
+        const rawOffsetStr = String(offsetInput.value ?? '').trim();
+        const offsetNum = rawOffsetStr === '' ? 0 : Number(rawOffsetStr);
+        const validOffset = Number.isFinite(offsetNum) && offsetNum >= 0;
+        for (const pBtn of presetButtons) {
+            pBtn.classList.toggle('on', validOffset && Number(pBtn.dataset.usd) === offsetNum);
+        }
 
-        const targetBboRaw = isBuy ? snap?.bidPrice : snap?.askPrice;
-        const targetBboStr = targetBboRaw ? formatPrice(String(targetBboRaw), decimals) : '';
-        bboBtn.className = `auto-btn gtx-btn-bbo ${sideClass}`;
-        bboBtn.textContent = targetBboStr ? `⚡ 1호가 ${targetBboStr}` : `⚡ 1호가 (${orderSide})`;
-        bboBtn.disabled = state.busy || state.needKey || !(qtyVal > 0);
+        const longStrat = quoteStrategyFor(uiState.intent, 'LONG');
+        const shortStrat = quoteStrategyFor(uiState.intent, 'SHORT');
+        const longColorClass = longStrat?.orderSide === 'BUY' ? 'is-long' : 'is-short';
+        const shortColorClass = shortStrat?.orderSide === 'BUY' ? 'is-long' : 'is-short';
+
+        const longOffPrice = validOffset ? previewOffsetPrice(snap, 'LONG', offsetNum) : null;
+        const shortOffPrice = validOffset ? previewOffsetPrice(snap, 'SHORT', offsetNum) : null;
+        const longSignTag = longStrat?.orderSide === 'BUY' ? `-${offsetNum}$` : `+${offsetNum}$`;
+        const shortSignTag = shortStrat?.orderSide === 'BUY' ? `-${offsetNum}$` : `+${offsetNum}$`;
+        const longTitle = isClose ? 'LONG청산' : 'LONG';
+        const shortTitle = isClose ? 'SHORT청산' : 'SHORT';
+
+        offsetLongBtn.className = `auto-btn gtx-btn-fixed ${longColorClass}`;
+        offsetShortBtn.className = `auto-btn gtx-btn-fixed ${shortColorClass}`;
+        offsetLongBtn.textContent = longOffPrice
+            ? `${longTitle} ${longSignTag} · ${formatPrice(longOffPrice, decimals)}`
+            : `${longTitle} ${validOffset ? longSignTag : ''}`.trim();
+        offsetShortBtn.textContent = shortOffPrice
+            ? `${shortTitle} ${shortSignTag} · ${formatPrice(shortOffPrice, decimals)}`
+            : `${shortTitle} ${validOffset ? shortSignTag : ''}`.trim();
+
+        const canPlaceOffset = !state.busy && !state.needKey && qtyVal > 0 && validOffset;
+        offsetLongBtn.disabled = !canPlaceOffset;
+        offsetShortBtn.disabled = !canPlaceOffset;
+
+        const longBboRaw = longStrat?.orderSide === 'BUY' ? snap?.bidPrice : snap?.askPrice;
+        const shortBboRaw = shortStrat?.orderSide === 'BUY' ? snap?.bidPrice : snap?.askPrice;
+        const longBboStr = longBboRaw ? formatPrice(String(longBboRaw), decimals) : '';
+        const shortBboStr = shortBboRaw ? formatPrice(String(shortBboRaw), decimals) : '';
+
+        bboLongBtn.className = `auto-btn gtx-btn-bbo ${longColorClass}`;
+        bboShortBtn.className = `auto-btn gtx-btn-bbo ${shortColorClass}`;
+        bboLongBtn.textContent = longBboStr ? `⚡ ${longTitle} ${longBboStr}` : `⚡ ${longTitle} 1호가`;
+        bboShortBtn.textContent = shortBboStr ? `⚡ ${shortTitle} ${shortBboStr}` : `⚡ ${shortTitle} 1호가`;
+
+        const canPlaceBbo = !state.busy && !state.needKey && qtyVal > 0;
+        bboLongBtn.disabled = !canPlaceBbo;
+        bboShortBtn.disabled = !canPlaceBbo;
 
         const activeChases = snap?.activeChases || [];
         stopBtn.hidden = activeChases.length === 0;

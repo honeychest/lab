@@ -159,6 +159,8 @@ async function handle(message, _sender) {
             return buildManualGtxSnapshot(message);
         case 'MANUAL_GTX_PLACE_FIXED':
             return manualGtx.placeFixedOrder(message);
+        case 'MANUAL_GTX_PLACE_OFFSET':
+            return manualGtx.placeOffsetOrder(message);
         case 'MANUAL_GTX_PLACE_BBO':
             return manualGtx.placeBboOrder(message);
         case 'MANUAL_GTX_STOP':

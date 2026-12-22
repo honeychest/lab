@@ -123,6 +123,7 @@ function savePrefs() {
             position: state.position,
             gtxMiniOpen: state.gtxMiniOpen,
             gtxMiniPos: state.gtxMiniPos,
+            gtxDrafts: state.gtxDrafts,
             autoRules: state.autoRules,
             lastAutoValues: state.lastAutoValues,
             accumVolSyncBySymbol: state.accumVolSyncBySymbol,
@@ -139,6 +140,7 @@ async function loadPrefs() {
     if (prefs.position) state.position = prefs.position;
     if (typeof prefs.gtxMiniOpen === 'boolean') state.gtxMiniOpen = prefs.gtxMiniOpen;
     if (prefs.gtxMiniPos && typeof prefs.gtxMiniPos === 'object') state.gtxMiniPos = prefs.gtxMiniPos;
+    if (prefs.gtxDrafts && typeof prefs.gtxDrafts === 'object') state.gtxDrafts = { ...prefs.gtxDrafts };
     if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
     if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
         state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
