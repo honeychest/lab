@@ -7,6 +7,7 @@ import * as watchService from './watch.js';
 import {
     cancelOrdersSafe,
     createKeyedChaseHelper,
+    mapOrderToSettlement,
     placeGtxCloseWithRetry,
     placeGtxWithOffsets,
     reconcileTrackedOrder,
@@ -15,9 +16,13 @@ import { createPersistedStore } from './storage-state.js';
 import {
     claimBreakoutTpPriority,
     createActiveOrderRecord,
+    createBackupReconciler,
     createUiNotifier,
+    fetchSymbolContext,
     hydrateKeyedEntries,
+    publicBookStreams,
     releaseBreakoutTpPriority,
+    serializeActiveOrder,
 } from './strategy-runtime.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
@@ -68,8 +73,6 @@ const priceCoalescer = createKeyedCoalescer(enqueue, (sym) => {
 let savedConfigs = {};
 let orderSeq = 0;
 let tpSeq = 0;
-let backupTimer = null;
-let backupRunning = false;
 let onSettledCallback = null;
 
 export function setOnSettled(cb) {
@@ -137,21 +140,13 @@ async function placeBreakoutTpIfConfigured({ job, symbol, positionSide, fillQty,
     }
 }
 
-function syncBackupTimer() {
-    const needsBackup = jobs.size > 0;
-    if (needsBackup && !backupTimer) {
-        backupTimer = setInterval(() => {
-            if (backupRunning || jobs.size === 0) return;
-            backupRunning = true;
-            enqueue(() => pollAndReconcileBreakoutJobs({ forceAllSymbols: false })).finally(() => {
-                backupRunning = false;
-            });
-        }, BACKUP_RECONCILE_MS);
-    } else if (!needsBackup && backupTimer) {
-        clearInterval(backupTimer);
-        backupTimer = null;
-    }
-}
+const backupReconciler = createBackupReconciler({
+    intervalMs: BACKUP_RECONCILE_MS,
+    enqueue,
+    isNeeded: () => jobs.size > 0,
+    onTick: () => pollAndReconcileBreakoutJobs({ forceAllSymbols: false }),
+});
+const syncBackupTimer = () => backupReconciler.sync();
 
 function setJobStatus(symbol, message, job = null) {
     notifier.setStatus(message, { symbol, job });
@@ -248,11 +243,7 @@ function marketStreams() {
 }
 
 function publicStreams() {
-    return [...new Set(
-        [...jobs.values()]
-            .filter((job) => Boolean(job.activeOrder))
-            .map((job) => `${job.config.symbol.toLowerCase()}@bookTicker`),
-    )];
+    return publicBookStreams(jobs.values(), (job) => (job.activeOrder ? job.config.symbol : null));
 }
 
 function finishJob(jobKey, message) {
@@ -293,13 +284,7 @@ const chaseHelper = createKeyedChaseHelper({
         await persistState();
         notifyUi({ force: true });
     },
-    onTerminal: (jobKey, current, finalOrder) => finalizeBreakoutTerminal(jobKey, {
-        orderId: finalOrder?.orderId ?? current.orderId,
-        status: finalOrder?.status,
-        executedQty: finalOrder?.executedQty ?? current.executedQty,
-        avgPrice: finalOrder?.avgPrice,
-        price: finalOrder?.price ?? current.price,
-    }),
+    onTerminal: (jobKey, current, finalOrder) => finalizeBreakoutTerminal(jobKey, mapOrderToSettlement(finalOrder, current)),
     beforeChase: (jobKey, book, active) => {
         const job = jobs.get(jobKey);
         if (!job) return false;
@@ -406,10 +391,6 @@ async function finalizeBreakoutTerminal(jobKey, {
     } else {
         await finishJob(jobKey, `${symbol} ${dir} 돌파 주문 종료(${status || 'ENDED'})`);
     }
-}
-
-async function settleTerminalBreakoutOrder(jobKey, opts) {
-    return finalizeBreakoutTerminal(jobKey, opts);
 }
 
 async function handlePrice(symbol, prices, { fromStream = false } = {}) {
@@ -545,7 +526,7 @@ async function placeBreakoutOrder(jobKey, triggerPrice, { fromStream = false } =
             });
 
             if (isTerminalOrderStatus(latestJob.activeOrder.status)) {
-                await settleTerminalBreakoutOrder(jobKey, {
+                await finalizeBreakoutTerminal(jobKey, {
                     orderId: latestJob.activeOrder.orderId,
                     status: latestJob.activeOrder.status,
                     executedQty: latestJob.activeOrder.executedQty,
@@ -628,13 +609,7 @@ async function pollAndReconcileBreakoutJobs({ forceAllSymbols = false } = {}) {
             await reconcileTrackedOrder({
                 symbol,
                 entry: job.activeOrder,
-                onTerminal: (entry, actual) => settleTerminalBreakoutOrder(jobKey, {
-                    orderId: actual.orderId ?? entry.orderId,
-                    status: actual.status,
-                    executedQty: actual.executedQty,
-                    avgPrice: actual.avgPrice,
-                    price: actual.price,
-                }),
+                onTerminal: (entry, actual) => finalizeBreakoutTerminal(jobKey, mapOrderToSettlement(actual, entry)),
                 onMissing: async () => {
                     releaseBreakoutTpPriority(positionKeyOf(symbol, job.positionSide || 'BOTH'));
                     await finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 주문이 거래소에서 종료되었습니다`);
@@ -671,16 +646,15 @@ export async function start(rawConfig = {}) {
         if (!(cfgInput.targetPrice > 0)) return { kind: 'REJECTED', message: '목표 돌파가는 0보다 커야 합니다' };
         if (!(cfgInput.quantity > 0)) return { kind: 'REJECTED', message: '1회 수량은 0보다 커야 합니다' };
 
-        const [info, mode, ticker] = await Promise.all([
-            api.symbolInfo(symbol),
-            api.positionMode(),
-            api.tickerPrice(symbol),
-        ]);
-        const rules = toSymbolRules(info);
+        const ctx = await fetchSymbolContext(symbol, {
+            direction: cfgInput.direction,
+            includeTicker: true,
+        });
+        const rules = ctx.rules;
         const qtyCheck = alignEntryQuantity({ quantity: cfgInput.quantity, rules });
         if (!qtyCheck.ok) return { kind: 'REJECTED', message: qtyCheck.reason };
 
-        const startPrice = Number(ticker?.price);
+        const startPrice = Number(ctx.ticker?.price);
         const sideCheck = resolveBreakoutTriggerSide({
             targetPrice: cfgInput.targetPrice,
             startPrice,
@@ -706,7 +680,7 @@ export async function start(rawConfig = {}) {
         const job = {
             config: cfg,
             rules,
-            positionSide: mode === 'HEDGE' ? cfg.direction : 'BOTH',
+            positionSide: ctx.positionSide,
             alignedQty: qtyCheck.quantity,
             activeOrder: null,
             placing: false,
@@ -863,14 +837,10 @@ export function status(targetSymbol = null) {
             positionSide: job.positionSide,
             alignedQty: job.alignedQty,
             lastPrice: latestPrices.get(job.config.symbol) ?? null,
-            activeOrder: job.activeOrder ? {
-                orderId: job.activeOrder.orderId,
-                side: job.activeOrder.side,
-                price: job.activeOrder.price,
-                origQty: job.activeOrder.origQty,
-                executedQty: job.activeOrder.executedQty,
-                status: job.activeOrder.status,
-            } : null,
+            activeOrder: serializeActiveOrder(job.activeOrder, {
+                includeSide: true,
+                includeExecutedQty: true,
+            }),
             startedAt: job.startedAt,
             lastStatusMessage: job.lastStatusMessage || null,
             lastStatusAt: job.lastStatusAt || null,

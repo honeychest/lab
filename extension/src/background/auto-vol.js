@@ -12,8 +12,13 @@ import {
     reconcileTrackedOrder,
 } from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
-import { createUiNotifier, hydrateKeyedEntries, createActiveOrderRecord } from './strategy-runtime.js';
-import { toSymbolRules } from '../core/filters.js';
+import {
+    createActiveOrderRecord,
+    createUiNotifier,
+    fetchSymbolContext,
+    hydrateKeyedEntries,
+    publicBookStreams,
+} from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
     createModifyIdGenerator,
@@ -197,11 +202,7 @@ function marketStreams() {
 }
 
 function publicStreams() {
-    return [...new Set(
-        [...jobs.values()]
-            .filter((job) => Boolean(job.activeOrder))
-            .map((job) => `${job.config.symbol.toLowerCase()}@bookTicker`),
-    )];
+    return publicBookStreams(jobs.values(), (job) => (job.activeOrder ? job.config.symbol : null));
 }
 
 function clearSymbolPositionReconcileIfIdle(symbol) {
@@ -997,11 +998,8 @@ export async function start(rawConfig = {}, { mirrorOpposite = false } = {}) {
         return { kind: 'REJECTED', message: `${symbol} ${cfg.direction} 거래량 감시가 이미 실행 중입니다` };
     }
 
-    const [info, mode] = await Promise.all([
-        api.symbolInfo(symbol),
-        api.positionMode(),
-    ]);
-    if (mode !== 'HEDGE' && jobs.has(otherDirKey)) {
+    const ctx = await fetchSymbolContext(symbol, { direction: cfg.direction });
+    if (ctx.mode !== 'HEDGE' && jobs.has(otherDirKey)) {
         return {
             kind: 'REJECTED',
             message: '단방향(One-Way) 모드에서는 같은 심볼의 롱/숏 동시 감시가 불가능합니다',
@@ -1013,13 +1011,13 @@ export async function start(rawConfig = {}, { mirrorOpposite = false } = {}) {
         savedConfigs[otherDirKey] = buildMirroredOppositeConfig(cfg, prevOppCfg);
     }
     await persistState();
-    const rules = toSymbolRules(info);
+    const rules = ctx.rules;
     const qtyCheck = alignEntryQuantity({ quantity: cfg.quantity, rules });
     if (!qtyCheck.ok) {
         return { kind: 'REJECTED', message: qtyCheck.reason };
     }
 
-    const positionSide = mode === 'HEDGE' ? cfg.direction : 'BOTH';
+    const positionSide = ctx.positionSide;
     const job = {
         config: cfg,
         alignedQty: qtyCheck.quantity,

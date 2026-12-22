@@ -10,6 +10,7 @@ import {
     makeActionButton,
     makeCheckLabel,
     makeNumInput,
+    runBusyAction,
 } from '../dom.js';
 
 export function buildGtxMiniPanel({
@@ -20,15 +21,6 @@ export function buildGtxMiniPanel({
 }) {
     const miniRoot = el('div', 'gtx-mini-panel');
     miniRoot.hidden = true;
-
-    const posAdapter = {
-        get position() {
-            return state.gtxMiniPos;
-        },
-        set position(value) {
-            state.gtxMiniPos = value;
-        },
-    };
 
     // 1. 드래그 헤더: 심볼 + 실시간 Bid1/Ask1 + 닫기
     const head = el('div', 'gtx-mini-head');
@@ -42,7 +34,7 @@ export function buildGtxMiniPanel({
     closeBtn.title = '미니 GTX 창 닫기';
     closeBtn.addEventListener('click', () => onToggleOpen?.(false));
     head.append(symEl, quoteWrap, closeBtn);
-    enableDrag(head, miniRoot, posAdapter, savePrefs);
+    enableDrag(head, miniRoot, state, savePrefs, 'gtxMiniPos');
 
     // 2. 상단 1줄: [진입 | 청산] + 수량(청산 시 보유 L/S 버튼)
     const topRow = el('div', 'gtx-mini-top-row');
@@ -85,13 +77,13 @@ export function buildGtxMiniPanel({
 
     // 4. 1클릭 실행 버튼 2줄 (모두 롱·숏 바로 노출, 디자인 완전 분리)
     const offsetActions = el('div', 'gtx-mini-actions');
-    const offsetLongBtn = makeActionButton('LONG 이격', 'auto-btn gtx-btn-fixed is-long');
-    const offsetShortBtn = makeActionButton('SHORT 이격', 'auto-btn gtx-btn-fixed is-short');
+    const offsetLongBtn = makeActionButton('', 'auto-btn gtx-btn-offset is-long');
+    const offsetShortBtn = makeActionButton('', 'auto-btn gtx-btn-offset is-short');
     offsetActions.append(offsetLongBtn, offsetShortBtn);
 
     const bboActions = el('div', 'gtx-mini-actions');
-    const bboLongBtn = makeActionButton('⚡ LONG 1호가', 'auto-btn gtx-btn-bbo is-long');
-    const bboShortBtn = makeActionButton('⚡ SHORT 1호가', 'auto-btn gtx-btn-bbo is-short');
+    const bboLongBtn = makeActionButton('', 'auto-btn gtx-btn-bbo is-long');
+    const bboShortBtn = makeActionButton('', 'auto-btn gtx-btn-bbo is-short');
     bboActions.append(bboLongBtn, bboShortBtn);
 
     // 5. 하단 Chase 옵션 + 1줄 결과
@@ -171,22 +163,16 @@ export function buildGtxMiniPanel({
         sync();
     });
 
-    closeLongFill.addEventListener('click', (event) => {
-        event.preventDefault();
-        const pos = findPositionsByDir().LONG;
-        if (!pos) return;
-        qtyInput.value = String(pos.sizeAbs);
-        saveDraft({ immediate: true });
-        sync();
-    });
-    closeShortFill.addEventListener('click', (event) => {
-        event.preventDefault();
-        const pos = findPositionsByDir().SHORT;
-        if (!pos) return;
-        qtyInput.value = String(pos.sizeAbs);
-        saveDraft({ immediate: true });
-        sync();
-    });
+    for (const [dir, fillBtn] of [['LONG', closeLongFill], ['SHORT', closeShortFill]]) {
+        fillBtn.addEventListener('click', (event) => {
+            event.preventDefault();
+            const pos = findPositionsByDir()[dir];
+            if (!pos) return;
+            qtyInput.value = String(pos.sizeAbs);
+            saveDraft({ immediate: true });
+            sync();
+        });
+    }
 
     chaseCheck.addEventListener('change', () => {
         saveDraft({ immediate: true });
@@ -199,96 +185,105 @@ export function buildGtxMiniPanel({
         });
     }
 
-    async function fireOffset(direction) {
-        if (state.busy || !state.symbol) return;
-        saveDraft({ immediate: true });
-        const sym = state.symbol;
-        const quantity = Number(qtyInput.value);
-        const rawOffset = String(offsetInput.value ?? '').trim();
-        const offsetUsd = rawOffset === '' ? 0 : Number(rawOffset);
-        if (!(quantity > 0)) {
-            state.gtxLastMessage = '수량을 입력하세요';
-            sync();
-            return;
-        }
-        if (!Number.isFinite(offsetUsd) || offsetUsd < 0) {
-            state.gtxLastMessage = '이격($)은 0 이상이어야 합니다';
-            sync();
-            return;
-        }
-        state.busy = true;
-        sync();
-        try {
-            const res = await send({
-                kind: 'MANUAL_GTX_PLACE_OFFSET',
-                symbol: sym,
-                intent: uiState.intent,
-                direction,
-                offsetUsd,
-                quantity,
-            });
-            if (res?.kind === 'NEED_KEY') {
-                state.needKey = true;
+    function runGtxCommand({ task, fallbackMsg }) {
+        return runBusyAction({
+            state,
+            onStart: sync,
+            task,
+            onNeedKey: () => {
                 state.gtxLastMessage = 'API 키가 없습니다';
-            } else {
-                state.gtxLastMessage = res?.message || `${direction} 이격 발주 완료`;
-            }
-        } finally {
-            state.busy = false;
-        }
-        await refreshGtxSnapshot({ silent: true, keepMessage: true });
+            },
+            onResult: (res) => {
+                state.gtxLastMessage = res?.message || fallbackMsg;
+            },
+            after: () => refreshGtxSnapshot({ silent: true }),
+        });
     }
 
-    async function fireBbo(direction) {
-        if (state.busy || !state.symbol) return;
+    function fireOrder(direction, { buildPayload, extraValidate = null, fallbackLabel }) {
+        if (!state.symbol) return;
         saveDraft({ immediate: true });
-        const sym = state.symbol;
         const quantity = Number(qtyInput.value);
         if (!(quantity > 0)) {
             state.gtxLastMessage = '수량을 입력하세요';
             sync();
             return;
         }
-        state.busy = true;
-        sync();
-        try {
-            const res = await send({
-                kind: 'MANUAL_GTX_PLACE_BBO',
-                symbol: sym,
-                intent: uiState.intent,
-                direction,
-                quantity,
-                chase: Boolean(chaseCheck.checked),
-            });
-            if (res?.kind === 'NEED_KEY') {
-                state.needKey = true;
-                state.gtxLastMessage = 'API 키가 없습니다';
-            } else {
-                state.gtxLastMessage = res?.message || `${direction} 1호가 발주 완료`;
-            }
-        } finally {
-            state.busy = false;
+        const extra = extraValidate ? extraValidate() : { ok: true };
+        if (!extra.ok) {
+            state.gtxLastMessage = extra.message;
+            sync();
+            return;
         }
-        await refreshGtxSnapshot({ silent: true, keepMessage: true });
+        return runGtxCommand({
+            task: () => send(buildPayload(state.symbol, quantity, extra)),
+            fallbackMsg: `${direction} ${fallbackLabel}`,
+        });
     }
 
-    offsetLongBtn.addEventListener('click', () => void fireOffset('LONG'));
-    offsetShortBtn.addEventListener('click', () => void fireOffset('SHORT'));
-    bboLongBtn.addEventListener('click', () => void fireBbo('LONG'));
-    bboShortBtn.addEventListener('click', () => void fireBbo('SHORT'));
+    offsetLongBtn.addEventListener('click', () => fireOrder('LONG', {
+        fallbackLabel: '이격 발주 완료',
+        extraValidate: () => {
+            const rawOffset = String(offsetInput.value ?? '').trim();
+            const offsetUsd = rawOffset === '' ? 0 : Number(rawOffset);
+            return Number.isFinite(offsetUsd) && offsetUsd >= 0
+                ? { ok: true, offsetUsd }
+                : { ok: false, message: '이격($)은 0 이상이어야 합니다' };
+        },
+        buildPayload: (sym, quantity, extra) => ({
+            kind: 'MANUAL_GTX_PLACE_OFFSET',
+            symbol: sym,
+            intent: uiState.intent,
+            direction: 'LONG',
+            offsetUsd: extra.offsetUsd,
+            quantity,
+        }),
+    }));
+    offsetShortBtn.addEventListener('click', () => fireOrder('SHORT', {
+        fallbackLabel: '이격 발주 완료',
+        extraValidate: () => {
+            const rawOffset = String(offsetInput.value ?? '').trim();
+            const offsetUsd = rawOffset === '' ? 0 : Number(rawOffset);
+            return Number.isFinite(offsetUsd) && offsetUsd >= 0
+                ? { ok: true, offsetUsd }
+                : { ok: false, message: '이격($)은 0 이상이어야 합니다' };
+        },
+        buildPayload: (sym, quantity, extra) => ({
+            kind: 'MANUAL_GTX_PLACE_OFFSET',
+            symbol: sym,
+            intent: uiState.intent,
+            direction: 'SHORT',
+            offsetUsd: extra.offsetUsd,
+            quantity,
+        }),
+    }));
+    bboLongBtn.addEventListener('click', () => fireOrder('LONG', {
+        fallbackLabel: '1호가 발주 완료',
+        buildPayload: (sym, quantity) => ({
+            kind: 'MANUAL_GTX_PLACE_BBO',
+            symbol: sym,
+            intent: uiState.intent,
+            direction: 'LONG',
+            quantity,
+            chase: Boolean(chaseCheck.checked),
+        }),
+    }));
+    bboShortBtn.addEventListener('click', () => fireOrder('SHORT', {
+        fallbackLabel: '1호가 발주 완료',
+        buildPayload: (sym, quantity) => ({
+            kind: 'MANUAL_GTX_PLACE_BBO',
+            symbol: sym,
+            intent: uiState.intent,
+            direction: 'SHORT',
+            quantity,
+            chase: Boolean(chaseCheck.checked),
+        }),
+    }));
 
-    stopBtn.addEventListener('click', async () => {
-        if (state.busy || !state.symbol) return;
-        state.busy = true;
-        sync();
-        try {
-            const res = await send({ kind: 'MANUAL_GTX_STOP', symbol: state.symbol });
-            state.gtxLastMessage = res?.message || 'Chase 정지됨';
-        } finally {
-            state.busy = false;
-        }
-        await refreshGtxSnapshot({ silent: true, keepMessage: true });
-    });
+    stopBtn.addEventListener('click', () => runGtxCommand({
+        task: () => send({ kind: 'MANUAL_GTX_STOP', symbol: state.symbol }),
+        fallbackMsg: 'Chase 정지됨',
+    }));
 
     function previewOffsetPrice(snap, direction, offsetUsd) {
         if (!snap?.bidPrice || !snap?.askPrice || !snap?.tickSize) return null;
@@ -340,44 +335,30 @@ export function buildGtxMiniPanel({
             pBtn.classList.toggle('on', validOffset && Number(pBtn.dataset.usd) === offsetNum);
         }
 
-        const longStrat = quoteStrategyFor(uiState.intent, 'LONG');
-        const shortStrat = quoteStrategyFor(uiState.intent, 'SHORT');
-        const longColorClass = longStrat?.orderSide === 'BUY' ? 'is-long' : 'is-short';
-        const shortColorClass = shortStrat?.orderSide === 'BUY' ? 'is-long' : 'is-short';
+        const canPlaceBase = !state.busy && !state.needKey && qtyVal > 0;
+        const dirButtons = [
+            { dir: 'LONG', offsetBtn: offsetLongBtn, bboBtn: bboLongBtn },
+            { dir: 'SHORT', offsetBtn: offsetShortBtn, bboBtn: bboShortBtn },
+        ];
+        for (const { dir, offsetBtn, bboBtn } of dirButtons) {
+            const strat = quoteStrategyFor(uiState.intent, dir);
+            const colorClass = strat?.orderSide === 'BUY' ? 'is-long' : 'is-short';
+            const title = isClose ? `${dir}청산` : dir;
+            const signTag = validOffset ? (strat?.orderSide === 'BUY' ? `-${offsetNum}$` : `+${offsetNum}$`) : '';
+            const offPrice = validOffset ? previewOffsetPrice(snap, dir, offsetNum) : null;
 
-        const longOffPrice = validOffset ? previewOffsetPrice(snap, 'LONG', offsetNum) : null;
-        const shortOffPrice = validOffset ? previewOffsetPrice(snap, 'SHORT', offsetNum) : null;
-        const longSignTag = longStrat?.orderSide === 'BUY' ? `-${offsetNum}$` : `+${offsetNum}$`;
-        const shortSignTag = shortStrat?.orderSide === 'BUY' ? `-${offsetNum}$` : `+${offsetNum}$`;
-        const longTitle = isClose ? 'LONG청산' : 'LONG';
-        const shortTitle = isClose ? 'SHORT청산' : 'SHORT';
+            offsetBtn.className = `auto-btn gtx-btn-offset ${colorClass}`;
+            offsetBtn.textContent = offPrice
+                ? `${title} ${signTag} · ${formatPrice(offPrice, decimals)}`
+                : `${title} ${signTag}`.trim();
+            offsetBtn.disabled = !(canPlaceBase && validOffset);
 
-        offsetLongBtn.className = `auto-btn gtx-btn-fixed ${longColorClass}`;
-        offsetShortBtn.className = `auto-btn gtx-btn-fixed ${shortColorClass}`;
-        offsetLongBtn.textContent = longOffPrice
-            ? `${longTitle} ${longSignTag} · ${formatPrice(longOffPrice, decimals)}`
-            : `${longTitle} ${validOffset ? longSignTag : ''}`.trim();
-        offsetShortBtn.textContent = shortOffPrice
-            ? `${shortTitle} ${shortSignTag} · ${formatPrice(shortOffPrice, decimals)}`
-            : `${shortTitle} ${validOffset ? shortSignTag : ''}`.trim();
-
-        const canPlaceOffset = !state.busy && !state.needKey && qtyVal > 0 && validOffset;
-        offsetLongBtn.disabled = !canPlaceOffset;
-        offsetShortBtn.disabled = !canPlaceOffset;
-
-        const longBboRaw = longStrat?.orderSide === 'BUY' ? snap?.bidPrice : snap?.askPrice;
-        const shortBboRaw = shortStrat?.orderSide === 'BUY' ? snap?.bidPrice : snap?.askPrice;
-        const longBboStr = longBboRaw ? formatPrice(String(longBboRaw), decimals) : '';
-        const shortBboStr = shortBboRaw ? formatPrice(String(shortBboRaw), decimals) : '';
-
-        bboLongBtn.className = `auto-btn gtx-btn-bbo ${longColorClass}`;
-        bboShortBtn.className = `auto-btn gtx-btn-bbo ${shortColorClass}`;
-        bboLongBtn.textContent = longBboStr ? `⚡ ${longTitle} ${longBboStr}` : `⚡ ${longTitle} 1호가`;
-        bboShortBtn.textContent = shortBboStr ? `⚡ ${shortTitle} ${shortBboStr}` : `⚡ ${shortTitle} 1호가`;
-
-        const canPlaceBbo = !state.busy && !state.needKey && qtyVal > 0;
-        bboLongBtn.disabled = !canPlaceBbo;
-        bboShortBtn.disabled = !canPlaceBbo;
+            const bboRaw = strat?.orderSide === 'BUY' ? snap?.bidPrice : snap?.askPrice;
+            const bboStr = bboRaw ? formatPrice(String(bboRaw), decimals) : '';
+            bboBtn.className = `auto-btn gtx-btn-bbo ${colorClass}`;
+            bboBtn.textContent = bboStr ? `⚡ ${title} ${bboStr}` : `⚡ ${title} 1호가`;
+            bboBtn.disabled = !canPlaceBase;
+        }
 
         const activeChases = snap?.activeChases || [];
         stopBtn.hidden = activeChases.length === 0;
@@ -390,7 +371,7 @@ export function buildGtxMiniPanel({
         statusLine.hidden = !msgText;
         statusLine.textContent = msgText;
 
-        applyPosition(miniRoot, posAdapter);
+        applyPosition(miniRoot, state, 'gtxMiniPos');
     }
 
     return {

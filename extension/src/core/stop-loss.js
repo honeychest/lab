@@ -8,7 +8,7 @@ import {
     BREAKOUT_TP_PREFIX,
     SL_PREFIX,
     TP_PREFIX,
-    buildManagedLimitOrderParams,
+    buildOrderByProfile,
     orderMatchesPositionSide,
     remainingOrderQtyStrict,
     resolveMakerQuotePrice,
@@ -57,17 +57,19 @@ export function computeSliceQuantity({ currentSize, baselineQty = null, pct, rul
 
     let cur;
     let base;
+    let stepSize;
+    let minQty;
+    let qtyDecimals;
     try {
         cur = D.fromString(currentSize);
         base = D.fromString(baselineQty || currentSize);
+        stepSize = D.fromString(rules.stepSize);
+        minQty = D.fromString(rules.minQty);
+        qtyDecimals = D.decimalsOf(rules.stepSize);
     } catch {
-        return { ok: false, reason: '포지션 수량을 읽을 수 없습니다' };
+        return { ok: false, reason: '포지션 수량 또는 심볼 규칙을 읽을 수 없습니다' };
     }
     if (cur <= 0n) return { ok: false, reason: '보유 수량이 0입니다' };
-
-    const stepSize = D.fromString(rules.stepSize);
-    const minQty = D.fromString(rules.minQty);
-    const qtyDecimals = D.decimalsOf(rules.stepSize);
 
     const curAligned = D.floorToStep(cur, stepSize);
     if (curAligned <= 0n) return { ok: false, reason: '청산 가능한 수량이 없습니다' };
@@ -107,20 +109,14 @@ export function makerClosePrice({ direction, bidPrice, askPrice, rules, tickOffs
 }
 
 export function buildStopLossOrderParams({ position, quantity, price, rules, clientOrderId = null }) {
-    return buildManagedLimitOrderParams({
-        intent: 'CLOSE',
+    return buildOrderByProfile('SL_CLOSE', {
         symbol: position?.symbol,
         positionSide: position?.positionSide,
         direction: position?.direction,
         quantity,
         price,
         rules,
-        timeInForce: 'GTX',
-        allowGtcFallback: false,
-        requireMinNotional: false,
-        reduceOnlyOnOneWay: true,
         clientOrderId: clientOrderId || slClientOrderId(),
-        clientOrderPrefix: SL_PREFIX,
     });
 }
 

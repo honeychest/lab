@@ -2,10 +2,9 @@
 
 import { send } from './messaging.js';
 import { clampBarCount, symbolFromUrl } from './format.js';
-import { applyPosition, el, enableDrag, fill, note, setRichText } from './dom.js';
+import { applyPosition, el, enableDrag, fill, note, renderIfChanged, setRichText } from './dom.js';
 import { createExpectedPnlController } from './expected-pnl.js';
 import {
-    autoKeyCandidates,
     migrateGlobalAutoRules,
     normalizeLastAutoValues,
     resolvePreferredAutoKey,
@@ -17,6 +16,17 @@ import { buildGtxMiniPanel } from './views/gtx-view.js';
 
 const HOST_ID = 'chs-scale-order-host';
 const PREFS_KEY = 'panelPrefs';
+const PERSISTED_PREF_KEYS = [
+    'tab',
+    'collapsed',
+    'position',
+    'gtxMiniOpen',
+    'gtxMiniPos',
+    'gtxDrafts',
+    'autoRules',
+    'lastAutoValues',
+    'accumVolSyncBySymbol',
+];
 
 if (!document.getElementById(HOST_ID)) {
     const state = {
@@ -87,7 +97,7 @@ function setGtxMiniOpen(nextOpen) {
     syncGtxMini();
     updateWatchPolling();
     if (activeGtxView()) {
-        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
+        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot) });
     }
 }
 
@@ -102,33 +112,19 @@ document.documentElement.append(host);
 
 const expectedPnl = createExpectedPnlController();
 
-let autoPollTimer = null;
-let accumPollTimer = null;
-let gtxPollTimer = null;
 let panelPort = null;
 let panelPortReconnectTimer = null;
 let dirtyRefreshTimer = null;
 let dirtyRefreshPendingKind = null;
-let autoSnapshotSeq = 0;
-let accumSnapshotSeq = 0;
-let gtxSnapshotSeq = 0;
 let autoView = null;
 let accumView = null;
 
 function savePrefs() {
-    chrome.storage.local.set({
-        [PREFS_KEY]: {
-            tab: state.tab,
-            collapsed: state.collapsed,
-            position: state.position,
-            gtxMiniOpen: state.gtxMiniOpen,
-            gtxMiniPos: state.gtxMiniPos,
-            gtxDrafts: state.gtxDrafts,
-            autoRules: state.autoRules,
-            lastAutoValues: state.lastAutoValues,
-            accumVolSyncBySymbol: state.accumVolSyncBySymbol,
-        },
-    });
+    const prefs = {};
+    for (const key of PERSISTED_PREF_KEYS) {
+        prefs[key] = state[key];
+    }
+    chrome.storage.local.set({ [PREFS_KEY]: prefs });
 }
 
 async function loadPrefs() {
@@ -140,15 +136,16 @@ async function loadPrefs() {
     if (prefs.position) state.position = prefs.position;
     if (typeof prefs.gtxMiniOpen === 'boolean') state.gtxMiniOpen = prefs.gtxMiniOpen;
     if (prefs.gtxMiniPos && typeof prefs.gtxMiniPos === 'object') state.gtxMiniPos = prefs.gtxMiniPos;
-    if (prefs.gtxDrafts && typeof prefs.gtxDrafts === 'object') state.gtxDrafts = { ...prefs.gtxDrafts };
+    for (const objKey of ['gtxDrafts', 'accumVolSyncBySymbol']) {
+        if (prefs[objKey] && typeof prefs[objKey] === 'object') {
+            state[objKey] = { ...prefs[objKey] };
+        }
+    }
     if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
     if (prefs.lastAutoValues && typeof prefs.lastAutoValues === 'object') {
         state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
     }
     migrateGlobalAutoRules(state, savePrefs);
-    if (prefs.accumVolSyncBySymbol && typeof prefs.accumVolSyncBySymbol === 'object') {
-        state.accumVolSyncBySymbol = { ...prefs.accumVolSyncBySymbol };
-    }
 }
 
 function syncSelectedAutoKey({ reloadInputs = true } = {}) {
@@ -186,19 +183,17 @@ function messageArea() {
     return box;
 }
 
-let lastBannerSig = null;
-
 function updateMessageBanner() {
     const msgText = state.symbol ? String(state.message || '') : '';
     const sig = `${state.needKey ? '1' : '0'}|${Boolean(state.symbol) ? '1' : '0'}|${msgText}`;
-    if (sig === lastBannerSig) return;
-    lastBannerSig = sig;
-    if (state.needKey) fill(boxes.banner, banner());
-    else fill(boxes.banner);
-    if (!state.symbol) return;
-    fill(boxes.message, messageArea());
-    boxes.message.hidden = boxes.message.childElementCount === 0;
-    applyPosition(root, state);
+    renderIfChanged(boxes.message, sig, () => {
+        if (state.needKey) fill(boxes.banner, banner());
+        else fill(boxes.banner);
+        if (!state.symbol) return;
+        fill(boxes.message, messageArea());
+        boxes.message.hidden = boxes.message.childElementCount === 0;
+        applyPosition(root, state);
+    });
 }
 
 let headerUi = null;
@@ -235,7 +230,7 @@ function syncHeader() {
             refresh.addEventListener('click', () => {
                 if (state.tab === 'accum') refreshAccumSnapshot();
                 else refreshAutoSnapshot();
-                if (activeGtxView()) refreshGtxSnapshot({ silent: true, keepMessage: true });
+                if (activeGtxView()) refreshGtxSnapshot({ silent: true });
             });
             bar.append(refresh);
         }
@@ -293,153 +288,188 @@ async function syncAutoSlConfig() {
     return res;
 }
 
-async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {}) {
-    if (!activeAutoView()) return;
-    const seq = ++autoSnapshotSeq;
+const snapshotChannels = {
+    auto: {
+        dirtyKind: 'AUTO_DIRTY',
+        intervalMs: 3000,
+        pauseOnFocus: true,
+        isActive: activeAutoView,
+        loadingKey: 'autoLoading',
+        seq: 0,
+        timer: null,
+        refresh({ silent = false, keepMessage = false } = {}) {
+            return runChannelSnapshot(this, {
+                silent,
+                onLoadingChange: renderData,
+                buildRequest: () => ({
+                    kind: 'AUTO_SNAPSHOT',
+                    symbols: (typeof state.symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(state.symbol))
+                        ? [state.symbol]
+                        : [],
+                    targetSymbol: state.symbol,
+                }),
+                onSuccess: (response) => {
+                    state.needKey = false;
+                    state.autoPositionMode = response.positionMode;
+                    state.autoSnapshot = response;
+                    if (!keepMessage && state.transientErrorMessage && state.message === state.transientErrorMessage) {
+                        state.message = '';
+                        state.transientErrorMessage = null;
+                    }
+                    syncSelectedAutoKey({ reloadInputs: true });
+                },
+                onError: (response) => {
+                    if (!keepMessage && response?.message && (!silent || !state.autoSnapshot)) {
+                        state.transientErrorMessage = response.message;
+                        state.message = response.message;
+                    }
+                },
+                onFinish: renderData,
+            });
+        },
+    },
+    accum: {
+        dirtyKind: 'ACCUM_DIRTY',
+        intervalMs: 2000,
+        pauseOnFocus: false,
+        isActive: activeAccumView,
+        loadingKey: 'accumLoading',
+        seq: 0,
+        timer: null,
+        refresh({ silent = false } = {}) {
+            return runChannelSnapshot(this, {
+                silent,
+                onLoadingChange: renderData,
+                buildRequest: () => {
+                    const payload = { kind: 'ACCUM_SNAPSHOT', symbol: state.symbol };
+                    if (accumView?.volContextInterval && accumView.volContextInterval.value !== 'OFF') {
+                        payload.signalSymbol = accumView.volSignalSymbol.value.trim().toUpperCase();
+                        payload.contextInterval = accumView.volContextInterval.value;
+                        payload.contextBars = clampBarCount(accumView.volContextBars.value, 20);
+                    }
+                    return payload;
+                },
+                onSuccess: (response) => {
+                    state.accumSnapshot = response;
+                    const editingInsideAccum = Boolean(shadow.activeElement?.closest?.('.accum-wrap'));
+                    if (state.accumLoadedSymbol !== state.symbol && !editingInsideAccum) {
+                        accumView?.loadSavedForSymbol?.(state.symbol, response);
+                        state.accumLoadedSymbol = state.symbol;
+                    }
+                },
+                onFinish: renderData,
+            });
+        },
+    },
+    gtx: {
+        dirtyKind: 'GTX_DIRTY',
+        intervalMs: 1500,
+        pauseOnFocus: false,
+        isActive: activeGtxView,
+        loadingKey: 'gtxLoading',
+        seq: 0,
+        timer: null,
+        refresh({ silent = false } = {}) {
+            return runChannelSnapshot(this, {
+                silent,
+                onLoadingChange: syncGtxMini,
+                buildRequest: () => ({ kind: 'MANUAL_GTX_SNAPSHOT', symbol: state.symbol }),
+                onSuccess: (response) => {
+                    state.gtxSnapshot = response;
+                },
+                onFinish: syncGtxMini,
+            });
+        },
+    },
+};
+
+const DIRTY_KIND_TO_CHANNEL = {
+    AUTO_DIRTY: snapshotChannels.auto,
+    ACCUM_DIRTY: snapshotChannels.accum,
+    GTX_DIRTY: snapshotChannels.gtx,
+};
+
+async function runChannelSnapshot(channel, { silent, onLoadingChange, buildRequest, onSuccess, onError, onFinish }) {
+    if (!channel.isActive()) return;
+    const seq = ++channel.seq;
     if (!silent) {
-        state.autoLoading = true;
-        renderData();
+        state[channel.loadingKey] = true;
+        onLoadingChange();
     }
-    const symbols = (typeof state.symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(state.symbol))
-        ? [state.symbol]
-        : [];
-    const response = await send({ kind: 'AUTO_SNAPSHOT', symbols, targetSymbol: state.symbol });
-    if (!activeAutoView() || seq !== autoSnapshotSeq) return;
-    state.autoLoading = false;
-    if (response.kind === 'NEED_KEY') {
+    const req = buildRequest();
+    const response = await send(req);
+    if (!channel.isActive() || seq !== channel.seq) return;
+    state[channel.loadingKey] = false;
+    if (response?.kind === 'NEED_KEY') {
         state.needKey = true;
-    } else if (response.kind === 'AUTO_SNAPSHOT') {
-        state.needKey = false;
-        state.autoPositionMode = response.positionMode;
-        state.autoSnapshot = response;
-        if (!keepMessage && state.transientErrorMessage && state.message === state.transientErrorMessage) {
-            state.message = '';
-            state.transientErrorMessage = null;
-        }
-        syncSelectedAutoKey({ reloadInputs: true });
-    } else if (!keepMessage && response?.message && (!silent || !state.autoSnapshot)) {
-        state.transientErrorMessage = response.message;
-        state.message = response.message;
+    } else if (response?.kind === req.kind) {
+        onSuccess(response);
+    } else {
+        onError?.(response);
     }
-    renderData();
+    onFinish();
 }
 
-async function refreshAccumSnapshot({ silent = false } = {}) {
-    if (!activeAccumView()) return;
-    const seq = ++accumSnapshotSeq;
-    if (!silent) {
-        state.accumLoading = true;
-        renderData();
-    }
-    const payload = { kind: 'ACCUM_SNAPSHOT', symbol: state.symbol };
-    if (accumView?.volContextInterval && accumView.volContextInterval.value !== 'OFF') {
-        payload.signalSymbol = accumView.volSignalSymbol.value.trim().toUpperCase();
-        payload.contextInterval = accumView.volContextInterval.value;
-        payload.contextBars = clampBarCount(accumView.volContextBars.value, 20);
-    }
-    const response = await send(payload);
-    if (!activeAccumView() || seq !== accumSnapshotSeq) return;
-    state.accumLoading = false;
-    if (response?.kind === 'ACCUM_SNAPSHOT') {
-        state.accumSnapshot = response;
-        const editingInsideAccum = Boolean(shadow.activeElement?.closest?.('.accum-wrap'));
-        if (state.accumLoadedSymbol !== state.symbol && !editingInsideAccum) {
-            accumView?.loadSavedForSymbol?.(state.symbol, response);
-            state.accumLoadedSymbol = state.symbol;
-        }
-    } else if (response?.kind === 'NEED_KEY') {
-        state.needKey = true;
-    }
-    renderData();
+function refreshAutoSnapshot(opts) {
+    return snapshotChannels.auto.refresh(opts);
 }
 
-async function refreshGtxSnapshot({ silent = false, keepMessage = false } = {}) {
-    if (!activeGtxView()) return;
-    const seq = ++gtxSnapshotSeq;
-    if (!silent) {
-        state.gtxLoading = true;
-        syncGtxMini();
-    }
-    const response = await send({ kind: 'MANUAL_GTX_SNAPSHOT', symbol: state.symbol });
-    if (!activeGtxView() || seq !== gtxSnapshotSeq) return;
-    state.gtxLoading = false;
-    if (response?.kind === 'MANUAL_GTX_SNAPSHOT') {
-        state.gtxSnapshot = response;
-    } else if (response?.kind === 'NEED_KEY') {
-        state.needKey = true;
-    }
-    syncGtxMini();
+function refreshAccumSnapshot(opts) {
+    return snapshotChannels.accum.refresh(opts);
+}
+
+function refreshGtxSnapshot(opts) {
+    return snapshotChannels.gtx.refresh(opts);
+}
+
+function isFocusedInput() {
+    const focused = shadow.activeElement;
+    return Boolean(focused && (focused.tagName === 'INPUT' || focused.tagName === 'SELECT'));
 }
 
 function updateWatchPolling() {
     expectedPnl.ensureStarted();
 
-    if (activeAutoView()) {
-        if (!autoPollTimer) {
-            autoPollTimer = setInterval(() => {
-                if (!activeAutoView() || state.autoLoading || state.busy) return;
-                const focused = shadow.activeElement;
-                if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'SELECT')) return;
-                refreshAutoSnapshot({ silent: true, keepMessage: true });
-            }, 3000);
+    for (const channel of Object.values(snapshotChannels)) {
+        if (channel.isActive()) {
+            if (!channel.timer) {
+                channel.timer = setInterval(() => {
+                    if (!channel.isActive() || state[channel.loadingKey] || state.busy) return;
+                    if (channel.pauseOnFocus && isFocusedInput()) return;
+                    channel.refresh({ silent: true, keepMessage: true });
+                }, channel.intervalMs);
+            }
+        } else if (channel.timer) {
+            clearInterval(channel.timer);
+            channel.timer = null;
         }
-    } else if (autoPollTimer) {
-        clearInterval(autoPollTimer);
-        autoPollTimer = null;
     }
 
-    if (activeAccumView()) {
-        if (!accumPollTimer) {
-            accumPollTimer = setInterval(() => {
-                if (!activeAccumView() || state.accumLoading || state.busy) return;
-                refreshAccumSnapshot({ silent: true });
-            }, 2000);
-        }
-    } else if (accumPollTimer) {
-        clearInterval(accumPollTimer);
-        accumPollTimer = null;
-    }
-
-    if (activeGtxView()) {
-        if (!gtxPollTimer) {
-            gtxPollTimer = setInterval(() => {
-                if (!activeGtxView() || state.gtxLoading || state.busy) return;
-                refreshGtxSnapshot({ silent: true, keepMessage: true });
-            }, 1500);
-        }
-    } else if (gtxPollTimer) {
-        clearInterval(gtxPollTimer);
-        gtxPollTimer = null;
-    }
-
-    if (activeAutoView() || activeAccumView() || activeGtxView()) {
+    const anyActive = Object.values(snapshotChannels).some((ch) => ch.isActive());
+    if (anyActive) {
         if (!panelPort) {
             try {
                 panelPort = chrome.runtime.connect({ name: 'chs-panel' });
                 panelPort.onMessage.addListener((msg) => {
                     const kind = msg?.kind;
-                    if (kind !== 'AUTO_DIRTY' && kind !== 'ACCUM_DIRTY' && kind !== 'GTX_DIRTY') return;
+                    const targetChannel = DIRTY_KIND_TO_CHANNEL[kind];
+                    if (!targetChannel) return;
                     if (kind === 'AUTO_DIRTY') expectedPnl.invalidate();
                     dirtyRefreshPendingKind = kind;
                     if (dirtyRefreshTimer) return;
                     dirtyRefreshTimer = setTimeout(() => {
                         dirtyRefreshTimer = null;
-                        const targetKind = dirtyRefreshPendingKind;
+                        const target = DIRTY_KIND_TO_CHANNEL[dirtyRefreshPendingKind];
                         dirtyRefreshPendingKind = null;
-                        const focused = shadow.activeElement;
-                        if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'SELECT')) return;
-                        if (targetKind === 'AUTO_DIRTY' && activeAutoView() && !state.autoLoading) {
-                            refreshAutoSnapshot({ silent: true, keepMessage: true });
-                        } else if (targetKind === 'ACCUM_DIRTY' && activeAccumView() && !state.accumLoading) {
-                            refreshAccumSnapshot({ silent: true });
-                        } else if (targetKind === 'GTX_DIRTY' && activeGtxView() && !state.gtxLoading) {
-                            refreshGtxSnapshot({ silent: true, keepMessage: true });
+                        if (isFocusedInput()) return;
+                        if (target && target.isActive() && !state[target.loadingKey]) {
+                            target.refresh({ silent: true, keepMessage: true });
                         }
                     }, 250);
                 });
                 panelPort.onDisconnect.addListener(() => {
                     panelPort = null;
-                    if ((activeAutoView() || activeAccumView() || activeGtxView()) && !panelPortReconnectTimer) {
+                    if (Object.values(snapshotChannels).some((ch) => ch.isActive()) && !panelPortReconnectTimer) {
                         panelPortReconnectTimer = setTimeout(() => {
                             panelPortReconnectTimer = null;
                             updateWatchPolling();
@@ -530,7 +560,6 @@ function render() {
         accumView = null;
         state.accumLoadedSymbol = null;
         state.breakoutLoadedSymbol = null;
-        state.gtxLoadedSymbol = null;
         renderData();
     } else if (!state.collapsed) {
         boxes.tabs.hidden = true;
@@ -562,12 +591,11 @@ async function onSymbolChanged() {
         if (state.tab === 'auto') {
             refreshAutoSnapshot({ silent: Boolean(state.autoSnapshot), keepMessage: true });
         } else if (state.tab === 'accum') {
-            state.accumLoadedSymbol = null;
             refreshAccumSnapshot();
         }
     }
     if (activeGtxView()) {
-        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
+        refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot) });
     }
 }
 

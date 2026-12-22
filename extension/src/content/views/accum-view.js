@@ -23,6 +23,7 @@ import {
     makeNumInput,
     makeSelectBox,
     makeUnitCombo,
+    runBusyAction,
     setRichText,
 } from '../dom.js';
 import { buildGlobalGuardStrip, syncGlobalGuardStrip } from '../global-guard.js';
@@ -193,39 +194,39 @@ export function buildAccumView({
         }
     };
 
-    volBtn.addEventListener('click', async () => {
-        if (state.busy || !state.symbol) return;
+    volBtn.addEventListener('click', () => {
+        if (!state.symbol) return;
         const selectedDir = volDir.value === 'SHORT' ? 'SHORT' : 'LONG';
         const oppDir = selectedDir === 'SHORT' ? 'LONG' : 'SHORT';
         const mirrorOpposite = Boolean(volSyncCheck.checked);
         const volSnap = state.accumSnapshot?.vol;
         const activeJob = volSnap?.currentJobs?.[selectedDir]
             || (volSnap?.currentJob?.config?.direction === selectedDir ? volSnap.currentJob : null);
-        state.busy = true;
-        renderData();
-        try {
-            if (activeJob) {
-                const res = await send({ kind: 'VOL_STOP', symbol: state.symbol, direction: selectedDir });
-                state.message = res?.status?.lastStatus?.message || res?.message || `${selectedDir} 감시 정지 완료`;
-            } else {
-                const res = await send({
-                    kind: 'VOL_START',
-                    config: readVolConfigPayload(),
-                    mirrorOpposite,
-                });
-                if (res?.kind === 'NEED_KEY') state.needKey = true;
-                else if (res?.kind === 'VOL_STARTED') {
+        return runBusyAction({
+            state,
+            onStart: renderData,
+            task: () => (
+                activeJob
+                    ? send({ kind: 'VOL_STOP', symbol: state.symbol, direction: selectedDir })
+                    : send({ kind: 'VOL_START', config: readVolConfigPayload(), mirrorOpposite })
+            ),
+            onResult: (res) => {
+                if (activeJob) {
+                    state.message = res?.status?.lastStatus?.message || res?.message || `${selectedDir} 감시 정지 완료`;
+                    return;
+                }
+                if (res?.kind === 'VOL_STARTED') {
                     const k = volJobKey(state.symbol, selectedDir);
                     const oppK = volJobKey(state.symbol, oppDir);
                     if (k) delete state.accumVolDrafts[k];
                     if (mirrorOpposite && oppK) delete state.accumVolDrafts[oppK];
                     state.message = `${state.symbol} ${selectedDir} 거래량 급증 감시 시작`;
-                } else state.message = res?.message || `${selectedDir} 감시 시작 실패`;
-            }
-        } finally {
-            state.busy = false;
-        }
-        await refreshAccumSnapshot({ silent: true });
+                } else {
+                    state.message = res?.message || `${selectedDir} 감시 시작 실패`;
+                }
+            },
+            after: () => refreshAccumSnapshot({ silent: true }),
+        });
     });
 
     volCard.append(volHead, volLocalGroup, volSharedGroup, volGauge, volContextLine, volInfo, volStatusLine, volOtherJobs, volFoot);

@@ -8,9 +8,14 @@ import { isManagedStopLossOrder } from '../core/stop-loss.js';
 import { autoRuleSchema, isManagedTakeProfitOrder } from '../core/take-profit.js';
 import { isCloseOrder, pickPosition, pnlAt } from '../core/watch.js';
 import * as D from '../core/decimal.js';
-import { decimalsOf, trimDecimalText } from '../core/decimal.js';
+import { trimDecimalText } from '../core/decimal.js';
 import { validateExpectedPnlOrders } from '../core/expected-pnl-validation.js';
 import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
+import {
+    createTtlCache,
+    extractRuleDecimals,
+    serializeActiveOrder,
+} from './strategy-runtime.js';
 import * as watchService from './watch.js';
 import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
@@ -21,12 +26,9 @@ import * as positionGuard from './position-guard.js';
 
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
 const SNAPSHOT_CACHE_TTL_MS = 3_000;
-let positionDisplayCache = { at: 0, value: null };
-let positionDisplayPending = null;
-let autoSnapshotCache = { at: 0, cacheKey: '', value: null };
-let autoSnapshotPending = null;
-let autoSnapshotPendingKey = '';
-let snapshotGeneration = 0;
+const positionDisplayCache = createTtlCache({ ttlMs: POSITION_DISPLAY_CACHE_TTL_MS });
+const autoSnapshotCache = createTtlCache({ ttlMs: SNAPSHOT_CACHE_TTL_MS });
+const symbolPriceCache = createTtlCache({ ttlMs: SNAPSHOT_CACHE_TTL_MS });
 const panelPorts = new Set();
 const dirtyTimers = new Map();
 
@@ -50,12 +52,8 @@ function schedulePanelNotify(kind) {
 }
 
 const invalidateSnapshots = () => {
-    snapshotGeneration += 1;
-    positionDisplayCache = { at: 0, value: null };
-    positionDisplayPending = null;
-    autoSnapshotCache = { at: 0, cacheKey: '', value: null };
-    autoSnapshotPending = null;
-    autoSnapshotPendingKey = '';
+    positionDisplayCache.invalidate();
+    autoSnapshotCache.invalidate();
     schedulePanelNotify('AUTO_DIRTY');
 };
 
@@ -157,8 +155,6 @@ async function handle(message, _sender) {
             return autoBreakout.stop(message);
         case 'MANUAL_GTX_SNAPSHOT':
             return buildManualGtxSnapshot(message);
-        case 'MANUAL_GTX_PLACE_FIXED':
-            return manualGtx.placeFixedOrder(message);
         case 'MANUAL_GTX_PLACE_OFFSET':
             return manualGtx.placeOffsetOrder(message);
         case 'MANUAL_GTX_PLACE_BBO':
@@ -171,40 +167,20 @@ async function handle(message, _sender) {
 }
 
 async function displayPositions() {
-    const now = Date.now();
-    if (now - positionDisplayCache.at < POSITION_DISPLAY_CACHE_TTL_MS) return positionDisplayCache.value;
-    if (!positionDisplayPending) {
-        const gen = snapshotGeneration;
-        const pending = api.positionRiskFresh()
-            .then((raw) => {
-                const list = Array.isArray(raw) ? raw : null;
-                const items = list
-                    ? list.map((item) => ({
-                        position: pickPosition([item], item?.symbol, item?.positionSide),
-                        symbol: item?.symbol,
-                    })).filter((item) => item.position).map((item) => ({
-                        ...item.position,
-                        symbol: item.symbol,
-                    }))
-                    : null;
-                const result = { raw: list, items };
-                if (gen === snapshotGeneration) {
-                    positionDisplayCache = { at: Date.now(), value: result };
-                }
-                return result;
-            })
-            .catch(() => {
-                if (gen === snapshotGeneration) {
-                    positionDisplayCache = { at: 0, value: null };
-                }
-                return null;
-            })
-            .finally(() => {
-                if (positionDisplayPending === pending) positionDisplayPending = null;
-            });
-        positionDisplayPending = pending;
-    }
-    return positionDisplayPending;
+    return positionDisplayCache.getOrFetch('positions', async () => {
+        const raw = await api.positionRiskFresh();
+        const list = Array.isArray(raw) ? raw : null;
+        const items = list
+            ? list.map((item) => ({
+                position: pickPosition([item], item?.symbol, item?.positionSide),
+                symbol: item?.symbol,
+            })).filter((item) => item.position).map((item) => ({
+                ...item.position,
+                symbol: item.symbol,
+            }))
+            : null;
+        return { raw: list, items };
+    }).catch(() => null);
 }
 
 function remainingQuantity(order) {
@@ -238,31 +214,7 @@ async function autoSnapshot(message = {}) {
         ? message.targetSymbol
         : (extraSymbols[0] || null);
     const cacheKey = `${targetSymbol || ''}|${extraSymbols.join(',')}`;
-    if (
-        autoSnapshotCache.value
-        && autoSnapshotCache.cacheKey === cacheKey
-        && Date.now() - autoSnapshotCache.at < SNAPSHOT_CACHE_TTL_MS
-    ) {
-        return autoSnapshotCache.value;
-    }
-    if (autoSnapshotPending && autoSnapshotPendingKey === cacheKey) return autoSnapshotPending;
-    const gen = snapshotGeneration;
-    autoSnapshotPendingKey = cacheKey;
-    const pending = buildAutoSnapshot(extraSymbols, targetSymbol)
-        .then((value) => {
-            if (gen === snapshotGeneration) {
-                autoSnapshotCache = { at: Date.now(), cacheKey, value };
-            }
-            return value;
-        })
-        .finally(() => {
-            if (autoSnapshotPending === pending) {
-                autoSnapshotPending = null;
-                autoSnapshotPendingKey = '';
-            }
-        });
-    autoSnapshotPending = pending;
-    return autoSnapshotPending;
+    return autoSnapshotCache.getOrFetch(cacheKey, () => buildAutoSnapshot(extraSymbols, targetSymbol));
 }
 
 async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
@@ -283,17 +235,10 @@ async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
             hasPosition ? api.openOrders(symbol).catch(() => []) : Promise.resolve([]),
         ]);
         const rules = info ? toSymbolRules(info) : {};
-        const tickSize = rules.tickSize;
-        const stepSize = rules.stepSize;
-        const minQty = rules.minQty;
         return [symbol, {
             lastPrice: last?.price ?? null,
             markPrice: mark?.markPrice ?? null,
-            priceDecimals: typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null,
-            stepDecimals: typeof stepSize === 'string' && /^\d+(\.\d+)?$/.test(stepSize) ? decimalsOf(stepSize) : null,
-            tickSize: tickSize ?? null,
-            stepSize: stepSize ?? null,
-            minQty: minQty ?? null,
+            ...extractRuleDecimals(rules),
             orders: Array.isArray(orders) ? orders : [],
         }];
     }));
@@ -313,16 +258,12 @@ async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
                 (pos.positionSide === 'BOTH' || order.positionSide === pos.positionSide)
                 && (isManagedTakeProfitOrder(order) || isManagedBreakoutTpOrder(order) || isManagedStopLossOrder(order))
             ))
-            .map((order) => ({
-                orderId: order.orderId,
-                clientOrderId: order.clientOrderId,
-                side: order.side,
-                positionSide: order.positionSide,
-                price: order.price,
-                origQty: order.origQty,
-                executedQty: order.executedQty,
-                timeInForce: order.timeInForce,
-                status: order.status,
+            .map((order) => serializeActiveOrder(order, {
+                includeClientOrderId: true,
+                includeSide: true,
+                includePositionSide: true,
+                includeExecutedQty: true,
+                includeTif: true,
             }));
         return {
             key: positionKeyOf(pos.symbol, pos.positionSide),
@@ -372,16 +313,13 @@ async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
     };
 }
 
-const symbolPriceCache = new Map();
 async function cachedSymbolPrice(symbol) {
     const clean = typeof symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(symbol) ? symbol : null;
     if (!clean) return null;
-    const hit = symbolPriceCache.get(clean);
-    if (hit && Date.now() - hit.at < SNAPSHOT_CACHE_TTL_MS) return hit.price;
-    const ticker = await api.tickerPrice(clean).catch(() => null);
-    const price = Number(ticker?.price) > 0 ? Number(ticker.price) : null;
-    symbolPriceCache.set(clean, { at: Date.now(), price });
-    return price;
+    return symbolPriceCache.getOrFetch(clean, async () => {
+        const ticker = await api.tickerPrice(clean).catch(() => null);
+        return Number(ticker?.price) > 0 ? Number(ticker.price) : null;
+    }).catch(() => null);
 }
 
 async function buildAccumSnapshot(message = {}) {
@@ -433,8 +371,8 @@ async function expectedPnl(orders) {
     const list = validation.orders;
     const priceDecimals = new Map(await Promise.all([...new Set(list.map((order) => order.symbol))].map(async (symbol) => {
         try {
-            const { tickSize } = toSymbolRules(await api.symbolInfo(symbol));
-            return [symbol, typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize) ? decimalsOf(tickSize) : null];
+            const rules = toSymbolRules(await api.symbolInfo(symbol));
+            return [symbol, extractRuleDecimals(rules).priceDecimals];
         } catch {
             return [symbol, null];
         }

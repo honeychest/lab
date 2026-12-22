@@ -9,9 +9,12 @@ import {
     TP_PREFIX,
     VOL_PREFIX,
     buildManagedLimitOrderParams,
+    buildOrderByProfile,
+    computeTargetPrice,
     computeUnitDelta,
     directionJobKey,
     orderMatchesPositionSide,
+    parsePositionDirection,
     quoteStrategyFor,
     remainingOrderQty,
     resolveMakerQuotePrice,
@@ -23,7 +26,7 @@ import {
     resolveOffsetMakerQuotePrice,
 } from '../src/core/order-strategy.js';
 import { formatFinalUsdTag, formatPrice, previewStopLossSlice } from '../src/content/format.js';
-import { findTpOrdersToCancelForSl } from '../src/core/stop-loss.js';
+import { computeSliceQuantity, findTpOrdersToCancelForSl } from '../src/core/stop-loss.js';
 import { diffManagedTakeProfitOrders, isAutoTpOrderUnmodified } from '../src/core/take-profit.js';
 import {
     DEFAULT_CANCEL_GAP_USD,
@@ -412,4 +415,44 @@ test('수동 GTX 지정가 주문은 항상 GTX 전용으로 호가·수량을 M
     });
     assert.equal(offCloseLong.ok, true);
     assert.equal(offCloseLong.price, '96600.75');
+});
+
+test('buildOrderByProfile, computeTargetPrice, parsePositionDirection 및 computeSliceQuantity 예외 방어를 검증한다', () => {
+    const volBuilt = buildOrderByProfile('VOL_ENTRY', {
+        symbol: 'ETHUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        quantity: '0.010',
+        price: '2500.00',
+        rules: ETH_RULES,
+    });
+    assert.equal(volBuilt.ok, true);
+    assert.equal(volBuilt.price, '2500.00');
+    assert.equal(volBuilt.quantity, '0.010');
+    assert.equal(volBuilt.params.timeInForce, 'GTX');
+    assert.equal(volBuilt.params.newClientOrderId.startsWith(VOL_PREFIX), true);
+
+    const unknownProfile = buildOrderByProfile('UNKNOWN_PROFILE', {});
+    assert.equal(unknownProfile.ok, false);
+
+    const target = computeTargetPrice({
+        direction: 'SHORT',
+        basePrice: '2500.00',
+        delta: '2',
+        unit: 'PCT',
+        rules: ETH_RULES,
+    });
+    assert.equal(target.ok, true);
+    assert.equal(target.price, '2450.00');
+
+    assert.equal(parsePositionDirection('BOTH', 1n), 'LONG');
+    assert.equal(parsePositionDirection('BOTH', -1n), 'SHORT');
+    assert.equal(parsePositionDirection('SHORT', 1n), 'SHORT');
+
+    const badRulesSl = computeSliceQuantity({
+        currentSize: '0.100',
+        pct: 10,
+        rules: { stepSize: 'invalid', minQty: '0.001' },
+    });
+    assert.equal(badRulesSl.ok, false);
 });

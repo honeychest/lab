@@ -27,6 +27,8 @@ import {
     makeCheckLabel,
     makeNumInput,
     makeSelectBox,
+    renderIfChanged,
+    runBusyAction,
     setRichText,
 } from '../dom.js';
 import { buildGlobalGuardStrip, syncGlobalGuardStrip } from '../global-guard.js';
@@ -49,7 +51,7 @@ export function buildAutoView({
     // 1. 포지션 카드
     const posCard = el('div', 'auto-card');
     const posHead = el('div', 'auto-card-head');
-    const posSelect = el('select', 'auto-select wide');
+    const posSelect = makeSelectBox([], undefined, 'auto-select wide');
     const dirBadge = el('span', 'auto-badge', '-');
     const activeCountBadge = el('span', 'auto-badge', '규칙 0건');
     posHead.append(posSelect, dirBadge, activeCountBadge);
@@ -68,25 +70,26 @@ export function buildAutoView({
     const ordersList = el('div', 'auto-orders-list');
     posCard.append(posHead, metrics, ordersList);
 
-    const runOrderAction = async ({ pendingMsg, payload, successKinds, failMsg }) => {
-        if (state.busy) return;
-        state.busy = true;
-        state.message = pendingMsg;
-        renderData();
-        const response = await send(payload);
-        state.busy = false;
-        if (response.kind === 'NEED_KEY') {
-            state.needKey = true;
+    const runOrderAction = ({ pendingMsg, payload, successKinds, failMsg }) => runBusyAction({
+        state,
+        requireSymbol: false,
+        pendingMessage: pendingMsg,
+        onStart: renderData,
+        task: () => send(payload),
+        onNeedKey: () => {
             state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
-        } else {
-            state.message = response.message || failMsg;
-        }
-        if (successKinds.includes(response.kind)) {
-            await refreshAutoSnapshot({ silent: true, keepMessage: true });
-        } else {
-            renderData();
-        }
-    };
+        },
+        onResult: (response) => {
+            state.message = response?.message || failMsg;
+        },
+        after: async (response) => {
+            if (response && successKinds.includes(response.kind)) {
+                await refreshAutoSnapshot({ silent: true, keepMessage: true });
+            } else {
+                renderData();
+            }
+        },
+    });
 
     // 2. 익절 카드
     const tpCard = el('div', 'auto-card');
@@ -455,16 +458,16 @@ export function buildAutoView({
         }
 
         const selectSig = optionSpecs.map((o) => `${o.value}\t${o.cls}\t${o.text}`).join('\n');
-        if (posSelect._chsSig !== selectSig) {
-            posSelect._chsSig = selectSig;
-            posSelect.textContent = '';
+        const rebuiltSelect = renderIfChanged(posSelect, selectSig, (selectEl) => {
+            selectEl.textContent = '';
             for (const spec of optionSpecs) {
                 const opt = el('option', spec.cls || null, spec.text);
                 opt.value = spec.value;
                 if (spec.value === state.autoSelectedKey) opt.selected = true;
-                posSelect.append(opt);
+                selectEl.append(opt);
             }
-        } else if (posSelect.value !== state.autoSelectedKey) {
+        });
+        if (!rebuiltSelect && posSelect.value !== state.autoSelectedKey) {
             posSelect.value = state.autoSelectedKey;
         }
 
@@ -535,18 +538,18 @@ export function buildAutoView({
                     || String(rule.tpDelta ?? '') !== String(committedRule.tpDelta ?? '');
                 const targetPriceStr = target.toFixed(dec);
                 const targetSig = `${targetPriceStr}|${editingTpDelta ? '1' : '0'}`;
-                if (tpTargetText._chsSig !== targetSig) {
-                    tpTargetText._chsSig = targetSig;
-                    tpTargetText.textContent = '';
-                    tpTargetText.append(
+                renderIfChanged(tpTargetText, targetSig, (node) => {
+                    node.textContent = '';
+                    node.append(
                         document.createTextNode('목표가: '),
                         el('span', 'tok-pos', targetPriceStr),
                         ...(editingTpDelta ? [document.createTextNode(' (미저장)')] : []),
                     );
-                }
-            } else if (tpTargetText._chsSig !== '-') {
-                tpTargetText._chsSig = '-';
-                tpTargetText.textContent = '목표가: -';
+                });
+            } else {
+                renderIfChanged(tpTargetText, '-', (node) => {
+                    node.textContent = '목표가: -';
+                });
             }
 
             const pctNum = Math.min(100, Math.max(1, Number(rule.slPct) || 10));
@@ -584,15 +587,13 @@ export function buildAutoView({
                     const tag = isManagedBreakoutTpOrder(o) ? 'BTP' : (isManagedTakeProfitOrder(o) ? 'TP' : 'SL');
                     return `관리중[${tag}] ${o.side} ${formatQuantity(o.origQty)} @ ${formatPrice(o.price, activePos.priceDecimals)} (${o.timeInForce})`;
                 });
-                const ordersSig = orderLines.join('\n');
                 ordersList.hidden = false;
-                if (ordersList._chsSig !== ordersSig) {
-                    ordersList._chsSig = ordersSig;
-                    ordersList.textContent = '';
+                renderIfChanged(ordersList, orderLines.join('\n'), (node) => {
+                    node.textContent = '';
                     for (const line of orderLines) {
-                        ordersList.append(setRichText(el('div'), line));
+                        node.append(setRichText(el('div'), line));
                     }
-                }
+                });
             } else {
                 ordersList._chsSig = '';
                 ordersList.hidden = true;

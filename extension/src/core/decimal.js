@@ -43,15 +43,6 @@ export function div(a, b) {
     return (a * ONE) / b;
 }
 
-export function pow(base, exponent) {
-    if (!Number.isInteger(exponent) || exponent < 0) {
-        throw new Error(`지수는 0 이상의 정수여야 합니다: ${exponent}`);
-    }
-    let result = ONE;
-    for (let i = 0; i < exponent; i += 1) result = mul(result, base);
-    return result;
-}
-
 // step 의 배수로 내림. 양수만 다룬다(가격·수량은 음수가 될 수 없다).
 export function floorToStep(value, step) {
     requirePositiveStep(step);
@@ -104,11 +95,6 @@ export function trimFractionZeros(text) {
 /** 고정 소수 자릿수 포맷 뒤 끝자리 불필요한 0과 소수점을 제거한다. */
 export function trimDecimalText(value, decimals = SCALE) {
     return trimFractionZeros(format(value, decimals));
-}
-
-// 표시 전용. 계산에 다시 쓰지 않는다.
-export function toNumber(value) {
-    return Number(format(value, 8));
 }
 
 function requirePositiveStep(step) {

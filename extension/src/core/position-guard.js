@@ -1,15 +1,22 @@
 // 전역 자동매수 최대 포지션 크기($) 계산 및 검증 순수 모듈.
 // 네트워크나 크롬 API 를 모른다.
 
-import { resolvePositionDirection } from './chase.js';
-
-function normalizeSymbol(symbol) {
-    return String(symbol || '').trim().toUpperCase();
-}
+import { normalizeSymbol, resolvePositionDirection } from './chase.js';
 
 function normalizeDirection(direction) {
     const upper = String(direction || '').trim().toUpperCase();
     return (upper === 'LONG' || upper === 'SHORT') ? upper : null;
+}
+
+function buildGuardResult({ allowed, currentExposureUsd, orderNotionalUsd, projectedExposureUsd, maxPositionUsd, reason = null }) {
+    return {
+        allowed,
+        currentExposureUsd,
+        orderNotionalUsd,
+        projectedExposureUsd,
+        maxPositionUsd,
+        reason,
+    };
 }
 
 function toPositionList(positions) {
@@ -112,14 +119,13 @@ export function evaluateMaxPositionGuard({
     const projectedExposureUsd = currentExposureUsd + orderNotionalUsd;
 
     if (!(cfg.maxPositionUsd > 0)) {
-        return {
+        return buildGuardResult({
             allowed: true,
             currentExposureUsd,
             orderNotionalUsd,
             projectedExposureUsd,
             maxPositionUsd: 0,
-            reason: null,
-        };
+        });
     }
 
     if (projectedExposureUsd > cfg.maxPositionUsd) {
@@ -127,22 +133,21 @@ export function evaluateMaxPositionGuard({
         const maxText = Math.round(cfg.maxPositionUsd).toLocaleString('en-US');
         const dirTag = cleanDir ? ` ${cleanDir}` : '';
         const symPrefix = cleanSymbol ? `${cleanSymbol}${dirTag} ` : '';
-        return {
+        return buildGuardResult({
             allowed: false,
             currentExposureUsd,
             orderNotionalUsd,
             projectedExposureUsd,
             maxPositionUsd: cfg.maxPositionUsd,
             reason: `${symPrefix}최대 포지션 한도 초과 (예상 $${projText} > 상한 $${maxText})`,
-        };
+        });
     }
 
-    return {
+    return buildGuardResult({
         allowed: true,
         currentExposureUsd,
         orderNotionalUsd,
         projectedExposureUsd,
         maxPositionUsd: cfg.maxPositionUsd,
-        reason: null,
-    };
+    });
 }

@@ -4,7 +4,9 @@ import * as api from './binance.js';
 import * as exec from './execution.js';
 import { hasCredentials } from './keys.js';
 import { MutexBusyError } from '../core/mutex.js';
-import { splitPositionKey } from '../core/chase.js';
+import { decimalsOf } from '../core/decimal.js';
+import { toSymbolRules } from '../core/filters.js';
+import { isPostOnlyRejectError, normalizeSymbol, splitPositionKey } from '../core/chase.js';
 import { pickPosition } from '../core/watch.js';
 
 const breakoutTpPriorityUntil = new Map();
@@ -215,4 +217,188 @@ export async function runLockedPositionCommand({ lockName, key, ensureReady, han
             }
             throw error;
         });
+}
+
+/** 심볼 단위의 자격증명·정규화·Mutex 잠금·Post-Only(-5022)/오류 매핑을 공통 처리한다. */
+export async function runLockedSymbolCommand({
+    lockName,
+    symbol,
+    ensureReady,
+    invalidSymbolMessage = '심볼을 확인할 수 없습니다',
+    fallbackMessage = '작업에 실패했습니다',
+    onPostOnlyReject = null,
+    handler,
+}) {
+    await ensureReady();
+    if (!(await hasCredentials())) return { kind: 'NEED_KEY' };
+    const cleanSymbol = normalizeSymbol(symbol);
+    if (!cleanSymbol) return { kind: 'REJECTED', message: invalidSymbolMessage };
+
+    try {
+        return await exec.operationLock.run(lockName, () => handler({ symbol: cleanSymbol }));
+    } catch (error) {
+        if (error instanceof MutexBusyError) {
+            return { kind: 'BUSY', message: `다른 작업이 진행 중입니다(${error.label})` };
+        }
+        if (onPostOnlyReject && isPostOnlyRejectError(error)) {
+            return onPostOnlyReject(error, { symbol: cleanSymbol });
+        }
+        return { kind: 'REJECTED', message: error?.message || fallbackMessage };
+    }
+}
+
+/** 규칙 객체(tickSize/stepSize)에서 소수 자릿수와 주요 필터 메타데이터를 추출한다. */
+export function extractRuleDecimals(rules) {
+    const tickSize = rules?.tickSize ?? null;
+    const stepSize = rules?.stepSize ?? null;
+    const minQty = rules?.minQty ?? null;
+    return {
+        priceDecimals: (typeof tickSize === 'string' && /^\d+(\.\d+)?$/.test(tickSize)) ? decimalsOf(tickSize) : null,
+        stepDecimals: (typeof stepSize === 'string' && /^\d+(\.\d+)?$/.test(stepSize)) ? decimalsOf(stepSize) : null,
+        tickSize,
+        stepSize,
+        minQty,
+    };
+}
+
+/** 심볼 규칙·포지션 모드·선택적 시세(mark/book/ticker)를 병렬 조회해 컨텍스트로 반환한다. */
+export async function fetchSymbolContext(symbol, {
+    direction = 'LONG',
+    includeMark = false,
+    includeBook = false,
+    includeTicker = false,
+} = {}) {
+    const cleanSymbol = normalizeSymbol(symbol);
+    const [info, mode, mark, book, ticker] = await Promise.all([
+        api.symbolInfo(cleanSymbol),
+        api.positionMode(),
+        includeMark ? api.markPrice(cleanSymbol).catch(() => null) : Promise.resolve(null),
+        includeBook ? api.bookTicker(cleanSymbol).catch(() => null) : Promise.resolve(null),
+        includeTicker ? api.tickerPrice(cleanSymbol).catch(() => null) : Promise.resolve(null),
+    ]);
+    const rules = toSymbolRules(info);
+    const dir = direction === 'SHORT' ? 'SHORT' : 'LONG';
+    return {
+        symbol: cleanSymbol,
+        info,
+        rules,
+        mode,
+        positionSide: mode === 'HEDGE' ? dir : 'BOTH',
+        ...extractRuleDecimals(rules),
+        mark,
+        book,
+        ticker,
+    };
+}
+
+/** 백그라운드 전략별 백업 재동기화 타이머와 중복 실행 가드를 공통 관리한다. */
+export function createBackupReconciler({ intervalMs = 5_000, enqueue, isNeeded, onTick }) {
+    let timer = null;
+    let running = false;
+
+    function trigger(options = undefined) {
+        if (running || !isNeeded()) return;
+        running = true;
+        enqueue(() => onTick(options)).finally(() => {
+            running = false;
+        });
+    }
+
+    function sync() {
+        const needed = Boolean(isNeeded());
+        if (needed && !timer) {
+            timer = setInterval(() => trigger(), intervalMs);
+        } else if (!needed && timer) {
+            clearInterval(timer);
+            timer = null;
+        }
+    }
+
+    function stop() {
+        if (timer) {
+            clearInterval(timer);
+            timer = null;
+        }
+    }
+
+    return { sync, trigger, stop };
+}
+
+/** 활성 추적 목록에서 @bookTicker 공개 스트림 이름 집합을 추출한다. */
+export function publicBookStreams(entries, extractSymbol = (item) => item?.symbol) {
+    const streams = new Set();
+    for (const item of entries) {
+        const sym = normalizeSymbol(extractSymbol(item));
+        if (sym) streams.add(`${sym.toLowerCase()}@bookTicker`);
+    }
+    return [...streams];
+}
+
+/** 활성 추적 주문을 UI 상태 스냅샷용 평문 객체로 직렬화한다. */
+export function serializeActiveOrder(order, {
+    includeClientOrderId = false,
+    includeSide = false,
+    includePositionSide = false,
+    includeExecutedQty = false,
+    includeTif = false,
+} = {}) {
+    if (!order) return null;
+    const out = {
+        orderId: order.orderId,
+        price: order.price,
+        origQty: order.origQty,
+        status: order.status,
+    };
+    if (includeClientOrderId) out.clientOrderId = order.clientOrderId;
+    if (includeSide) out.side = order.side;
+    if (includePositionSide) out.positionSide = order.positionSide;
+    if (includeExecutedQty) out.executedQty = order.executedQty;
+    if (includeTif) out.timeInForce = order.timeInForce;
+    return out;
+}
+
+/** 키별(또는 단일 슬롯) TTL + 동시 요청 병합 캐시를 생성한다. */
+export function createTtlCache({ ttlMs = 3_000 } = {}) {
+    const entries = new Map();
+    const pending = new Map();
+    let generation = 0;
+
+    function getOrFetch(key, fetcher) {
+        const hit = entries.get(key);
+        if (hit && Date.now() - hit.at < ttlMs) return Promise.resolve(hit.value);
+        const inflight = pending.get(key);
+        if (inflight) return inflight;
+
+        const gen = generation;
+        const promise = Promise.resolve()
+            .then(fetcher)
+            .then((value) => {
+                if (gen === generation) {
+                    entries.set(key, { at: Date.now(), value });
+                }
+                return value;
+            })
+            .catch((error) => {
+                if (gen === generation) entries.delete(key);
+                throw error;
+            })
+            .finally(() => {
+                if (pending.get(key) === promise) pending.delete(key);
+            });
+        pending.set(key, promise);
+        return promise;
+    }
+
+    function invalidate(key = null) {
+        if (key === null) {
+            generation += 1;
+            entries.clear();
+            pending.clear();
+            return;
+        }
+        entries.delete(key);
+        pending.delete(key);
+    }
+
+    return { getOrFetch, invalidate };
 }

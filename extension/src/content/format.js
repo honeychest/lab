@@ -16,7 +16,7 @@ export const UNIT_OPTIONS = Object.freeze([
     ['USD', '$'],
 ]);
 
-export function validDecimal(value) {
+function validDecimal(value) {
     return typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value);
 }
 

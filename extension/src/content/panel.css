@@ -30,13 +30,16 @@
     flex-direction: column;
 }
 
-.panel * {
+.panel *,
+.gtx-mini-panel * {
     box-sizing: border-box;
     font-family: inherit;
     font-size: inherit;
 }
 
-.panel [hidden] {
+.panel [hidden],
+.gtx-mini-panel[hidden],
+.gtx-mini-panel [hidden] {
     display: none !important;
 }
 
@@ -74,7 +77,6 @@
 
 .meta {
     flex: 1;
-    color: #848e9c;
 }
 
 .toggle,
@@ -312,11 +314,7 @@
     font-weight: 700;
 }
 
-.auto-badge.on {
-    border-color: #0ecb81;
-    color: #0ecb81;
-}
-
+.auto-badge.on,
 .auto-badge.long {
     border-color: #0ecb81;
     color: #0ecb81;
@@ -520,12 +518,15 @@
     min-width: 56px;
 }
 
-.accum-wrap input[type="number"] {
+.accum-wrap input[type="number"],
+.gtx-mini-field input[type="number"] {
     -moz-appearance: textfield;
 }
 
 .accum-wrap input[type="number"]::-webkit-outer-spin-button,
-.accum-wrap input[type="number"]::-webkit-inner-spin-button {
+.accum-wrap input[type="number"]::-webkit-inner-spin-button,
+.gtx-mini-field input[type="number"]::-webkit-outer-spin-button,
+.gtx-mini-field input[type="number"]::-webkit-inner-spin-button {
     -webkit-appearance: none;
     margin: 0;
 }
@@ -623,17 +624,6 @@
     font-size: 11px;
     line-height: 1.35;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
-}
-
-.gtx-mini-panel * {
-    box-sizing: border-box;
-    font-family: inherit;
-    font-size: inherit;
-}
-
-.gtx-mini-panel[hidden],
-.gtx-mini-panel [hidden] {
-    display: none !important;
 }
 
 .gtx-mini-head {
@@ -760,16 +750,6 @@
     outline: none;
 }
 
-.gtx-mini-field input[type="number"] {
-    -moz-appearance: textfield;
-}
-
-.gtx-mini-field input[type="number"]::-webkit-outer-spin-button,
-.gtx-mini-field input[type="number"]::-webkit-inner-spin-button {
-    -webkit-appearance: none;
-    margin: 0;
-}
-
 .gtx-mini-inline-btn {
     padding: 1px 5px;
     border: 1px solid #363d47;
@@ -822,23 +802,21 @@
 }
 
 /* 1줄: 이격 Post-Only (어두운 배경 + 점선 아웃라인) */
-.gtx-btn-fixed {
+.gtx-btn-offset {
     padding: 6px 5px;
-    border: 1.5px dashed #38bdf8;
-    background: #0f273c;
-    color: #bae6fd;
+    border: 1.5px dashed transparent;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
-.gtx-btn-fixed.is-long {
+.gtx-btn-offset.is-long {
     border-color: #0ecb81;
     background: rgba(14, 203, 129, 0.11);
     color: #0ecb81;
 }
 
-.gtx-btn-fixed.is-short {
+.gtx-btn-offset.is-short {
     border-color: #f6465d;
     background: rgba(246, 70, 93, 0.11);
     color: #ff7888;
@@ -853,12 +831,6 @@
     font-weight: 800;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-}
-
-.gtx-btn-bbo.is-long {
-    border-color: #0ecb81;
-    background: #0ecb81;
-    color: #0b1210;
 }
 
 .gtx-btn-bbo.is-short {

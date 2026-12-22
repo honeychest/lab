@@ -9,12 +9,7 @@ import {
     isGlobalRuleKey,
 } from '../core/take-profit.js';
 
-export {
-    GLOBAL_ALT_RULE_KEY,
-    GLOBAL_BTC_RULE_KEY,
-    autoGroupForSymbol,
-    isGlobalRuleKey,
-};
+export { autoGroupForSymbol };
 
 let activeSchema = autoRuleSchema();
 

@@ -163,13 +163,60 @@ export function setRichText(node, text) {
     return node;
 }
 
-export function clamp(value, min, max) {
+function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
 }
 
-export function applyPosition(root, state) {
+/** DOM 시그니처가 바뀐 경우에만 renderFn 을 실행한다. */
+export function renderIfChanged(node, signature, renderFn) {
+    if (!node) return false;
+    if (node._chsSig === signature) return false;
+    node._chsSig = signature;
+    renderFn(node);
+    return true;
+}
+
+/**
+ * UI 버튼 중복 클릭 방지(state.busy), NEED_KEY 처리, 후속 스냅샷/렌더 갱신을 공통화한다.
+ */
+export async function runBusyAction({
+    state,
+    requireSymbol = true,
+    pendingMessage = null,
+    onStart = null,
+    task,
+    onNeedKey = null,
+    onResult = null,
+    onError = null,
+    after = null,
+}) {
+    if (!state || state.busy) return null;
+    if (requireSymbol && !state.symbol) return null;
+    state.busy = true;
+    if (pendingMessage !== null) state.message = pendingMessage;
+    onStart?.();
+    let result = null;
+    try {
+        result = await task();
+        if (result?.kind === 'NEED_KEY') {
+            state.needKey = true;
+            onNeedKey?.(result);
+        } else {
+            await onResult?.(result);
+        }
+    } catch (error) {
+        onError?.(error);
+    } finally {
+        state.busy = false;
+    }
+    await after?.(result);
+    return result;
+}
+
+export function applyPosition(root, state, posKey = 'position') {
     const rect = root.getBoundingClientRect();
-    if (!state.position) {
+    const pos = state?.[posKey];
+    if (!pos) {
         if (root.style.left !== '') root.style.left = '';
         if (root.style.right !== '') root.style.right = '';
         const defaultTop = Math.min(56, Math.max(0, innerHeight - rect.height));
@@ -179,8 +226,8 @@ export function applyPosition(root, state) {
     }
     const maxLeft = Math.max(0, innerWidth - rect.width);
     const maxTop = Math.max(0, innerHeight - rect.height);
-    const left = clamp(state.position.left, 0, maxLeft);
-    const top = clamp(state.position.top, 0, maxTop);
+    const left = clamp(pos.left, 0, maxLeft);
+    const top = clamp(pos.top, 0, maxTop);
     const leftStr = `${left}px`;
     const topStr = `${top}px`;
     if (root.style.right !== 'auto') root.style.right = 'auto';
@@ -188,7 +235,7 @@ export function applyPosition(root, state) {
     if (root.style.top !== topStr) root.style.top = topStr;
 }
 
-export function enableDrag(handle, root, state, onSave) {
+export function enableDrag(handle, root, state, onSave, posKey = 'position') {
     handle.classList.add('draggable');
     handle.addEventListener('pointerdown', (event) => {
         if (event.button !== 0 || event.target.closest('button')) return;
@@ -199,11 +246,11 @@ export function enableDrag(handle, root, state, onSave) {
         handle.setPointerCapture(event.pointerId);
 
         const move = (moveEvent) => {
-            state.position = {
+            state[posKey] = {
                 left: clamp(moveEvent.clientX - offsetX, 0, Math.max(0, innerWidth - rect.width)),
                 top: clamp(moveEvent.clientY - offsetY, 0, Math.max(0, innerHeight - rect.height)),
             };
-            applyPosition(root, state);
+            applyPosition(root, state, posKey);
         };
         const up = () => {
             handle.removeEventListener('pointermove', move);

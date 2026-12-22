@@ -118,8 +118,7 @@ export function parseWebsocketJsonWithStringIds(text) {
         && path.length === 2 && path[0] === 'o' && keys.has(path[1]));
 }
 
-// 기존 호출부와 외부 시험의 REST 의미를 유지한다.
-const parseJsonWithStringIds = parseRestJsonWithStringIds;
+// 기존 호출부와 REST 직렬화 계약을 유지한다.
 
 // 실패를 세 종류로 나눈다. 이 구분이 전송 정책을 결정한다.
 //   REJECTED    바이낸스가 확실히 거부했다. 다음 회차를 계속 보내도 된다.
@@ -143,33 +142,12 @@ let exchangeInfoFetchedAt = 0;
 let exchangeInfoPending = null;
 let blockedUntilMs = 0;
 const BLOCK_COOLDOWN_MS = 60_000;
-let lastUsage = {
-    used1m: null,
-    orderCount10s: null,
-    orderCount1m: null,
-    at: null,
-};
 
 function assertNotRateBlocked() {
     const remaining = blockedUntilMs - Date.now();
     if (remaining > 0) {
         const sec = Math.ceil(remaining / 1000);
         throw new BinanceError('RATE_LIMIT', `바이낸스 요청 제한 쿨다운 중입니다 (${sec}초 후 다시 시도)`);
-    }
-}
-
-function recordUsage(response) {
-    const read = (name) => response.headers?.get(name) ?? null;
-    const used1m = read('X-MBX-USED-WEIGHT-1M');
-    const orderCount10s = read('X-MBX-ORDER-COUNT-10S');
-    const orderCount1m = read('X-MBX-ORDER-COUNT-1M');
-    if (used1m !== null || orderCount10s !== null || orderCount1m !== null) {
-        lastUsage = {
-            used1m: used1m === null ? lastUsage.used1m : Number(used1m),
-            orderCount10s: orderCount10s === null ? lastUsage.orderCount10s : Number(orderCount10s),
-            orderCount1m: orderCount1m === null ? lastUsage.orderCount1m : Number(orderCount1m),
-            at: Date.now(),
-        };
     }
 }
 
@@ -213,7 +191,7 @@ async function toError(response) {
     let code = null;
     let msg = text;
     try {
-        const parsed = JSON.parse(parseJsonWithStringIds(text));
+        const parsed = JSON.parse(parseRestJsonWithStringIds(text));
         code = parsed.code ?? null;
         msg = parsed.msg ?? text;
     } catch (error) {
@@ -275,7 +253,6 @@ async function executeFetch(url, fetchInit) {
         clearTimeout(timer);
     }
 
-    recordUsage(response);
     if (!response.ok) throw await toError(response);
     return readJson(response);
 }

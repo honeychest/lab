@@ -1,5 +1,6 @@
 import * as D from './decimal.js';
 import { OPEN_ORDER_STATUSES as OPEN_STATUSES, sameOrder } from './chase.js';
+import { parsePositionDirection } from './order-strategy.js';
 
 const ACTIVE_STATES = new Set(['ARMED', 'TRIGGERED', 'CHASING']);
 const STREAM_BASE = 'wss://fstream.binance.com';
@@ -63,11 +64,6 @@ export function createKeyedCoalescer(enqueue, runner, { merge = null } = {}) {
 }
 
 const decimalText = (value) => D.trimDecimalText(value, D.SCALE);
-
-function decimalAbs(value) {
-    const parsed = decimal(value);
-    return parsed < 0n ? -parsed : parsed;
-}
 
 function decimalEqual(a, b) {
     try {
@@ -170,11 +166,7 @@ export function pickPosition(positions, symbol, positionSide) {
         return null;
     }
     if (amount === 0n) return null;
-    const direction = positionSide === 'LONG'
-        ? 'LONG'
-        : positionSide === 'SHORT'
-            ? 'SHORT'
-            : amount > 0n ? 'LONG' : 'SHORT';
+    const direction = parsePositionDirection(positionSide, amount);
     return {
         positionSide: found.positionSide ?? positionSide,
         direction,
@@ -311,182 +303,202 @@ export function evaluateTrigger(watch, prices) {
     return { fired: conditions.length > 0, conditions };
 }
 
+const PAUSE_TYPE_REASONS = Object.freeze({
+    GAP: '공백',
+    WORKER_RESTART: '확장 재시작',
+    RATE_LIMIT_NEAR: '요청 한도 임박',
+    STOP_ALL: '전체 정지',
+});
+
+function handleOrderRefetched(next, event) {
+    const order = event.order;
+    const orderId = order?.orderId ?? order?.i;
+    const confirmed = String(orderId) === String(next.orderId)
+        && order?.price !== undefined
+        && decimalEqual(order.price, next.known?.price);
+    if (confirmed) {
+        next.expectedAmendments = next.expectedAmendments.filter((item) => (
+            String(item.orderId) !== String(next.orderId)
+        ));
+    }
+    if (orderChanges(next.known, order).length) closeReason(next, '주문이 바뀌었습니다');
+    return [];
+}
+
+function handleModifyOk(next, event, now) {
+    const response = event.response || {};
+    if (next.state === 'PAUSED') {
+        next.known = orderSnapshot(next.known, response);
+        return [];
+    }
+    if (!['TRIGGERED', 'CHASING'].includes(next.state)) return [];
+    next.known = orderSnapshot(next.known, response);
+    next.modifyCount = (next.modifyCount || 0) + 1;
+    next.modifyTimes.push(now);
+    next.modifyTimes = next.modifyTimes.filter((time) => now - time < 60_000);
+    next.state = 'CHASING';
+    next.reason = null;
+    return [];
+}
+
+function handleOrderEventTransition(next, event) {
+    const effects = [];
+    const orderEvent = event.o || {};
+    if (String(orderEvent.i) !== String(next.orderId)) return effects;
+
+    if (orderEvent.x === 'AMENDMENT') {
+        const modifyId = orderEvent.M;
+        const matched = modifyId !== undefined
+            && next.expectedAmendments.some((item) => amendmentMatches(item, orderEvent.i, modifyId));
+        if (!matched) {
+            closeReason(next, '외부 수정');
+            return ['NOTIFY'];
+        }
+        next.expectedAmendments = next.expectedAmendments.filter((item) => !amendmentMatches(item, orderEvent.i, modifyId));
+        next.known = orderSnapshot(next.known, orderEvent);
+    }
+
+    if (orderEvent.x === 'TRADE') {
+        const previous = decimal(next.known.executedQty ?? '0');
+        const cumulative = decimal(orderEvent.z ?? orderEvent.executedQty ?? next.known.executedQty ?? '0');
+        const delta = cumulative > previous ? cumulative - previous : 0n;
+        if (delta > 0n) {
+            next.known.executedQty = orderEvent.z ?? orderEvent.executedQty ?? next.known.executedQty;
+            next.known.status = orderEvent.X ?? next.known.status;
+            if (next.position) {
+                const expected = decimal(next.position.expectedSizeAbs ?? next.position.sizeAbs);
+                next.position.expectedSizeAbs = decimalText(expected > delta ? expected - delta : 0n);
+            }
+        }
+    }
+
+    if (['CANCELED', 'EXPIRED'].includes(orderEvent.X)) {
+        closeReason(next, '주문이 취소됨');
+        effects.push('NOTIFY');
+    } else if (orderEvent.X === 'FILLED') {
+        next.state = 'DONE';
+        next.reason = null;
+        delete next.positionReconcilePending;
+        effects.push('NOTIFY', 'REMOVE');
+    }
+    return effects;
+}
+
+function isExplainablePositionShrink(knownPosition, knownOrder, nextPosition) {
+    try {
+        if (!samePositionIdentity(knownPosition, nextPosition)) return false;
+        const expected = decimal(knownPosition.expectedSizeAbs ?? knownPosition.sizeAbs);
+        const size = decimal(nextPosition.sizeAbs);
+        const remaining = decimal(knownOrder.origQty) - decimal(knownOrder.executedQty ?? '0');
+        return size > 0n && size < expected && size >= (expected - remaining);
+    } catch {
+        return false;
+    }
+}
+
+function handleAccountPositionTransition(next, event) {
+    const position = event.position;
+    if (!position || decimalEqual(position.sizeAbs, '0')) {
+        closeReason(next, '포지션 없음');
+        return [];
+    }
+    if (positionMatches(next.position, position)) {
+        delete next.positionReconcilePending;
+        return [];
+    }
+    if (!next.positionReconcilePending && isExplainablePositionShrink(next.position, next.known, position)) {
+        next.positionReconcilePending = true;
+        return ['REFETCH'];
+    }
+    closeReason(next, '포지션이 바뀌었습니다');
+    return [];
+}
+
+function handleResumeChecked(next, event) {
+    if (next.state !== 'PAUSED') return [];
+    const orderSame = orderChanges(next.known, event.order).length === 0;
+    const positionSame = positionMatches(next.position, event.position);
+    if (!orderSame || !positionSame) {
+        closeReason(next, '재개 전 상태가 바뀌었습니다');
+        return [];
+    }
+    next.state = next.triggeredAt !== undefined ? 'TRIGGERED' : 'ARMED';
+    delete next.pausedFrom;
+    delete next.pausedAt;
+    delete next.gapStartedAt;
+    delete next.gapEndedAt;
+    next.reason = null;
+    delete next.positionReconcilePending;
+    return [];
+}
+
+const TRANSITION_HANDLERS = Object.freeze({
+    PRICE: (next, event, now) => {
+        if (next.state !== 'ARMED') return [];
+        const result = evaluateTrigger(next, event.prices);
+        if (!result.fired) return [];
+        next.state = 'TRIGGERED';
+        next.triggeredAt = now;
+        next.reason = `${result.conditions.join(',')} 조건 발동`;
+        return ['NOTIFY', 'REFETCH'];
+    },
+    LOCK_ACQUIRED: (next) => (next.state === 'TRIGGERED' ? ['REFETCH'] : []),
+    ORDER_REFETCHED: (next, event) => handleOrderRefetched(next, event),
+    MODIFY_SENT: (next, event, now) => {
+        if (['TRIGGERED', 'CHASING'].includes(next.state)) {
+            next.expectedAmendments.push({ orderId: next.orderId, modifyId: event.modifyId, sentAt: now });
+        }
+        return [];
+    },
+    MODIFY_OK: handleModifyOk,
+    MODIFY_REJECTED: (next, event, now) => {
+        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return [];
+        next.expectedAmendments = next.expectedAmendments.filter((item) => String(item.modifyId) !== String(event.modifyId));
+        pauseReason(next, `수정 거부: ${event.msg}`, now);
+        return ['NOTIFY'];
+    },
+    MODIFY_UNKNOWN: (next, _event, now) => {
+        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return [];
+        pauseReason(next, '수정 결과 불명', now);
+        return ['NOTIFY'];
+    },
+    ORDER_EVENT: handleOrderEventTransition,
+    ACCOUNT_POSITION: handleAccountPositionTransition,
+    POSITION_REFETCHED: handleAccountPositionTransition,
+    POLL_FAILED: (next, event, now) => {
+        if (activeWatch(next)) pauseReason(next, event.reason || '조회 실패', now);
+        return next.state === 'PAUSED' ? ['NOTIFY'] : [];
+    },
+    RESUME_CHECKED: handleResumeChecked,
+    DISARM: (next, event) => {
+        closeReason(next, event.reason || '사용자 해제');
+        return [];
+    },
+});
+
 export function transition(watch, event, now) {
     const next = copyWatch(watch);
-    const effects = [];
     const type = event?.type;
-    if (['DONE', 'DISARMED'].includes(next.state)) return { watch: next, effects };
+    if (['DONE', 'DISARMED'].includes(next.state)) return { watch: next, effects: [] };
     if (Number.isFinite(now)) {
         next.expectedAmendments = next.expectedAmendments.filter((item) => now - item.sentAt <= 60_000);
     }
-
-    if (type === 'PRICE' && next.state === 'ARMED') {
-        const result = evaluateTrigger(next, event.prices);
-        if (result.fired) {
-            next.state = 'TRIGGERED';
-            next.triggeredAt = now;
-            next.reason = `${result.conditions.join(',')} 조건 발동`;
-            effects.push('NOTIFY', 'REFETCH');
-        }
-        return { watch: next, effects };
-    }
-    if (type === 'LOCK_ACQUIRED') return { watch: next, effects: next.state === 'TRIGGERED' ? ['REFETCH'] : effects };
     if (next.state === 'PAUSED' && ['ORDER_REFETCHED', 'ACCOUNT_POSITION', 'POSITION_REFETCHED'].includes(type)) {
-        return { watch: next, effects };
+        return { watch: next, effects: [] };
     }
-    if (type === 'ORDER_REFETCHED') {
-        const order = event.order;
-        const orderId = order?.orderId ?? order?.i;
-        const confirmed = String(orderId) === String(next.orderId)
-            && order?.price !== undefined
-            && decimalEqual(order.price, next.known?.price);
-        if (confirmed) {
-            next.expectedAmendments = next.expectedAmendments.filter((item) => (
-                String(item.orderId) !== String(next.orderId)
-            ));
-        }
-        if (orderChanges(next.known, order).length) closeReason(next, '주문이 바뀌었습니다');
-        return { watch: next, effects };
-    }
-    if (type === 'MODIFY_SENT') {
-        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return { watch: next, effects };
-        next.expectedAmendments.push({ orderId: next.orderId, modifyId: event.modifyId, sentAt: now });
-        return { watch: next, effects };
-    }
-    if (type === 'MODIFY_OK') {
-        const response = event.response || {};
-        if (next.state === 'PAUSED') {
-            next.known = orderSnapshot(next.known, response);
-            return { watch: next, effects };
-        }
-        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return { watch: next, effects };
-        next.known = orderSnapshot(next.known, response);
-        next.modifyCount = (next.modifyCount || 0) + 1;
-        next.modifyTimes.push(now);
-        next.modifyTimes = next.modifyTimes.filter((time) => now - time < 60_000);
-        next.state = 'CHASING';
-        next.reason = null;
-        return { watch: next, effects };
-    }
-    if (type === 'MODIFY_REJECTED') {
-        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return { watch: next, effects };
-        next.expectedAmendments = next.expectedAmendments.filter((item) => String(item.modifyId) !== String(event.modifyId));
-        pauseReason(next, `수정 거부: ${event.msg}`, now);
-        return { watch: next, effects: ['NOTIFY'] };
-    }
-    if (type === 'MODIFY_UNKNOWN') {
-        if (!['TRIGGERED', 'CHASING'].includes(next.state)) return { watch: next, effects };
-        pauseReason(next, '수정 결과 불명', now);
-        return { watch: next, effects: ['NOTIFY'] };
-    }
-    if (type === 'ORDER_EVENT') {
-        const orderEvent = event.o || {};
-        if (String(orderEvent.i) !== String(next.orderId)) return { watch: next, effects };
-        if (orderEvent.x === 'AMENDMENT') {
-            const modifyId = orderEvent.M;
-            const matched = modifyId !== undefined && next.expectedAmendments.some((item) => amendmentMatches(item, orderEvent.i, modifyId));
-            if (!matched) {
-                closeReason(next, '외부 수정');
-                return { watch: next, effects: ['NOTIFY'] };
-            }
-            next.expectedAmendments = next.expectedAmendments.filter((item) => !amendmentMatches(item, orderEvent.i, modifyId));
-            next.known = orderSnapshot(next.known, orderEvent);
-        }
-        if (orderEvent.x === 'TRADE') {
-            const previous = decimal(next.known.executedQty ?? '0');
-            const cumulative = decimal(orderEvent.z ?? orderEvent.executedQty ?? next.known.executedQty ?? '0');
-            const delta = cumulative > previous ? cumulative - previous : 0n;
-            if (delta > 0n) {
-                next.known.executedQty = orderEvent.z ?? orderEvent.executedQty ?? next.known.executedQty;
-                next.known.status = orderEvent.X ?? next.known.status;
-                if (next.position) {
-                    const expected = decimal(next.position.expectedSizeAbs ?? next.position.sizeAbs);
-                    next.position.expectedSizeAbs = decimalText(expected > delta ? expected - delta : 0n);
-                }
-            }
-        }
-        if (['CANCELED', 'EXPIRED'].includes(orderEvent.X)) {
-            closeReason(next, '주문이 취소됨');
-            effects.push('NOTIFY');
-        } else if (orderEvent.X === 'FILLED') {
-            next.state = 'DONE';
-            next.reason = null;
-            delete next.positionReconcilePending;
-            effects.push('NOTIFY', 'REMOVE');
-        }
-        return { watch: next, effects };
-    }
-    if (type === 'ACCOUNT_POSITION' || type === 'POSITION_REFETCHED') {
-        const position = event.position;
-        if (!position || decimalEqual(position.sizeAbs, '0')) {
-            closeReason(next, '포지션 없음');
-        } else if (positionMatches(next.position, position)) {
-            delete next.positionReconcilePending;
-        } else if (!next.positionReconcilePending) {
-            let explainable = false;
-            try {
-                if (samePositionIdentity(next.position, position)) {
-                    const expected = decimal(next.position.expectedSizeAbs ?? next.position.sizeAbs);
-                    const size = decimal(position.sizeAbs);
-                    const remaining = decimal(next.known.origQty) - decimal(next.known.executedQty ?? '0');
-                    const lowerBound = expected - remaining;
-                    explainable = size > 0n && size < expected && size >= lowerBound;
-                }
-            } catch {
-                explainable = false;
-            }
-            if (explainable) {
-                next.positionReconcilePending = true;
-                effects.push('REFETCH');
-            } else {
-                closeReason(next, '포지션이 바뀌었습니다');
-            }
-        } else {
-            closeReason(next, '포지션이 바뀌었습니다');
-        }
-        return { watch: next, effects };
-    }
-    if (type === 'POLL_FAILED') {
-        if (activeWatch(next)) pauseReason(next, event.reason || '조회 실패', now);
-        return { watch: next, effects: next.state === 'PAUSED' ? ['NOTIFY'] : effects };
-    }
-    if (['GAP', 'WORKER_RESTART', 'RATE_LIMIT_NEAR', 'STOP_ALL'].includes(type)) {
-        if (next.state === 'PAUSED') return { watch: next, effects };
-        const reasons = {
-            GAP: '공백',
-            WORKER_RESTART: '확장 재시작',
-            RATE_LIMIT_NEAR: '요청 한도 임박',
-            STOP_ALL: '전체 정지',
-        };
+    if (PAUSE_TYPE_REASONS[type]) {
+        if (next.state === 'PAUSED') return { watch: next, effects: [] };
         if (activeWatch(next)) {
-            pauseReason(next, reasons[type], now);
+            pauseReason(next, PAUSE_TYPE_REASONS[type], now);
             if (type === 'GAP') {
                 next.gapStartedAt = event.gapStartedAt ?? now;
                 next.gapEndedAt = event.gapEndedAt ?? now;
             }
         }
-        return { watch: next, effects: next.state === 'PAUSED' ? ['NOTIFY'] : effects };
+        return { watch: next, effects: next.state === 'PAUSED' ? ['NOTIFY'] : [] };
     }
-    if (type === 'RESUME_CHECKED') {
-        if (next.state !== 'PAUSED') return { watch: next, effects };
-        const orderSame = orderChanges(next.known, event.order).length === 0;
-        const positionSame = positionMatches(next.position, event.position);
-        if (!orderSame || !positionSame) closeReason(next, '재개 전 상태가 바뀌었습니다');
-        else {
-            next.state = next.triggeredAt !== undefined ? 'TRIGGERED' : 'ARMED';
-            delete next.pausedFrom;
-            delete next.pausedAt;
-            delete next.gapStartedAt;
-            delete next.gapEndedAt;
-            next.reason = null;
-            delete next.positionReconcilePending;
-        }
-        return { watch: next, effects };
-    }
-    if (type === 'DISARM') {
-        closeReason(next, event.reason || '사용자 해제');
-        return { watch: next, effects };
-    }
+    const handler = TRANSITION_HANDLERS[type];
+    const effects = handler ? handler(next, event, now) : [];
     return { watch: next, effects };
 }
 
@@ -668,12 +680,3 @@ export function restNeeds(watches = [], connectionStates = {}) {
 }
 
 export const requiredRest = restNeeds;
-
-/** 포지션과 기준가격으로 미실현 손익 문자열을 안전하게 계산한다. */
-export function computePnlText(position, refPrice, maxDecimals = 8) {
-    try {
-        return D.trimDecimalText(pnlAt(position, refPrice), maxDecimals);
-    } catch {
-        return null;
-    }
-}

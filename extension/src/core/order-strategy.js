@@ -12,6 +12,55 @@ export const BREAKOUT_PREFIX = 'chs-brk-';
 export const BREAKOUT_TP_PREFIX = 'chs-btp-';
 export const MANUAL_GTX_PREFIX = 'chs-gtx-';
 
+/** 전략별 LIMIT 주문 기본 정책 프로필 테이블. */
+export const ORDER_STRATEGY_PROFILES = Object.freeze({
+    BREAKOUT_ENTRY: Object.freeze({
+        intent: 'ENTRY',
+        clientOrderPrefix: BREAKOUT_PREFIX,
+        timeInForce: 'GTX',
+        allowGtcFallback: false,
+        requireMinNotional: true,
+        reduceOnlyOnOneWay: false,
+    }),
+    VOL_ENTRY: Object.freeze({
+        intent: 'ENTRY',
+        clientOrderPrefix: VOL_PREFIX,
+        timeInForce: 'GTX',
+        allowGtcFallback: false,
+        requireMinNotional: true,
+        reduceOnlyOnOneWay: false,
+    }),
+    BREAKOUT_TP: Object.freeze({
+        intent: 'CLOSE',
+        clientOrderPrefix: BREAKOUT_TP_PREFIX,
+        timeInForce: 'GTX',
+        allowGtcFallback: true,
+        requireMinNotional: false,
+        reduceOnlyOnOneWay: true,
+    }),
+    SL_CLOSE: Object.freeze({
+        intent: 'CLOSE',
+        clientOrderPrefix: SL_PREFIX,
+        timeInForce: 'GTX',
+        allowGtcFallback: false,
+        requireMinNotional: false,
+        reduceOnlyOnOneWay: true,
+    }),
+    TP_CLOSE: Object.freeze({
+        intent: 'CLOSE',
+        clientOrderPrefix: TP_PREFIX,
+        timeInForce: 'GTC',
+        allowGtcFallback: true,
+        requireMinNotional: false,
+        reduceOnlyOnOneWay: true,
+    }),
+    MANUAL_GTX: Object.freeze({
+        clientOrderPrefix: MANUAL_GTX_PREFIX,
+        timeInForce: 'GTX',
+        allowGtcFallback: false,
+    }),
+});
+
 /**
  * 포지션 의도(ENTRY 진입 | CLOSE 청산)와 방향(LONG | SHORT)에 따른
  * 주문 방향(BUY/SELL), 참조 호가(bid/ask), 틱 오프셋 방향, 가격 양자화 전략 테이블.
@@ -83,12 +132,117 @@ export function remainingOrderQty(order) {
     }
 }
 
+/** 0 이상의 유한한 숫자 설정값을 파싱하고 비어 있으면 기본값을 반환한다. */
+export function parseNonNegativeNumber(raw, fallback = 0) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : raw;
+    const parsed = (trimmed === '' || trimmed === null || trimmed === undefined)
+        ? fallback
+        : Number(trimmed);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : fallback;
+}
+
+/** positionSide 와 수량 부호로 포지션 방향(LONG/SHORT)을 판정한다. */
+export function parsePositionDirection(positionSide, amountScaled) {
+    if (positionSide === 'LONG' || positionSide === 'SHORT') return positionSide;
+    return amountScaled > 0n ? 'LONG' : 'SHORT';
+}
+
+/** 심볼 호가단위(tickSize)를 BigInt 스케일과 소수 자릿수로 파싱한다. */
+export function parseTickRule(rules) {
+    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
+    try {
+        const tickSize = D.fromString(rules.tickSize);
+        if (tickSize <= 0n) return { ok: false, reason: '심볼 호가단위가 올바르지 않습니다' };
+        return {
+            ok: true,
+            tickSize,
+            priceDecimals: D.decimalsOf(rules.tickSize),
+        };
+    } catch {
+        return { ok: false, reason: '심볼 호가단위가 올바르지 않습니다' };
+    }
+}
+
 /** 기준 값(baseScaled)에 USD 절대값 또는 PCT(%) 비율 델타를 적용해 가격 차이(scaled BigInt)를 계산한다. */
 export function computeUnitDelta({ baseScaled, deltaScaled, unit = 'USD' }) {
     if (unit === 'PCT') {
         return D.mul(baseScaled, D.div(deltaScaled, D.fromString('100')));
     }
     return deltaScaled;
+}
+
+/**
+ * 기준가 + 델타(USD 또는 PCT)를 방향별 안전 반올림(LONG 올림 · SHORT 내림)으로 양자화한다.
+ */
+export function computeTargetPrice({
+    direction,
+    basePrice,
+    delta,
+    unit = 'USD',
+    rules,
+    allowZeroDelta = false,
+    invalidValuesReason = '기준 가격·목표 값 형식이 올바르지 않습니다',
+    nonPositiveReason = '기준 가격과 목표 값은 0보다 커야 합니다',
+    belowZeroReason = '계산된 목표가가 0 이하입니다',
+    quantizedZeroReason = '양자화된 목표가가 0 이하입니다',
+}) {
+    if (!['LONG', 'SHORT'].includes(direction)) {
+        return { ok: false, reason: '방향이 올바르지 않습니다' };
+    }
+    const tickRule = parseTickRule(rules);
+    if (!tickRule.ok) return tickRule;
+
+    let base;
+    let deltaScaled;
+    try {
+        base = D.fromString(String(basePrice ?? '').trim());
+        deltaScaled = D.fromString(String(delta ?? '').trim());
+    } catch {
+        return { ok: false, reason: invalidValuesReason };
+    }
+    if (base <= 0n || (allowZeroDelta ? deltaScaled < 0n : deltaScaled <= 0n)) {
+        return { ok: false, reason: nonPositiveReason };
+    }
+
+    const cleanUnit = String(unit || '').toUpperCase() === 'PCT' ? 'PCT' : 'USD';
+    const priceDelta = computeUnitDelta({ baseScaled: base, deltaScaled, unit: cleanUnit });
+    const rawTarget = direction === 'LONG' ? base + priceDelta : base - priceDelta;
+    if (rawTarget <= 0n) return { ok: false, reason: belowZeroReason };
+
+    const target = direction === 'LONG'
+        ? D.ceilToStep(rawTarget, tickRule.tickSize)
+        : D.floorToStep(rawTarget, tickRule.tickSize);
+    if (target <= 0n) return { ok: false, reason: quantizedZeroReason };
+    return { ok: true, price: D.format(target, tickRule.priceDecimals) };
+}
+
+function resolveQuoteWithStrategy({
+    intent,
+    direction,
+    bidPrice,
+    askPrice,
+    rules,
+    strategyInvalidReason = '방향이 올바르지 않습니다',
+    zeroPriceReason = '계산된 가격이 0 이하입니다',
+    computeRawPrice,
+}) {
+    const strategy = quoteStrategyFor(intent, direction);
+    if (!strategy) return { ok: false, reason: strategyInvalidReason };
+    const tickRule = parseTickRule(rules);
+    if (!tickRule.ok) return tickRule;
+
+    try {
+        const refRaw = strategy.refField === 'askPrice' ? askPrice : bidPrice;
+        const ref = D.fromString(refRaw);
+        if (ref <= 0n) return { ok: false, reason: strategy.missingMsg };
+        const raw = computeRawPrice({ ref, strategy, tickSize: tickRule.tickSize });
+        if (raw <= 0n) return { ok: false, reason: zeroPriceReason };
+        const price = strategy.roundFn(raw, tickRule.tickSize);
+        if (price <= 0n) return { ok: false, reason: zeroPriceReason };
+        return { ok: true, price: D.format(price, tickRule.priceDecimals) };
+    } catch {
+        return { ok: false, reason: '최우선 호가를 읽을 수 없습니다' };
+    }
 }
 
 /** 의도(ENTRY/CLOSE)와 방향(LONG/SHORT)에 맞는 Maker 최우선 지정가(Post-Only 호가)를 계산한다. */
@@ -100,36 +254,19 @@ export function resolveMakerQuotePrice({
     rules,
     tickOffset = 0,
 }) {
-    const strategy = quoteStrategyFor(intent, direction);
-    if (!strategy) return { ok: false, reason: '방향이 올바르지 않습니다' };
-    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
-
-    let tickSize;
-    let priceDecimals;
-    try {
-        tickSize = D.fromString(rules.tickSize);
-        priceDecimals = D.decimalsOf(rules.tickSize);
-    } catch {
-        return { ok: false, reason: '심볼 호가단위가 올바르지 않습니다' };
-    }
     const offsetTicks = BigInt(Math.max(0, Math.trunc(Number(tickOffset) || 0)));
-
-    try {
-        const refRaw = strategy.refField === 'askPrice' ? askPrice : bidPrice;
-        const ref = D.fromString(refRaw);
-        if (ref <= 0n) return { ok: false, reason: strategy.missingMsg };
-        const raw = ref + strategy.offsetSign * offsetTicks * tickSize;
-        if (raw <= 0n) return { ok: false, reason: '계산된 가격이 0 이하입니다' };
-        const price = strategy.roundFn(raw, tickSize);
-        if (price <= 0n) return { ok: false, reason: '계산된 가격이 0 이하입니다' };
-        return { ok: true, price: D.format(price, priceDecimals) };
-    } catch {
-        return { ok: false, reason: '최우선 호가를 읽을 수 없습니다' };
-    }
+    return resolveQuoteWithStrategy({
+        intent,
+        direction,
+        bidPrice,
+        askPrice,
+        rules,
+        computeRawPrice: ({ ref, strategy, tickSize }) => ref + strategy.offsetSign * offsetTicks * tickSize,
+    });
 }
 
 /** 입력 수량을 stepSize 배수로 내림 정렬하고 minQty 이상인지 검증한다. */
-export function alignEntryQuantity({ quantity, rules }) {
+export function alignEntryQuantity({ quantity, rules, minQtyLabel = '최소 주문 수량' }) {
     if (!rules?.stepSize || !rules?.minQty) return { ok: false, reason: '심볼 수량 규칙이 없습니다' };
     let qty;
     let step;
@@ -145,7 +282,7 @@ export function alignEntryQuantity({ quantity, rules }) {
 
     const aligned = D.floorToStep(qty, step);
     if (aligned < minQty) {
-        return { ok: false, reason: `최소 주문 수량(${rules.minQty}) 미만입니다` };
+        return { ok: false, reason: `${minQtyLabel}(${rules.minQty}) 미만입니다` };
     }
     return {
         ok: true,
@@ -232,9 +369,30 @@ export function buildManagedLimitOrderParams({
 
     return {
         ok: true,
+        price: priceStr,
+        quantity: qtyStr,
         orderSide: strategy.orderSide,
         params,
     };
+}
+
+/** 사전 정의된 전략 프로필(ORDER_STRATEGY_PROFILES)에 따라 LIMIT 주문 파라미터를 생성한다. */
+export function buildOrderByProfile(profileKey, options = {}) {
+    const profile = ORDER_STRATEGY_PROFILES[profileKey];
+    if (!profile) {
+        return { ok: false, reason: `알 수 없는 주문 프로필입니다: ${profileKey}` };
+    }
+    const resolvedIntent = options.intent ?? profile.intent ?? 'ENTRY';
+    const timeInForce = options.timeInForce ?? profile.timeInForce ?? 'GTX';
+    return buildManagedLimitOrderParams({
+        ...options,
+        intent: resolvedIntent,
+        clientOrderPrefix: options.clientOrderPrefix ?? profile.clientOrderPrefix,
+        timeInForce,
+        allowGtcFallback: options.allowGtcFallback ?? (timeInForce === 'GTX' ? profile.allowGtcFallback : false),
+        requireMinNotional: options.requireMinNotional ?? profile.requireMinNotional ?? (resolvedIntent === 'ENTRY'),
+        reduceOnlyOnOneWay: options.reduceOnlyOnOneWay ?? profile.reduceOnlyOnOneWay ?? (resolvedIntent === 'CLOSE'),
+    });
 }
 
 export function isManagedManualGtxOrder(order) {
@@ -249,25 +407,22 @@ export function manualGtxClientOrderId(seq = 0, now = Date.now()) {
 export function alignOrderPrice({ price, intent = 'ENTRY', direction = 'LONG', rules }) {
     const strategy = quoteStrategyFor(intent, direction);
     if (!strategy) return { ok: false, reason: '주문 구분 또는 방향이 올바르지 않습니다' };
-    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
+    const tickRule = parseTickRule(rules);
+    if (!tickRule.ok) return tickRule;
 
     let parsed;
-    let tickSize;
-    let priceDecimals;
     try {
         parsed = D.fromString(String(price ?? '').trim());
-        tickSize = D.fromString(rules.tickSize);
-        priceDecimals = D.decimalsOf(rules.tickSize);
     } catch {
         return { ok: false, reason: '주문 가격을 읽을 수 없습니다' };
     }
-    if (parsed <= 0n || tickSize <= 0n) return { ok: false, reason: '주문 가격은 0보다 커야 합니다' };
+    if (parsed <= 0n) return { ok: false, reason: '주문 가격은 0보다 커야 합니다' };
 
-    const aligned = strategy.roundFn(parsed, tickSize);
+    const aligned = strategy.roundFn(parsed, tickRule.tickSize);
     if (aligned <= 0n) return { ok: false, reason: '정렬된 가격이 0 이하입니다' };
     return {
         ok: true,
-        price: D.format(aligned, priceDecimals),
+        price: D.format(aligned, tickRule.priceDecimals),
     };
 }
 
@@ -288,7 +443,7 @@ export function buildManualGtxOrderParams({
     const priceCheck = alignOrderPrice({ price, intent, direction, rules });
     if (!priceCheck.ok) return priceCheck;
 
-    const built = buildManagedLimitOrderParams({
+    return buildOrderByProfile('MANUAL_GTX', {
         intent,
         symbol,
         positionSide,
@@ -297,21 +452,8 @@ export function buildManualGtxOrderParams({
         price: priceCheck.price,
         rules,
         markPrice,
-        timeInForce: 'GTX',
-        allowGtcFallback: false,
-        requireMinNotional: intent === 'ENTRY',
-        reduceOnlyOnOneWay: intent === 'CLOSE',
         clientOrderId: clientOrderId || manualGtxClientOrderId(),
-        clientOrderPrefix: MANUAL_GTX_PREFIX,
     });
-    if (!built.ok) return built;
-    return {
-        ok: true,
-        price: priceCheck.price,
-        quantity: qtyCheck.quantity,
-        orderSide: built.orderSide,
-        params: built.params,
-    };
 }
 
 /** 현재 1호가(Bid1/Ask1) 기준 USD 이격(offsetUsd >= 0)을 적용한 Maker 안전 지정가를 계산한다. */
@@ -323,35 +465,24 @@ export function resolveOffsetMakerQuotePrice({
     offsetUsd = 0,
     rules,
 }) {
-    const strategy = quoteStrategyFor(intent, direction);
-    if (!strategy) return { ok: false, reason: '주문 구분 또는 방향이 올바르지 않습니다' };
-    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
-
     let offset;
-    let tickSize;
-    let priceDecimals;
     try {
         const cleanOffset = String(offsetUsd ?? '0').trim() || '0';
         offset = D.fromString(cleanOffset);
-        tickSize = D.fromString(rules.tickSize);
-        priceDecimals = D.decimalsOf(rules.tickSize);
     } catch {
         return { ok: false, reason: '이격 금액($)을 읽을 수 없습니다' };
     }
-    if (offset < 0n || tickSize <= 0n) {
+    if (offset < 0n) {
         return { ok: false, reason: '이격 금액($)은 0 이상이어야 합니다' };
     }
-
-    try {
-        const refRaw = strategy.refField === 'askPrice' ? askPrice : bidPrice;
-        const ref = D.fromString(refRaw);
-        if (ref <= 0n) return { ok: false, reason: strategy.missingMsg };
-        const raw = ref + strategy.offsetSign * offset;
-        if (raw <= 0n) return { ok: false, reason: '계산된 이격 가격이 0 이하입니다' };
-        const price = strategy.roundFn(raw, tickSize);
-        if (price <= 0n) return { ok: false, reason: '계산된 이격 가격이 0 이하입니다' };
-        return { ok: true, price: D.format(price, priceDecimals) };
-    } catch {
-        return { ok: false, reason: '최우선 호가를 읽을 수 없습니다' };
-    }
+    return resolveQuoteWithStrategy({
+        intent,
+        direction,
+        bidPrice,
+        askPrice,
+        rules,
+        strategyInvalidReason: '주문 구분 또는 방향이 올바르지 않습니다',
+        zeroPriceReason: '계산된 이격 가격이 0 이하입니다',
+        computeRawPrice: ({ ref, strategy }) => ref + strategy.offsetSign * offset,
+    });
 }

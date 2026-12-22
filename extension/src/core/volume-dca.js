@@ -3,8 +3,9 @@ import { buildPrefixedOrderId, hasOrderPrefix, resolvePositionDirection } from '
 import {
     VOL_PREFIX,
     alignEntryQuantity,
-    buildManagedLimitOrderParams,
+    buildOrderByProfile,
     directionJobKey,
+    parseNonNegativeNumber,
     resolveMakerQuotePrice,
 } from './order-strategy.js';
 
@@ -12,7 +13,6 @@ export { VOL_PREFIX, alignEntryQuantity };
 export const VALID_VOL_INTERVALS = ['1m', '5m', '15m'];
 export const VALID_VOL_CONTEXT_INTERVALS = ['OFF', '1m', '5m', '15m', '1h'];
 export const DEFAULT_VOL_BASELINE_BARS = 20;
-export const DEFAULT_VOL_CONTEXT_BARS = 20;
 export const DEFAULT_VOL_FLASH_PCT = 1;
 export const MAX_VOL_BASELINE_BARS = 500;
 export const MAX_VOL_COUNT = 1000;
@@ -52,29 +52,23 @@ export function mirrorVolMoveMode(moveMode) {
     return 'ANY';
 }
 
+function pickExplicitNumber(rawObj, key, minValue, fallback) {
+    if (!rawObj || typeof rawObj !== 'object') return fallback;
+    const rawVal = rawObj[key];
+    if (rawVal === undefined || rawVal === null || rawVal === '') return fallback;
+    const num = Number(rawVal);
+    return Number.isFinite(num) && num >= minValue ? num : fallback;
+}
+
 export function buildMirroredOppositeConfig(raw = {}, prevOpposite = null) {
     const cfg = normalizeVolConfig(raw);
     const hasPrevOpp = prevOpposite && typeof prevOpposite === 'object';
     const prevOppCfg = hasPrevOpp ? normalizeVolConfig(prevOpposite) : null;
-    const preservedQty = prevOppCfg && prevOppCfg.quantity > 0
-        ? prevOppCfg.quantity
-        : cfg.quantity;
-    const hasExplicitOppMaxCount = hasPrevOpp
-        && prevOpposite.maxCount !== undefined
-        && prevOpposite.maxCount !== null
-        && prevOpposite.maxCount !== ''
-        && Number.isFinite(Number(prevOpposite.maxCount))
-        && Number(prevOpposite.maxCount) >= 1;
-    const preservedMaxCount = hasExplicitOppMaxCount
+    const preservedQty = prevOppCfg && prevOppCfg.quantity > 0 ? prevOppCfg.quantity : cfg.quantity;
+    const preservedMaxCount = pickExplicitNumber(prevOpposite, 'maxCount', 1, null) !== null
         ? prevOppCfg.maxCount
         : cfg.maxCount;
-    const hasExplicitOppStepPct = hasPrevOpp
-        && prevOpposite.stepPct !== undefined
-        && prevOpposite.stepPct !== null
-        && prevOpposite.stepPct !== ''
-        && Number.isFinite(Number(prevOpposite.stepPct))
-        && Number(prevOpposite.stepPct) >= 0;
-    const preservedStepPct = hasExplicitOppStepPct
+    const preservedStepPct = pickExplicitNumber(prevOpposite, 'stepPct', 0, null) !== null
         ? prevOppCfg.stepPct
         : cfg.stepPct;
     return {
@@ -115,20 +109,12 @@ export function normalizeVolConfig(raw = {}) {
     const rawMoveMode = String(raw.moveMode || '').toUpperCase();
     const moveMode = rawMoveMode === 'ANY' || rawMoveMode === 'RISE' ? rawMoveMode : 'DROP';
     const moveUnit = String(raw.moveUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
-    const rawThreshold = typeof raw.moveThreshold === 'string' ? raw.moveThreshold.trim() : raw.moveThreshold;
-    const parsedThreshold = (rawThreshold === '' || rawThreshold === null || rawThreshold === undefined)
-        ? 0.1
-        : Number(rawThreshold);
-    const moveThreshold = Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 0.1;
+    const moveThreshold = parseNonNegativeNumber(raw.moveThreshold, 0.1);
     const lossOnly = Boolean(raw.lossOnly);
     const parsedMinGap = Number(raw.minGapVal);
     const minGapVal = Number.isFinite(parsedMinGap) ? Math.max(0, parsedMinGap) : 0;
     const minGapUnit = String(raw.minGapUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
-    const rawFlash = typeof raw.flashVal === 'string' ? raw.flashVal.trim() : raw.flashVal;
-    const parsedFlash = (rawFlash === '' || rawFlash === null || rawFlash === undefined)
-        ? DEFAULT_VOL_FLASH_PCT
-        : Number(rawFlash);
-    const flashVal = Number.isFinite(parsedFlash) ? Math.max(0, parsedFlash) : DEFAULT_VOL_FLASH_PCT;
+    const flashVal = parseNonNegativeNumber(raw.flashVal, DEFAULT_VOL_FLASH_PCT);
     const flashUnit = String(raw.flashUnit || '').toUpperCase() === 'USD' ? 'USD' : 'PCT';
     const closeOnly = raw.closeOnly === undefined || raw.closeOnly === null ? true : Boolean(raw.closeOnly);
     return {
@@ -172,40 +158,39 @@ function readBarFields(bar) {
     };
 }
 
-export function computeBaselineAvgVolume(klines = [], excludeOpenTime = null, windowSize = DEFAULT_VOL_BASELINE_BARS) {
-    if (!Array.isArray(klines) || !klines.length) {
-        return { avgVolume: 0, sampleCount: 0 };
-    }
+function collectTailBarSamples(klines, excludeOpenTime, windowSize, mapBar) {
+    if (!Array.isArray(klines) || !klines.length) return [];
     const exclude = Number(excludeOpenTime);
     const samples = [];
     for (const bar of klines) {
-        const { openTime, volume } = readBarFields(bar);
-        if (!Number.isFinite(openTime) || !Number.isFinite(volume) || volume < 0) continue;
-        if (Number.isFinite(exclude) && openTime === exclude) continue;
-        samples.push(volume);
+        const fields = readBarFields(bar);
+        if (!Number.isFinite(fields.openTime)) continue;
+        if (Number.isFinite(exclude) && fields.openTime === exclude) continue;
+        const mapped = mapBar(fields);
+        if (mapped !== null) samples.push(mapped);
     }
-    const tail = samples.slice(-Math.max(1, Math.round(Number(windowSize) || DEFAULT_VOL_BASELINE_BARS)));
+    return samples.slice(-Math.max(1, Math.round(Number(windowSize) || DEFAULT_VOL_BASELINE_BARS)));
+}
+
+export function computeBaselineAvgVolume(klines = [], excludeOpenTime = null, windowSize = DEFAULT_VOL_BASELINE_BARS) {
+    const tail = collectTailBarSamples(
+        klines,
+        excludeOpenTime,
+        windowSize,
+        ({ volume }) => (Number.isFinite(volume) && volume >= 0 ? volume : null),
+    );
     if (!tail.length) return { avgVolume: 0, sampleCount: 0 };
     const total = tail.reduce((acc, v) => acc + v, 0);
-    return {
-        avgVolume: total / tail.length,
-        sampleCount: tail.length,
-    };
+    return { avgVolume: total / tail.length, sampleCount: tail.length };
 }
 
 export function computeContextExtremum(klines = [], excludeOpenTime = null, windowSize = DEFAULT_VOL_BASELINE_BARS) {
-    if (!Array.isArray(klines) || !klines.length) {
-        return { high: null, low: null, sampleCount: 0 };
-    }
-    const exclude = Number(excludeOpenTime);
-    const samples = [];
-    for (const bar of klines) {
-        const { openTime, high, low } = readBarFields(bar);
-        if (!Number.isFinite(openTime) || !(high > 0) || !(low > 0)) continue;
-        if (Number.isFinite(exclude) && openTime === exclude) continue;
-        samples.push({ high, low });
-    }
-    const tail = samples.slice(-Math.max(1, Math.round(Number(windowSize) || DEFAULT_VOL_BASELINE_BARS)));
+    const tail = collectTailBarSamples(
+        klines,
+        excludeOpenTime,
+        windowSize,
+        ({ high, low }) => ((high > 0 && low > 0) ? { high, low } : null),
+    );
     if (!tail.length) return { high: null, low: null, sampleCount: 0 };
     let high = -Infinity;
     let low = Infinity;
@@ -329,24 +314,32 @@ function checkEntryGuards({
     return { ok: true, refPrice };
 }
 
+const MOVE_MODE_STRATEGIES = Object.freeze({
+    DROP: Object.freeze({
+        directionInvalid: (diff, threshold) => diff > 0 || (threshold > 0 && diff >= 0),
+        wrongDirReason: '하락 캔들 아님',
+        shortfallLabel: '하락폭 부족',
+    }),
+    RISE: Object.freeze({
+        directionInvalid: (diff, threshold) => diff < 0 || (threshold > 0 && diff <= 0),
+        wrongDirReason: '상승 캔들 아님',
+        shortfallLabel: '상승폭 부족',
+    }),
+    ANY: Object.freeze({
+        directionInvalid: null,
+        wrongDirReason: '',
+        shortfallLabel: '변동폭 부족',
+    }),
+});
+
 function checkCandleMove({ moveMode, unit, threshold, metrics }) {
     const magnitude = unit === 'USD' ? metrics.absUsd : metrics.absPct;
-    if (moveMode === 'DROP') {
-        if (metrics.diff > 0 || (threshold > 0 && metrics.diff >= 0)) {
-            return { ok: false, reason: '하락 캔들 아님', magnitude };
-        }
-        if (magnitude < threshold) {
-            return { ok: false, reason: `하락폭 부족 (${magnitude.toFixed(2)} < ${threshold})`, magnitude };
-        }
-    } else if (moveMode === 'RISE') {
-        if (metrics.diff < 0 || (threshold > 0 && metrics.diff <= 0)) {
-            return { ok: false, reason: '상승 캔들 아님', magnitude };
-        }
-        if (magnitude < threshold) {
-            return { ok: false, reason: `상승폭 부족 (${magnitude.toFixed(2)} < ${threshold})`, magnitude };
-        }
-    } else if (threshold > 0 && magnitude < threshold) {
-        return { ok: false, reason: `변동폭 부족 (${magnitude.toFixed(2)} < ${threshold})`, magnitude };
+    const rule = MOVE_MODE_STRATEGIES[moveMode] || MOVE_MODE_STRATEGIES.ANY;
+    if (rule.directionInvalid?.(metrics.diff, threshold)) {
+        return { ok: false, reason: rule.wrongDirReason, magnitude };
+    }
+    if (magnitude < threshold && (rule !== MOVE_MODE_STRATEGIES.ANY || threshold > 0)) {
+        return { ok: false, reason: `${rule.shortfallLabel} (${magnitude.toFixed(2)} < ${threshold})`, magnitude };
     }
     return { ok: true, magnitude };
 }
@@ -642,19 +635,13 @@ export function computeVolStepTotals({ baseQty, maxCount = 1, executedCount = 0,
 
 /** 거래량 분할 진입용 Post-Only(GTX) LIMIT 주문 파라미터를 생성·검증한다. */
 export function buildVolOrderParams({ symbol, positionSide = 'BOTH', direction, quantity, price, rules, clientOrderId = null }) {
-    return buildManagedLimitOrderParams({
-        intent: 'ENTRY',
+    return buildOrderByProfile('VOL_ENTRY', {
         symbol,
         positionSide,
         direction,
         quantity,
         price,
         rules,
-        timeInForce: 'GTX',
-        allowGtcFallback: false,
-        requireMinNotional: true,
-        reduceOnlyOnOneWay: false,
         clientOrderId: clientOrderId || volClientOrderId(),
-        clientOrderPrefix: VOL_PREFIX,
     });
 }

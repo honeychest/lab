@@ -104,8 +104,27 @@ export async function placeGtxCloseWithRetry({
     });
 }
 
+function clearTrackedModifyIds(getCurrent, trackedModifyIds) {
+    const latest = getCurrent();
+    if (latest && Array.isArray(latest.expectedAmendments)) {
+        latest.expectedAmendments = latest.expectedAmendments.filter((item) => !trackedModifyIds.has(item.modifyId));
+    }
+}
+
+function canChaseOrder(active, bestSameSide, now, settings) {
+    if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status || 'NEW')) return false;
+    return shouldModify({
+        state: 'CHASING',
+        orderId: active.orderId,
+        side: active.side,
+        known: { price: active.price },
+        modifyTimes: active.modifyTimes || [],
+        expectedAmendments: active.expectedAmendments || [],
+    }, bestSameSide, now, settings);
+}
+
 /** 활성 Maker Chase 주문 1건을 최신 호가로 수정(QUEUE 우선 + 명시 호가 폴백)한다. */
-export async function executeChaseModify({
+async function executeChaseModify({
     lockName,
     getCurrent,
     modifyIdGen,
@@ -115,47 +134,18 @@ export async function executeChaseModify({
     onGone,
 }) {
     const active = getCurrent();
-    if (!active || !['NEW', 'PARTIALLY_FILLED'].includes(active.status || 'NEW')) return;
-
     const now = Date.now();
-    const watchShape = {
-        state: 'CHASING',
-        orderId: active.orderId,
-        side: active.side,
-        known: { price: active.price },
-        modifyTimes: active.modifyTimes || [],
-        expectedAmendments: active.expectedAmendments || [],
-    };
-    if (!shouldModify(watchShape, bestSameSide, now, settings)) return;
+    if (!canChaseOrder(active, bestSameSide, now, settings)) return;
 
-    const modifyId = modifyIdGen.next(now);
-    const preCheck = chaseParamsOf({
-        type: 'LIMIT',
-        status: active.status || 'NEW',
-        symbol: active.symbol,
-        orderId: active.orderId,
-        side: active.side,
-        origQty: active.origQty,
-        executedQty: active.executedQty ?? '0',
-    }, modifyId);
-    if (!preCheck.ok) return;
-
-    const trackedModifyIds = new Set([modifyId]);
+    const trackedModifyIds = new Set();
     try {
         await exec.operationLock.run(lockName, async () => {
             const current = getCurrent();
-            if (!current || String(current.orderId) !== String(active.orderId)) return;
             const liveNow = Date.now();
-            const liveShape = {
-                state: 'CHASING',
-                orderId: current.orderId,
-                side: current.side,
-                known: { price: current.price },
-                modifyTimes: current.modifyTimes || [],
-                expectedAmendments: current.expectedAmendments || [],
-            };
-            if (!shouldModify(liveShape, bestSameSide, liveNow, settings)) return;
+            if (!current || String(current.orderId) !== String(active.orderId)) return;
+            if (!canChaseOrder(current, bestSameSide, liveNow, settings)) return;
 
+            const modifyId = modifyIdGen.next(liveNow);
             const built = chaseParamsOf({
                 type: 'LIMIT',
                 status: current.status || 'NEW',
@@ -167,6 +157,7 @@ export async function executeChaseModify({
             }, modifyId);
             if (!built.ok) return;
 
+            trackedModifyIds.add(modifyId);
             current.expectedAmendments.push({ orderId: current.orderId, modifyId, sentAt: liveNow });
             current.modifyTimes = current.modifyTimes.filter((t) => liveNow - t < 60_000).concat(liveNow);
 
@@ -205,18 +196,12 @@ export async function executeChaseModify({
                     }
                 }
             } finally {
-                const latest = getCurrent();
-                if (latest && Array.isArray(latest.expectedAmendments)) {
-                    latest.expectedAmendments = latest.expectedAmendments.filter((item) => !trackedModifyIds.has(item.modifyId));
-                }
+                clearTrackedModifyIds(getCurrent, trackedModifyIds);
             }
         });
     } catch (error) {
         if (!(error instanceof MutexBusyError)) {
-            const latest = getCurrent();
-            if (latest && Array.isArray(latest.expectedAmendments)) {
-                latest.expectedAmendments = latest.expectedAmendments.filter((item) => !trackedModifyIds.has(item.modifyId));
-            }
+            clearTrackedModifyIds(getCurrent, trackedModifyIds);
         }
     }
 }
@@ -242,7 +227,7 @@ export async function cancelOrdersSafe(symbol, orders, { selfCancelingOrderIds =
  * 직렬 큐 데드락 없이 executeChaseModify + 종결/유실 후속 처리를 수행한다.
  * onGone 콜백은 외부 큐 완료 이후 다음 순번으로 비동기 예약된다.
  */
-export function runTrackedChaseModify({
+function runTrackedChaseModify({
     lockName,
     enqueue,
     getCurrent,
@@ -272,8 +257,18 @@ export function runTrackedChaseModify({
     });
 }
 
-/** 웹소켓 ORDER_TRADE_UPDATE 필드를 활성 추적 주문 객체에 동기화하고 종결 여부를 반환한다. */
-export function syncActiveOrderEvent(activeOrder, order) {
+/** 주문 응답·이벤트·추적 레코드를 종결 정산 공통 페이로드로 정규화한다. */
+export function mapOrderToSettlement(orderOrActual, active = null) {
+    return {
+        orderId: orderOrActual?.orderId ?? orderOrActual?.i ?? active?.orderId,
+        status: orderOrActual?.status ?? orderOrActual?.X,
+        executedQty: orderOrActual?.executedQty ?? orderOrActual?.z ?? active?.executedQty ?? '0',
+        avgPrice: orderOrActual?.avgPrice ?? orderOrActual?.ap ?? null,
+        price: orderOrActual?.price ?? orderOrActual?.p ?? active?.price ?? null,
+        lastPrice: orderOrActual?.lastPrice ?? orderOrActual?.L ?? null,
+    };
+}
+function syncActiveOrderEvent(activeOrder, order) {
     if (!activeOrder || !order) return false;
     if (order.p) activeOrder.price = String(order.p);
     if (order.z !== undefined) activeOrder.executedQty = String(order.z);

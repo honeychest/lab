@@ -19,6 +19,7 @@ import {
     makeNumInput,
     makeSelectBox,
     makeUnitCombo,
+    runBusyAction,
     setRichText,
 } from '../dom.js';
 
@@ -116,6 +117,12 @@ export function buildBreakoutCard({
     let brkConfigUpdateSeq = 0;
     let brkCommitPromise = null;
     const errorKeyFor = (sym, dir) => breakoutJobKey(sym, dir) || sym || '';
+    const applyNoticeAndSync = (msg) => {
+        state.message = msg;
+        updateMessageBanner();
+        sync();
+        reclampPosition?.();
+    };
 
     const runCommit = async ({ isTargetEdit = false, restoreOnError = true } = {}) => {
         if (brkConfirming || !state.symbol) return false;
@@ -142,10 +149,7 @@ export function buildBreakoutCard({
         const revertInvalid = (input, prevVal, msg) => {
             input.value = String(prevVal);
             saveBrkDraft();
-            state.message = msg;
-            updateMessageBanner();
-            sync();
-            reclampPosition?.();
+            applyNoticeAndSync(msg);
             return false;
         };
 
@@ -185,10 +189,7 @@ export function buildBreakoutCard({
             if (targetNum === curPrice) {
                 brkTargetInput.value = String(cfg.targetPrice);
                 delete state.breakoutDrafts[draftKey];
-                state.message = `목표 돌파가(${targetNum})가 현재가와 같아 예약 감시를 유지할 수 없어 이전 값(${cfg.targetPrice})으로 복원했습니다`;
-                updateMessageBanner();
-                sync();
-                reclampPosition?.();
+                applyNoticeAndSync(`목표 돌파가(${targetNum})가 현재가와 같아 예약 감시를 유지할 수 없어 이전 값(${cfg.targetPrice})으로 복원했습니다`);
                 return false;
             }
             const prevMode = cfg.triggerMode === 'BELOW' ? 'BELOW' : 'ABOVE';
@@ -209,10 +210,7 @@ export function buildBreakoutCard({
                 if (!accepted) {
                     brkTargetInput.value = String(cfg.targetPrice);
                     delete state.breakoutDrafts[draftKey];
-                    state.message = `목표 돌파가 변경을 취소해 이전 값(${cfg.targetPrice})을 유지했습니다`;
-                    updateMessageBanner();
-                    sync();
-                    reclampPosition?.();
+                    applyNoticeAndSync(`목표 돌파가 변경을 취소해 이전 값(${cfg.targetPrice})을 유지했습니다`);
                     return false;
                 }
                 expectedTriggerMode = nextMode;
@@ -246,23 +244,17 @@ export function buildBreakoutCard({
                 targetSymbol: sym,
                 autoBreakoutStatus: res.status,
             };
-            state.message = res.status?.symbolLastStatus?.message || `${sym} ${selectedDir} 돌파 설정 반영 완료`;
             loadBrkForDirection(sym, selectedDir, state.autoSnapshot);
-            updateMessageBanner();
-            sync();
-            reclampPosition?.();
+            applyNoticeAndSync(res.status?.symbolLastStatus?.message || `${sym} ${selectedDir} 돌파 설정 반영 완료`);
             return true;
         }
         const errMsg = res?.message || '돌파 설정 변경 실패';
         state.breakoutLastErrorBySymbol[errorKeyFor(sym, selectedDir)] = errMsg;
-        state.message = errMsg;
         if (restoreOnError) {
             delete state.breakoutDrafts[draftKey];
             loadBrkForDirection(sym, selectedDir, state.autoSnapshot);
         }
-        updateMessageBanner();
-        sync();
-        reclampPosition?.();
+        applyNoticeAndSync(errMsg);
         return false;
     };
 
@@ -323,21 +315,17 @@ export function buildBreakoutCard({
             if (curPrice > 0 && targetNum > 0 && targetNum === curPrice) {
                 const eqMsg = '목표 돌파가가 현재가와 같아 예약 감시를 시작할 수 없습니다';
                 state.breakoutLastErrorBySymbol[errKey] = eqMsg;
-                state.message = eqMsg;
-                updateMessageBanner();
-                sync();
-                reclampPosition?.();
+                applyNoticeAndSync(eqMsg);
                 return;
             }
         }
-        state.busy = true;
-        renderData();
-        try {
-            if (activeBrk) {
-                const res = await send({ kind: 'BREAKOUT_STOP', symbol: sym, direction: selectedDir });
-                delete state.breakoutLastErrorBySymbol[errKey];
-                state.message = res?.status?.symbolLastStatus?.message || res?.message || `${sym} ${selectedDir} 돌파 감시 정지`;
-            } else {
+        await runBusyAction({
+            state,
+            onStart: renderData,
+            task: () => {
+                if (activeBrk) {
+                    return send({ kind: 'BREAKOUT_STOP', symbol: sym, direction: selectedDir });
+                }
                 const targetNum = Number(brkTargetInput.value);
                 const curPrice = Number(state.autoSnapshot?.marketMeta?.[sym]?.lastPrice || 0);
                 const expectedTriggerMode = (curPrice > 0 && targetNum > 0 && targetNum !== curPrice)
@@ -349,8 +337,7 @@ export function buildBreakoutCard({
                 const tpGapVal = brkTpGapInput.value.trim() === ''
                     ? 0
                     : Math.max(0, Number(brkTpGapInput.value) || 0);
-                const tpUnitVal = brkTpUnitSelect.value === 'PCT' ? 'PCT' : 'USD';
-                const res = await send({
+                return send({
                     kind: 'BREAKOUT_START',
                     config: {
                         symbol: sym,
@@ -359,14 +346,21 @@ export function buildBreakoutCard({
                         quantity: Number(brkQtyInput.value),
                         cancelGapUsd: cancelVal,
                         tpGap: tpGapVal,
-                        tpUnit: tpUnitVal,
+                        tpUnit: brkTpUnitSelect.value === 'PCT' ? 'PCT' : 'USD',
                         expectedTriggerMode,
                     },
                 });
-                if (res?.kind === 'NEED_KEY') {
-                    state.needKey = true;
-                    state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
-                } else if (res?.kind === 'BREAKOUT_STARTED') {
+            },
+            onNeedKey: () => {
+                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+            },
+            onResult: (res) => {
+                if (activeBrk) {
+                    delete state.breakoutLastErrorBySymbol[errKey];
+                    state.message = res?.status?.symbolLastStatus?.message || res?.message || `${sym} ${selectedDir} 돌파 감시 정지`;
+                    return;
+                }
+                if (res?.kind === 'BREAKOUT_STARTED') {
                     delete state.breakoutDrafts[breakoutJobKey(sym, selectedDir)];
                     delete state.breakoutLastErrorBySymbol[errKey];
                     state.message = res?.status?.symbolLastStatus?.message || `${sym} ${selectedDir} 가격 돌파 감시 시작`;
@@ -375,11 +369,9 @@ export function buildBreakoutCard({
                     state.breakoutLastErrorBySymbol[errKey] = failMsg;
                     state.message = failMsg;
                 }
-            }
-        } finally {
-            state.busy = false;
-        }
-        await refreshAutoSnapshot({ silent: true, keepMessage: true });
+            },
+            after: () => refreshAutoSnapshot({ silent: true, keepMessage: true }),
+        });
     });
 
     brkCard.append(brkHead, brkGrid, brkStatusText, brkOtherJobs, brkLastLine, brkBtn);

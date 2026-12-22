@@ -7,9 +7,10 @@ import { OPEN_ORDER_STATUSES, buildPrefixedOrderId, hasOrderPrefix } from './cha
 import {
     SL_PREFIX,
     TP_PREFIX,
-    buildManagedLimitOrderParams,
-    computeUnitDelta,
+    buildOrderByProfile,
+    computeTargetPrice,
     orderMatchesPositionSide,
+    parsePositionDirection,
     remainingOrderQty,
     remainingOrderQtyStrict,
 } from './order-strategy.js';
@@ -196,71 +197,68 @@ export function buildTakeProfitPlan({
         return { ok: false, reason: tradableReasons.join(' / ') };
     }
 
-    let entry;
+    const priced = computeTargetPrice({
+        direction: position.direction,
+        basePrice: position.entryPrice,
+        delta,
+        unit,
+        rules,
+        allowZeroDelta: true,
+        invalidValuesReason: '진입가·수량·목표 값을 숫자로 읽을 수 없습니다',
+        nonPositiveReason: '목표 값은 0 이상이어야 합니다',
+        belowZeroReason: '계산된 익절 목표가가 0 이하입니다',
+        quantizedZeroReason: '양자화된 익절 목표가가 0 이하입니다',
+    });
+    if (!priced.ok) {
+        // 기존 entry <= 0n 오류 메시지를 유지하기 위해 entry 먼저 검증
+        try {
+            if (D.fromString(String(position.entryPrice ?? '').trim()) <= 0n) {
+                return { ok: false, reason: '진입가가 0 이하입니다' };
+            }
+        } catch {
+            return { ok: false, reason: '진입가·수량·목표 값을 숫자로 읽을 수 없습니다' };
+        }
+        return priced;
+    }
+
     let size;
-    let deltaScaled;
     try {
-        entry = D.fromString(position.entryPrice);
         size = D.fromString(targetQty ?? position.sizeAbs);
-        deltaScaled = D.fromString(String(delta ?? '').trim());
     } catch {
         return { ok: false, reason: '진입가·수량·목표 값을 숫자로 읽을 수 없습니다' };
     }
-
-    if (entry <= 0n) return { ok: false, reason: '진입가가 0 이하입니다' };
     if (size <= 0n) return { ok: false, reason: '보유 수량이 0입니다' };
-    if (deltaScaled < 0n) return { ok: false, reason: '목표 값은 0 이상이어야 합니다' };
 
-    const tickSize = D.fromString(rules.tickSize);
     const stepSize = D.fromString(rules.stepSize);
-    const priceDecimals = D.decimalsOf(rules.tickSize);
     const qtyDecimals = D.decimalsOf(rules.stepSize);
-
-    const priceDelta = computeUnitDelta({ baseScaled: entry, deltaScaled, unit });
-    const rawTarget = position.direction === 'LONG' ? entry + priceDelta : entry - priceDelta;
-    if (rawTarget <= 0n) {
-        return { ok: false, reason: '계산된 익절 목표가가 0 이하입니다' };
-    }
-
-    const targetPrice = position.direction === 'LONG'
-        ? D.ceilToStep(rawTarget, tickSize)
-        : D.floorToStep(rawTarget, tickSize);
-    if (targetPrice <= 0n) {
-        return { ok: false, reason: '양자화된 익절 목표가가 0 이하입니다' };
-    }
-
     const quantity = D.floorToStep(size, stepSize);
     if (quantity <= 0n) {
         return { ok: false, reason: '주문 가능한 최소 수량 미만입니다' };
     }
 
-    const priceStr = D.format(targetPrice, priceDecimals);
     const quantityStr = D.format(quantity, qtyDecimals);
-    const built = buildManagedLimitOrderParams({
-        intent: 'CLOSE',
+    return buildOrderByProfile('TP_CLOSE', {
         symbol: position.symbol,
         positionSide: position.positionSide,
         direction: position.direction,
         quantity: quantityStr,
-        price: priceStr,
+        price: priced.price,
         rules,
         markPrice,
         timeInForce: timeInForce || 'GTC',
-        allowGtcFallback: timeInForce === 'GTX',
-        requireMinNotional: false,
-        reduceOnlyOnOneWay: true,
         clientOrderId: clientOrderId || tpClientOrderId(),
-        clientOrderPrefix: TP_PREFIX,
     });
-    if (!built.ok) return built;
+}
 
-    return {
-        ok: true,
-        price: priceStr,
-        quantity: quantityStr,
-        orderSide: built.orderSide,
-        params: built.params,
-    };
+function matchesExpectedTpOrder(existing, { targetPrice, expectedQtyScaled, remainingFn, expectedTimeInForce = null }) {
+    try {
+        const existingPrice = D.fromString(existing.price);
+        const expectedPrice = D.fromString(targetPrice);
+        const tifMatches = !expectedTimeInForce || existing.timeInForce === expectedTimeInForce;
+        return existingPrice === expectedPrice && remainingFn(existing) === expectedQtyScaled && tifMatches;
+    } catch {
+        return false;
+    }
 }
 
 export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, targetPrice, targetQty }) {
@@ -273,14 +271,10 @@ export function diffManagedTakeProfitOrders({ openOrders, symbol, positionSide, 
     ));
 
     if (matching.length === 1) {
-        const existing = matching[0];
         try {
-            const existingPrice = D.fromString(existing.price);
-            const expectedPrice = D.fromString(targetPrice);
-            const remaining = remainingOrderQtyStrict(existing);
-            const expectedQty = D.fromString(targetQty);
-            if (existingPrice === expectedPrice && remaining === expectedQty) {
-                return { action: 'KEEP', order: existing, cancelOrders: [] };
+            const expectedQtyScaled = D.fromString(targetQty);
+            if (matchesExpectedTpOrder(matching[0], { targetPrice, expectedQtyScaled, remainingFn: remainingOrderQtyStrict })) {
+                return { action: 'KEEP', order: matching[0], cancelOrders: [] };
             }
         } catch {
             // 숫자 파싱 실패 시 안전하게 교체한다.
@@ -334,10 +328,6 @@ export function hasAutoTpQtyChanged(order, placedOrders = {}) {
     }
 }
 
-function isManagedStopLossOrder(order) {
-    return hasOrderPrefix(order, SL_PREFIX);
-}
-
 export function planTakeProfitAdjustment({
     openOrders,
     position,
@@ -349,7 +339,7 @@ export function planTakeProfitAdjustment({
 }) {
     const list = Array.isArray(openOrders) ? openOrders : [];
     const closeOrders = list.filter((order) => (
-        isPositionCloseOrder(order, position) && !isManagedStopLossOrder(order)
+        isPositionCloseOrder(order, position) && !hasOrderPrefix(order, SL_PREFIX)
     ));
 
     const unmodifiedManaged = [];
@@ -388,24 +378,22 @@ export function planTakeProfitAdjustment({
     }
 
     const targetQtyStr = D.format(quantizedTarget, qtyDecimals);
-    if (unmodifiedManaged.length === 1) {
-        const existing = unmodifiedManaged[0];
-        try {
-            const existingPrice = D.fromString(existing.price);
-            const expectedPrice = D.fromString(targetPrice);
-            const tifMatches = !expectedTimeInForce || existing.timeInForce === expectedTimeInForce;
-            if (existingPrice === expectedPrice && remainingOrderQty(existing) === quantizedTarget && tifMatches) {
-                return {
-                    action: 'KEEP',
-                    order: existing,
-                    cancelOrders: [],
-                    targetQty: targetQtyStr,
-                    protectedCount: protectedOrders.length,
-                };
-            }
-        } catch {
-            // 숫자 파싱 실패 시 안전하게 교체한다.
-        }
+    if (
+        unmodifiedManaged.length === 1
+        && matchesExpectedTpOrder(unmodifiedManaged[0], {
+            targetPrice,
+            expectedQtyScaled: quantizedTarget,
+            remainingFn: remainingOrderQty,
+            expectedTimeInForce,
+        })
+    ) {
+        return {
+            action: 'KEEP',
+            order: unmodifiedManaged[0],
+            cancelOrders: [],
+            targetQty: targetQtyStr,
+            protectedCount: protectedOrders.length,
+        };
     }
 
     return {
@@ -437,11 +425,7 @@ export function parseAccountUpdatePositions(positions) {
             parsed.push({ key, symbol, positionSide, closed: true, direction: null, sizeAbs: '0', entryPrice: '0' });
             continue;
         }
-        const direction = positionSide === 'LONG'
-            ? 'LONG'
-            : positionSide === 'SHORT'
-                ? 'SHORT'
-                : amount > 0n ? 'LONG' : 'SHORT';
+        const direction = parsePositionDirection(positionSide, amount);
         const abs = amount < 0n ? -amount : amount;
         parsed.push({
             key,
