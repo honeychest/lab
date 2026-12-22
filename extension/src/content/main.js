@@ -5,14 +5,15 @@ import { clampBarCount, symbolFromUrl } from './format.js';
 import { applyPosition, el, enableDrag, fill, note, setRichText } from './dom.js';
 import { createExpectedPnlController } from './expected-pnl.js';
 import {
-    extraStandbyKeys,
+    autoKeyCandidates,
     migrateGlobalAutoRules,
     normalizeLastAutoValues,
+    resolvePreferredAutoKey,
     setAutoSchema,
-    standbyEntryKeys,
 } from './auto-rules.js';
 import { buildAutoView } from './views/auto-view.js';
 import { buildAccumView } from './views/accum-view.js';
+import { buildGtxView } from './views/gtx-view.js';
 
 const HOST_ID = 'chs-scale-order-host';
 const PREFS_KEY = 'panelPrefs';
@@ -42,6 +43,10 @@ if (!document.getElementById(HOST_ID)) {
     breakoutSelectedDir: {},
     breakoutLastErrorBySymbol: {},
     breakoutLoadedSymbol: null,
+    gtxSnapshot: null,
+    gtxLoading: false,
+    gtxLoadedSymbol: null,
+    gtxDrafts: {},
     globalGuard: { maxPositionUsd: 0, exposureUsd: 0, exposureByKey: {} },
     transientErrorMessage: null,
 };
@@ -72,12 +77,17 @@ const expectedPnl = createExpectedPnlController();
 
 let autoPollTimer = null;
 let accumPollTimer = null;
+let gtxPollTimer = null;
 let panelPort = null;
 let panelPortReconnectTimer = null;
+let dirtyRefreshTimer = null;
+let dirtyRefreshPendingKind = null;
 let autoSnapshotSeq = 0;
 let accumSnapshotSeq = 0;
+let gtxSnapshotSeq = 0;
 let autoView = null;
 let accumView = null;
+let gtxView = null;
 
 function savePrefs() {
     chrome.storage.local.set({
@@ -87,7 +97,6 @@ function savePrefs() {
             position: state.position,
             autoRules: state.autoRules,
             lastAutoValues: state.lastAutoValues,
-            autoSelectedKey: state.autoSelectedKey,
             accumVolSyncBySymbol: state.accumVolSyncBySymbol,
         },
     });
@@ -97,7 +106,7 @@ async function loadPrefs() {
     const stored = await chrome.storage.local.get(PREFS_KEY);
     const prefs = stored[PREFS_KEY];
     if (!prefs) return;
-    if (['auto', 'accum'].includes(prefs.tab)) state.tab = prefs.tab;
+    if (['auto', 'accum', 'gtx'].includes(prefs.tab)) state.tab = prefs.tab;
     if (typeof prefs.collapsed === 'boolean') state.collapsed = prefs.collapsed;
     if (prefs.position) state.position = prefs.position;
     if (prefs.autoRules && typeof prefs.autoRules === 'object') state.autoRules = prefs.autoRules;
@@ -105,10 +114,17 @@ async function loadPrefs() {
         state.lastAutoValues = normalizeLastAutoValues(prefs.lastAutoValues);
     }
     migrateGlobalAutoRules(state, savePrefs);
-    if (typeof prefs.autoSelectedKey === 'string') state.autoSelectedKey = prefs.autoSelectedKey;
     if (prefs.accumVolSyncBySymbol && typeof prefs.accumVolSyncBySymbol === 'object') {
         state.accumVolSyncBySymbol = { ...prefs.accumVolSyncBySymbol };
     }
+}
+
+function syncSelectedAutoKey({ reloadInputs = true } = {}) {
+    const nextKey = resolvePreferredAutoKey(state);
+    if (!nextKey || nextKey === state.autoSelectedKey) return false;
+    state.autoSelectedKey = nextKey;
+    if (reloadInputs) autoView?.loadInputsForSelected?.();
+    return true;
 }
 
 function activeAutoView() {
@@ -117,6 +133,10 @@ function activeAutoView() {
 
 function activeAccumView() {
     return state.tab === 'accum' && !state.collapsed && Boolean(state.symbol);
+}
+
+function activeGtxView() {
+    return state.tab === 'gtx' && !state.collapsed && Boolean(state.symbol);
 }
 
 function banner() {
@@ -134,7 +154,13 @@ function messageArea() {
     return box;
 }
 
+let lastBannerSig = null;
+
 function updateMessageBanner() {
+    const msgText = state.symbol ? String(state.message || '') : '';
+    const sig = `${state.needKey ? '1' : '0'}|${Boolean(state.symbol) ? '1' : '0'}|${msgText}`;
+    if (sig === lastBannerSig) return;
+    lastBannerSig = sig;
     if (state.needKey) fill(boxes.banner, banner());
     else fill(boxes.banner);
     if (!state.symbol) return;
@@ -143,34 +169,50 @@ function updateMessageBanner() {
     applyPosition(root, state);
 }
 
-function header() {
-    const bar = el('div', 'header');
-    bar.append(el('span', 'symbol', state.symbol ?? '-'));
-    bar.append(el('span', 'meta', ''));
+let headerUi = null;
 
-    const toggle = el('button', 'toggle', state.collapsed ? '펼치기' : '접기');
-    toggle.addEventListener('click', () => {
-        state.collapsed = !state.collapsed;
-        savePrefs();
-        render();
-        if (!state.collapsed && state.symbol) {
-            if (state.tab === 'auto' && !state.autoSnapshot) refreshAutoSnapshot();
-            else if (state.tab === 'accum' && !state.accumSnapshot) refreshAccumSnapshot();
+function syncHeader() {
+    const showRefresh = !state.collapsed && Boolean(state.symbol);
+    const headerSig = `${state.collapsed ? '1' : '0'}|${showRefresh ? '1' : '0'}`;
+    if (!headerUi || headerUi.sig !== headerSig) {
+        const bar = el('div', 'header');
+        const symbolSpan = el('span', 'symbol', state.symbol ?? '-');
+        const metaSpan = el('span', 'meta', '');
+        const toggle = el('button', 'toggle', state.collapsed ? '펼치기' : '접기');
+        toggle.addEventListener('click', () => {
+            state.collapsed = !state.collapsed;
+            savePrefs();
+            render();
+            if (!state.collapsed && state.symbol) {
+                if (state.tab === 'auto' && !state.autoSnapshot) refreshAutoSnapshot();
+                else if (state.tab === 'accum' && !state.accumSnapshot) refreshAccumSnapshot();
+                else if (state.tab === 'gtx' && !state.gtxSnapshot) refreshGtxSnapshot();
+            }
+        });
+        bar.append(symbolSpan, metaSpan, toggle);
+        let refresh = null;
+        if (showRefresh) {
+            refresh = el('button', 'resume', '새로고침');
+            refresh.addEventListener('click', () => {
+                if (state.tab === 'accum') refreshAccumSnapshot();
+                else if (state.tab === 'gtx') refreshGtxSnapshot();
+                else refreshAutoSnapshot();
+            });
+            bar.append(refresh);
         }
-    });
-
-    if (!state.collapsed && state.symbol) {
-        const refreshSpec = state.tab === 'accum'
-            ? { loading: state.accumLoading, onClick: () => refreshAccumSnapshot() }
-            : { loading: state.autoLoading, onClick: () => refreshAutoSnapshot() };
-        const refresh = el('button', 'resume', refreshSpec.loading ? '읽는 중' : '새로고침');
-        refresh.disabled = refreshSpec.loading;
-        refresh.addEventListener('click', refreshSpec.onClick);
-        bar.append(refresh);
+        if (state.collapsed) enableDrag(bar, root, state, savePrefs);
+        headerUi = { sig: headerSig, bar, symbolSpan, refresh };
+        fill(boxes.header, bar);
     }
-
-    bar.append(toggle);
-    return bar;
+    headerUi.symbolSpan.textContent = state.symbol ?? '-';
+    if (headerUi.refresh) {
+        const loading = state.tab === 'accum'
+            ? state.accumLoading
+            : (state.tab === 'gtx' ? state.gtxLoading : state.autoLoading);
+        headerUi.refresh.textContent = loading ? '읽는 중' : '새로고침';
+        headerUi.refresh.disabled = Boolean(loading);
+    }
+    return headerUi.bar;
 }
 
 function tabBar() {
@@ -178,6 +220,7 @@ function tabBar() {
     for (const [tab, label] of [
         ['auto', '자동관리'],
         ['accum', '거래량주문'],
+        ['gtx', 'GTX주문'],
     ]) {
         const button = el('button', `tab ${state.tab === tab ? 'on' : ''}`, label);
         button.addEventListener('click', () => {
@@ -192,6 +235,8 @@ function tabBar() {
                 }
             } else if (tab === 'accum') {
                 refreshAccumSnapshot({ silent: Boolean(state.accumSnapshot) });
+            } else if (tab === 'gtx') {
+                refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
             }
         });
         bar.append(button);
@@ -218,10 +263,9 @@ async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {})
         state.autoLoading = true;
         renderData();
     }
-    const symbols = [...new Set([
-        state.symbol,
-        String(state.autoSelectedKey || '').split(':')[0],
-    ].filter((s) => typeof s === 'string' && /^[A-Z0-9]{4,20}$/.test(s)))];
+    const symbols = (typeof state.symbol === 'string' && /^[A-Z0-9]{4,20}$/.test(state.symbol))
+        ? [state.symbol]
+        : [];
     const response = await send({ kind: 'AUTO_SNAPSHOT', symbols, targetSymbol: state.symbol });
     if (!activeAutoView() || seq !== autoSnapshotSeq) return;
     state.autoLoading = false;
@@ -235,31 +279,7 @@ async function refreshAutoSnapshot({ silent = false, keepMessage = false } = {})
             state.message = '';
             state.transientErrorMessage = null;
         }
-        const livePositions = response.positions || [];
-        if (livePositions.length && !livePositions.some((p) => p.key === state.autoSelectedKey)) {
-            const selectedSym = String(state.autoSelectedKey || '').split(':')[0];
-            const candidateMap = new Map(livePositions.map((p) => [p.key, p]));
-            const validStandby = extraStandbyKeys(state, candidateMap);
-            const liveForSelected = livePositions.find((p) => p.symbol === selectedSym);
-            if (!liveForSelected && validStandby.includes(state.autoSelectedKey)) {
-                // 현재 탭 심볼 대기 선택을 유지한다.
-            } else {
-                const preferred = liveForSelected
-                    || livePositions.find((p) => p.symbol === state.symbol)
-                    || livePositions.find((p) => p.symbol === 'BTCUSDC')
-                    || livePositions[0];
-                state.autoSelectedKey = preferred.key;
-                savePrefs();
-                autoView?.loadInputsForSelected?.();
-            }
-        } else if (!livePositions.length) {
-            const standby = standbyEntryKeys(state);
-            if (!standby.includes(state.autoSelectedKey)) {
-                state.autoSelectedKey = standby[0];
-                savePrefs();
-                autoView?.loadInputsForSelected?.();
-            }
-        }
+        syncSelectedAutoKey({ reloadInputs: true });
     } else if (!keepMessage && response?.message && (!silent || !state.autoSnapshot)) {
         state.transientErrorMessage = response.message;
         state.message = response.message;
@@ -296,6 +316,28 @@ async function refreshAccumSnapshot({ silent = false } = {}) {
     renderData();
 }
 
+async function refreshGtxSnapshot({ silent = false, keepMessage = false } = {}) {
+    if (!activeGtxView()) return;
+    const seq = ++gtxSnapshotSeq;
+    if (!silent) {
+        state.gtxLoading = true;
+        renderData();
+    }
+    const response = await send({ kind: 'MANUAL_GTX_SNAPSHOT', symbol: state.symbol });
+    if (!activeGtxView() || seq !== gtxSnapshotSeq) return;
+    state.gtxLoading = false;
+    if (response?.kind === 'MANUAL_GTX_SNAPSHOT') {
+        state.gtxSnapshot = response;
+        if (!keepMessage && state.transientErrorMessage && state.message === state.transientErrorMessage) {
+            state.message = '';
+            state.transientErrorMessage = null;
+        }
+    } else if (response?.kind === 'NEED_KEY') {
+        state.needKey = true;
+    }
+    renderData();
+}
+
 function updateWatchPolling() {
     expectedPnl.ensureStarted();
 
@@ -325,21 +367,46 @@ function updateWatchPolling() {
         accumPollTimer = null;
     }
 
-    if (activeAutoView() || activeAccumView()) {
+    if (activeGtxView()) {
+        if (!gtxPollTimer) {
+            gtxPollTimer = setInterval(() => {
+                if (!activeGtxView() || state.gtxLoading || state.busy) return;
+                refreshGtxSnapshot({ silent: true, keepMessage: true });
+            }, 1500);
+        }
+    } else if (gtxPollTimer) {
+        clearInterval(gtxPollTimer);
+        gtxPollTimer = null;
+    }
+
+    if (activeAutoView() || activeAccumView() || activeGtxView()) {
         if (!panelPort) {
             try {
                 panelPort = chrome.runtime.connect({ name: 'chs-panel' });
                 panelPort.onMessage.addListener((msg) => {
-                    if (msg?.kind === 'AUTO_DIRTY') {
-                        expectedPnl.invalidate();
-                        if (activeAutoView()) refreshAutoSnapshot({ silent: true, keepMessage: true });
-                    } else if (msg?.kind === 'ACCUM_DIRTY' && activeAccumView()) {
-                        refreshAccumSnapshot({ silent: true });
-                    }
+                    const kind = msg?.kind;
+                    if (kind !== 'AUTO_DIRTY' && kind !== 'ACCUM_DIRTY' && kind !== 'GTX_DIRTY') return;
+                    if (kind === 'AUTO_DIRTY') expectedPnl.invalidate();
+                    dirtyRefreshPendingKind = kind;
+                    if (dirtyRefreshTimer) return;
+                    dirtyRefreshTimer = setTimeout(() => {
+                        dirtyRefreshTimer = null;
+                        const targetKind = dirtyRefreshPendingKind;
+                        dirtyRefreshPendingKind = null;
+                        const focused = shadow.activeElement;
+                        if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'SELECT')) return;
+                        if (targetKind === 'AUTO_DIRTY' && activeAutoView() && !state.autoLoading) {
+                            refreshAutoSnapshot({ silent: true, keepMessage: true });
+                        } else if (targetKind === 'ACCUM_DIRTY' && activeAccumView() && !state.accumLoading) {
+                            refreshAccumSnapshot({ silent: true });
+                        } else if (targetKind === 'GTX_DIRTY' && activeGtxView() && !state.gtxLoading) {
+                            refreshGtxSnapshot({ silent: true, keepMessage: true });
+                        }
+                    }, 250);
                 });
                 panelPort.onDisconnect.addListener(() => {
                     panelPort = null;
-                    if ((activeAutoView() || activeAccumView()) && !panelPortReconnectTimer) {
+                    if ((activeAutoView() || activeAccumView() || activeGtxView()) && !panelPortReconnectTimer) {
                         panelPortReconnectTimer = setTimeout(() => {
                             panelPortReconnectTimer = null;
                             updateWatchPolling();
@@ -369,10 +436,8 @@ function updateWatchPolling() {
 }
 
 function renderData() {
-    const bar = header();
-    fill(boxes.header, bar);
+    syncHeader();
     if (state.collapsed) {
-        enableDrag(bar, root, state, savePrefs);
         applyPosition(root, state);
         return;
     }
@@ -392,6 +457,18 @@ function renderData() {
             fill(boxes.table, accumView.root);
         }
         accumView.sync();
+    } else if (state.tab === 'gtx') {
+        if (!gtxView || !boxes.table.contains(gtxView.root)) {
+            gtxView = buildGtxView({
+                state,
+                renderData,
+                updateMessageBanner,
+                reclampPosition: () => applyPosition(root, state),
+                refreshGtxSnapshot,
+            });
+            fill(boxes.table, gtxView.root);
+        }
+        gtxView.sync();
     } else {
         if (!autoView || !boxes.table.contains(autoView.root)) {
             autoView = buildAutoView({
@@ -415,9 +492,7 @@ function renderData() {
 
 function render() {
     root.classList.toggle('collapsed', state.collapsed);
-    const bar = header();
-    fill(boxes.header, bar);
-    if (state.collapsed) enableDrag(bar, root, state, savePrefs);
+    syncHeader();
 
     const open = !state.collapsed && Boolean(state.symbol);
     boxes.banner.hidden = state.collapsed;
@@ -430,8 +505,10 @@ function render() {
         fill(boxes.tabs, tabBar());
         autoView = null;
         accumView = null;
+        gtxView = null;
         state.accumLoadedSymbol = null;
         state.breakoutLoadedSymbol = null;
+        state.gtxLoadedSymbol = null;
         renderData();
     } else if (!state.collapsed) {
         boxes.tabs.hidden = true;
@@ -452,14 +529,9 @@ async function onSymbolChanged() {
     state.message = '';
     state.accumLoadedSymbol = null;
     state.breakoutLoadedSymbol = null;
+    state.gtxLoadedSymbol = null;
     if (symbol) {
-        const livePos = (state.autoSnapshot?.positions || []).find((p) => p.symbol === symbol);
-        const nextAutoKey = livePos ? livePos.key : `${symbol}:ANY`;
-        if (nextAutoKey !== state.autoSelectedKey) {
-            state.autoSelectedKey = nextAutoKey;
-            savePrefs();
-            autoView?.loadInputsForSelected?.();
-        }
+        syncSelectedAutoKey({ reloadInputs: true });
     }
     render();
     if (symbol && !state.collapsed) {
@@ -468,6 +540,8 @@ async function onSymbolChanged() {
         } else if (state.tab === 'accum') {
             state.accumLoadedSymbol = null;
             refreshAccumSnapshot();
+        } else if (state.tab === 'gtx') {
+            refreshGtxSnapshot({ silent: Boolean(state.gtxSnapshot), keepMessage: true });
         }
     }
 }

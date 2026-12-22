@@ -7,28 +7,38 @@ import * as watchService from './watch.js';
 import {
     cancelOrdersSafe,
     createKeyedChaseHelper,
+    placeGtxCloseWithRetry,
     placeGtxWithOffsets,
     reconcileTrackedOrder,
-    syncActiveOrderEvent,
 } from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
-import { createUiNotifier, hydrateKeyedEntries, createActiveOrderRecord, matchTrackedOrderEvent } from './strategy-runtime.js';
+import {
+    claimBreakoutTpPriority,
+    createActiveOrderRecord,
+    createUiNotifier,
+    hydrateKeyedEntries,
+    releaseBreakoutTpPriority,
+} from './strategy-runtime.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
+    CHASE_RETRY_OFFSETS,
     createModifyIdGenerator,
     createSettledOrderTracker,
     isPostOnlyRejectError,
     isTerminalOrderStatus,
     normalizeSymbol,
+    positionKeyOf,
 } from '../core/chase.js';
-import { createSerialQueue } from '../core/watch.js';
+import { createKeyedCoalescer, createSerialQueue } from '../core/watch.js';
 import {
     alignEntryQuantity,
     breakoutClientOrderId,
     breakoutEntryPrice,
     breakoutJobKey,
+    breakoutTpClientOrderId,
     buildBreakoutOrderParams,
+    buildBreakoutTpOrderParams,
     canChaseBreakoutPrice,
     clampBreakoutEntryPrice,
     evaluateBreakoutTrigger,
@@ -40,8 +50,7 @@ import {
 const STORAGE_KEY = 'autoBreakoutState';
 const UI_NOTIFY_THROTTLE_MS = 400;
 const BACKUP_RECONCILE_MS = 3_000;
-const POST_ONLY_RETRY_COOLDOWN_MS = 250;
-const BREAKOUT_RETRY_OFFSETS = Object.freeze([0, 1, 2, 4, 8]);
+const POST_ONLY_RETRY_COOLDOWN_MS = 100;
 const BREAKOUT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 300, maxPerMinute: 60 });
 
 const enqueue = createSerialQueue();
@@ -51,11 +60,82 @@ const selfCancelingOrderIds = new Set();
 const jobs = new Map();
 const latestPrices = new Map();
 const notifier = createUiNotifier({ throttleMs: UI_NOTIFY_THROTTLE_MS });
+const priceCoalescer = createKeyedCoalescer(enqueue, (sym) => {
+    const freshLast = watchService.getFreshPrice(sym, { maxAgeMs: 2_000 })?.LAST ?? latestPrices.get(sym);
+    return handlePrice(sym, { LAST: freshLast }, { fromStream: true });
+});
 
 let savedConfigs = {};
 let orderSeq = 0;
+let tpSeq = 0;
 let backupTimer = null;
 let backupRunning = false;
+let onSettledCallback = null;
+
+export function setOnSettled(cb) {
+    onSettledCallback = cb;
+}
+
+function notifyBreakoutSettled(posKey) {
+    try {
+        onSettledCallback?.(posKey);
+    } catch {}
+}
+
+async function placeBreakoutTpIfConfigured({ job, symbol, positionSide, fillQty, fillPrice }) {
+    const tpGap = Number(job?.config?.tpGap || 0);
+    if (!(tpGap > 0)) return { ok: false, skipped: true };
+    if (!(Number(fillQty) > 0) || !(Number(fillPrice) > 0)) {
+        return { ok: false, reason: '체결 수량 또는 가격을 읽을 수 없습니다' };
+    }
+    const rules = job?.rules || toSymbolRules(await api.symbolInfo(symbol));
+    const mark = await api.markPrice(symbol).catch(() => null);
+    const tpPlan = buildBreakoutTpOrderParams({
+        symbol,
+        positionSide,
+        direction: job.config.direction,
+        quantity: fillQty,
+        fillPrice,
+        tpGap,
+        tpUnit: job.config.tpUnit || 'USD',
+        rules,
+        markPrice: mark?.markPrice ?? null,
+        clientOrderId: breakoutTpClientOrderId(++tpSeq),
+    });
+    if (!tpPlan.ok) return { ok: false, reason: tpPlan.reason };
+    try {
+        const tpOrder = await api.placeOrder(tpPlan.params, { test: false });
+        return {
+            ok: true,
+            order: tpOrder,
+            price: tpPlan.price,
+            quantity: tpPlan.quantity,
+            side: tpPlan.orderSide,
+        };
+    } catch (error) {
+        if (tpPlan.params.timeInForce === 'GTX' && isPostOnlyRejectError(error)) {
+            const placed = await placeGtxCloseWithRetry({
+                position: {
+                    symbol,
+                    positionSide,
+                    direction: job.config.direction,
+                },
+                quantity: tpPlan.quantity,
+                rules,
+                clientOrderId: tpPlan.params.newClientOrderId,
+            });
+            if (!placed.ok) return { ok: false, reason: placed.reason };
+            return {
+                ok: true,
+                order: placed.order,
+                price: placed.price,
+                quantity: tpPlan.quantity,
+                side: placed.orderSide,
+            };
+        }
+        throw error;
+    }
+}
 
 function syncBackupTimer() {
     const needsBackup = jobs.size > 0;
@@ -114,9 +194,23 @@ const store = createPersistedStore(STORAGE_KEY, {
             wantsPrivate,
             marketStreams,
             publicStreams,
-            onPrice: (symbol, prices) => enqueue(() => handlePrice(symbol, prices)),
+            onPrice: (symbol, prices) => {
+                const cleanSymbol = normalizeSymbol(symbol);
+                const lastPrice = Number(prices?.LAST);
+                if (!cleanSymbol || !(lastPrice > 0)) return;
+                latestPrices.set(cleanSymbol, lastPrice);
+                for (const job of jobs.values()) {
+                    if (job.config.symbol === cleanSymbol) {
+                        priceCoalescer.schedule(cleanSymbol);
+                        break;
+                    }
+                }
+            },
             onBook: (symbol, book) => handleBook(symbol, book),
-            onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onOrder: (order) => enqueue(() => chaseHelper.handleOrderEvent(order, {
+                ignoreSelfCanceled: true,
+                onNonTerminal: () => notifyUi({ force: true }),
+            })),
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
                     return enqueue(() => pollAndReconcileBreakoutJobs({ forceAllSymbols: true }));
@@ -166,9 +260,10 @@ function finishJob(jobKey, message) {
     jobs.delete(jobKey);
     syncBackupTimer();
     setJobStatus(prevSym, message);
-    persistState();
+    const saved = persistState();
     watchService.syncStreams().catch(() => {});
     notifyUi({ force: true });
+    return saved;
 }
 
 const chaseHelper = createKeyedChaseHelper({
@@ -191,11 +286,14 @@ const chaseHelper = createKeyedChaseHelper({
     onChased: async (jobKey, { price }) => {
         const job = jobs.get(jobKey);
         if (!job) return;
+        if (Number(job.config?.tpGap) > 0) {
+            claimBreakoutTpPriority(positionKeyOf(job.config.symbol, job.positionSide || 'BOTH'), 12_000);
+        }
         setJobStatus(job.config.symbol, `${job.config.symbol} ${job.config.direction} 돌파 Chase 수정 → ${price}`, job);
         await persistState();
         notifyUi({ force: true });
     },
-    onTerminal: (jobKey, current, finalOrder) => settleTerminalBreakoutOrder(jobKey, {
+    onTerminal: (jobKey, current, finalOrder) => finalizeBreakoutTerminal(jobKey, {
         orderId: finalOrder?.orderId ?? current.orderId,
         status: finalOrder?.status,
         executedQty: finalOrder?.executedQty ?? current.executedQty,
@@ -221,21 +319,19 @@ const chaseHelper = createKeyedChaseHelper({
     onMissing: async (jobKey) => {
         const job = jobs.get(jobKey);
         if (job) {
-            finishJob(jobKey, `${job.config.symbol} ${job.config.direction} 돌파 주문이 거래소에서 종료되었습니다`);
+            releaseBreakoutTpPriority(positionKeyOf(job.config.symbol, job.positionSide || 'BOTH'));
+            await finishJob(jobKey, `${job.config.symbol} ${job.config.direction} 돌파 주문이 거래소에서 종료되었습니다`);
         }
     },
-    onAbortSettled: async ({ key: jobKey, active, orderId, finalOrder, reason }) => {
-        settledOrders.mark(orderId);
-        const sym = active?.symbol || String(jobKey).split(':')[0];
-        const dir = jobs.get(jobKey)?.config?.direction || (active?.side === 'SELL' ? 'SHORT' : 'LONG');
-        if (finalOrder?.status === 'FILLED') {
-            api.clearAccountCache();
-            const fillPrice = Number(finalOrder.avgPrice) > 0 ? finalOrder.avgPrice : (finalOrder.price || '-');
-            finishJob(jobKey, `${sym} ${dir} 돌파 체결 완료 (${finalOrder.executedQty || '-'} @ ${fillPrice})`);
-            return;
-        }
-        finishJob(jobKey, `${sym} ${dir} 이탈 자동 취소 (${reason})`);
-    },
+    onAbortSettled: async ({ key: jobKey, active, orderId, finalOrder, reason }) => finalizeBreakoutTerminal(jobKey, {
+        orderId,
+        status: finalOrder?.status || 'CANCELED',
+        executedQty: finalOrder?.executedQty ?? active?.executedQty ?? '0',
+        avgPrice: finalOrder?.avgPrice,
+        price: finalOrder?.price ?? active?.price,
+        fallbackActive: active,
+        abortReason: reason,
+    }),
 });
 
 function handleBook(symbol, book) {
@@ -244,29 +340,79 @@ function handleBook(symbol, book) {
     chaseHelper.dispatchBook(cleanSymbol, book);
 }
 
-async function settleTerminalBreakoutOrder(jobKey, { orderId, status, executedQty = '0', avgPrice = null, price = null }) {
+async function finalizeBreakoutTerminal(jobKey, {
+    orderId,
+    status,
+    executedQty = '0',
+    avgPrice = null,
+    price = null,
+    fallbackActive = null,
+    abortReason = null,
+}) {
     const cleanId = String(orderId ?? '');
     if (!cleanId || settledOrders.has(cleanId)) return;
     const job = jobs.get(jobKey);
-    if (!job?.activeOrder || String(job.activeOrder.orderId) !== cleanId) return;
+    if (!job) return;
+    const active = job.activeOrder || fallbackActive;
+    if (!fallbackActive && (!active || String(active.orderId) !== cleanId)) return;
     settledOrders.mark(cleanId);
 
     const symbol = job.config.symbol;
+    const dir = job.config.direction;
+    const posKey = positionKeyOf(symbol, job.positionSide || 'BOTH');
     const qtyNum = Number(executedQty || 0);
+    const hasFill = status === 'FILLED' || qtyNum > 0;
+    const effectiveQty = qtyNum > 0
+        ? String(executedQty)
+        : (status === 'FILLED' ? String(active?.origQty || job.alignedQty || '0') : '0');
     const fillPrice = Number(avgPrice) > 0
         ? String(avgPrice)
-        : (String(price || job.activeOrder.price || ''));
+        : String(price || active?.price || '');
 
-    if (status === 'FILLED' || qtyNum > 0) {
+    if (hasFill && Number(effectiveQty) > 0) {
+        let msg = `${symbol} ${dir} 돌파 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})`;
+        if (Number(job.config.tpGap) > 0) {
+            claimBreakoutTpPriority(posKey, 10_000);
+            try {
+                const tpRes = await placeBreakoutTpIfConfigured({
+                    job,
+                    symbol,
+                    positionSide: job.positionSide || 'BOTH',
+                    fillQty: effectiveQty,
+                    fillPrice,
+                });
+                if (tpRes.ok) {
+                    msg = `${symbol} ${dir} 돌파 체결 (${effectiveQty} @ ${fillPrice || '-'}) → 전용 익절 발주 ${tpRes.side} ${tpRes.quantity} @ ${tpRes.price}`;
+                } else if (!tpRes.skipped) {
+                    msg = `${symbol} ${dir} 돌파 체결 (${effectiveQty} @ ${fillPrice || '-'}) · 전용 익절 실패: ${tpRes.reason}`;
+                }
+            } catch (error) {
+                msg = `${symbol} ${dir} 돌파 체결 (${effectiveQty} @ ${fillPrice || '-'}) · 전용 익절 실패: ${error?.message || '오류'}`;
+            } finally {
+                releaseBreakoutTpPriority(posKey);
+            }
+        } else {
+            releaseBreakoutTpPriority(posKey);
+        }
         api.clearAccountCache();
-        finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 체결 완료 (${executedQty} @ ${fillPrice || '-'})`);
+        await finishJob(jobKey, msg);
+        notifyBreakoutSettled(posKey);
         return;
     }
 
-    finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 주문 종료(${status})`);
+    releaseBreakoutTpPriority(posKey);
+    if (abortReason) {
+        await finishJob(jobKey, `${symbol} ${dir} 이탈 자동 취소 (${abortReason})`);
+    } else {
+        await finishJob(jobKey, `${symbol} ${dir} 돌파 주문 종료(${status || 'ENDED'})`);
+    }
 }
 
-async function handlePrice(symbol, prices) {
+async function settleTerminalBreakoutOrder(jobKey, opts) {
+    return finalizeBreakoutTerminal(jobKey, opts);
+}
+
+async function handlePrice(symbol, prices, { fromStream = false } = {}) {
     const cleanSymbol = normalizeSymbol(symbol);
     const lastPrice = Number(prices?.LAST);
     if (!cleanSymbol || !(lastPrice > 0)) return;
@@ -291,21 +437,21 @@ async function handlePrice(symbol, prices) {
         if (job.retryAfter && Date.now() < job.retryAfter) continue;
         const evalResult = evaluateBreakoutTrigger({ config: job.config, lastPrice });
         if (evalResult.abortedByGap) {
-            finishJob(jobKey, `${cleanSymbol} ${job.config.direction} ${evalResult.reason}`);
+            await finishJob(jobKey, `${cleanSymbol} ${job.config.direction} ${evalResult.reason}`);
             continue;
         }
         if (evalResult.triggered) {
-            await placeBreakoutOrder(jobKey, lastPrice);
+            await placeBreakoutOrder(jobKey, lastPrice, { fromStream });
         }
     }
 }
 
-async function placeBreakoutOrder(jobKey, triggerPrice) {
+async function placeBreakoutOrder(jobKey, triggerPrice, { fromStream = false } = {}) {
     const job = jobs.get(jobKey);
     if (!job || job.activeOrder || job.placing) return;
     const symbol = job.config.symbol;
     if (!(await hasCredentials())) {
-        finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 진입 중단: API 키가 없습니다`);
+        await finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 진입 중단: API 키가 없습니다`);
         return;
     }
 
@@ -315,20 +461,32 @@ async function placeBreakoutOrder(jobKey, triggerPrice) {
             const latestJob = jobs.get(jobKey);
             if (!latestJob || latestJob.activeOrder) return;
 
-            const ticker = await api.tickerPrice(symbol).catch(() => null);
-            const livePrice = Number(ticker?.price) > 0 ? Number(ticker.price) : Number(triggerPrice);
+            let livePrice = Number(triggerPrice);
+            if (!fromStream || !(livePrice > 0)) {
+                const freshWs = Number(watchService.getFreshPrice(symbol, { maxAgeMs: 2_000 })?.LAST);
+                if (freshWs > 0) {
+                    livePrice = freshWs;
+                } else {
+                    const ticker = await api.tickerPrice(symbol).catch(() => null);
+                    if (Number(ticker?.price) > 0) livePrice = Number(ticker.price);
+                }
+            }
             if (livePrice > 0) latestPrices.set(symbol, livePrice);
 
             const recheck = evaluateBreakoutTrigger({ config: latestJob.config, lastPrice: livePrice });
             if (recheck.abortedByGap) {
-                finishJob(jobKey, `${symbol} ${latestJob.config.direction} ${recheck.reason}`);
+                await finishJob(jobKey, `${symbol} ${latestJob.config.direction} ${recheck.reason}`);
                 return;
             }
             if (!recheck.triggered) return;
 
+            const posKey = positionKeyOf(symbol, latestJob.positionSide || 'BOTH');
+            if (Number(latestJob.config.tpGap) > 0) {
+                claimBreakoutTpPriority(posKey, 12_000);
+            }
             const placed = await placeGtxWithOffsets({
                 symbol,
-                offsets: BREAKOUT_RETRY_OFFSETS,
+                offsets: CHASE_RETRY_OFFSETS,
                 buildAtOffset: (book, tickOffset) => {
                     const priced = breakoutEntryPrice({
                         direction: latestJob.config.direction,
@@ -372,7 +530,8 @@ async function placeBreakoutOrder(jobKey, triggerPrice) {
             });
 
             if (!placed.ok) {
-                finishJob(jobKey, `${symbol} ${latestJob.config.direction} 돌파 발주 실패: ${placed.reason}`);
+                releaseBreakoutTpPriority(posKey);
+                await finishJob(jobKey, `${symbol} ${latestJob.config.direction} 돌파 발주 실패: ${placed.reason}`);
                 return;
             }
 
@@ -420,6 +579,9 @@ async function placeBreakoutOrder(jobKey, triggerPrice) {
     } catch (error) {
         if (error instanceof MutexBusyError) return;
         const latestJob = jobs.get(jobKey);
+        if (latestJob) {
+            releaseBreakoutTpPriority(positionKeyOf(symbol, latestJob.positionSide || 'BOTH'));
+        }
         if (latestJob && isPostOnlyRejectError(error)) {
             const curTick = latestPrices.get(symbol) || triggerPrice;
             const gapCheck = shouldCancelBreakoutOrder({
@@ -429,7 +591,7 @@ async function placeBreakoutOrder(jobKey, triggerPrice) {
                 refPrice: curTick,
             });
             if (gapCheck.cancel) {
-                finishJob(jobKey, `${symbol} ${latestJob.config.direction} 이탈 자동 취소 (${gapCheck.reason})`);
+                await finishJob(jobKey, `${symbol} ${latestJob.config.direction} 이탈 자동 취소 (${gapCheck.reason})`);
                 return;
             }
             latestJob.retryAfter = Date.now() + POST_ONLY_RETRY_COOLDOWN_MS;
@@ -441,38 +603,11 @@ async function placeBreakoutOrder(jobKey, triggerPrice) {
             notifyUi({ force: true });
             return;
         }
-        finishJob(jobKey, `${symbol} ${latestJob?.config?.direction || job?.config?.direction || ''} 돌파 발주 오류: ${error?.message || '알 수 없는 오류'}`);
+        await finishJob(jobKey, `${symbol} ${latestJob?.config?.direction || job?.config?.direction || ''} 돌파 발주 오류: ${error?.message || '알 수 없는 오류'}`);
     } finally {
         const current = jobs.get(jobKey);
         if (current) current.placing = false;
     }
-}
-
-async function handleOrderEvent(order) {
-    const rawId = String(order?.i ?? '');
-    if (rawId && selfCancelingOrderIds.has(rawId) && isTerminalOrderStatus(order?.X)) {
-        selfCancelingOrderIds.delete(rawId);
-        return;
-    }
-    const symbol = normalizeSymbol(order?.s);
-    if (!symbol) return;
-    const matched = matchTrackedOrderEvent(
-        order,
-        [...jobs.entries()].filter(([, job]) => job.config.symbol === symbol).map(([k, job]) => [k, job.activeOrder]),
-    );
-    if (!matched) return;
-    const { key: jobKey, active, orderId: id } = matched;
-    if (syncActiveOrderEvent(active, order)) {
-        await settleTerminalBreakoutOrder(jobKey, {
-            orderId: id,
-            status: order.X,
-            executedQty: order.z ?? active.executedQty,
-            avgPrice: order.ap,
-            price: order.p ?? active.price,
-        });
-        return;
-    }
-    notifyUi({ force: true });
 }
 
 async function pollAndReconcileBreakoutJobs({ forceAllSymbols = false } = {}) {
@@ -487,6 +622,9 @@ async function pollAndReconcileBreakoutJobs({ forceAllSymbols = false } = {}) {
         if (forceAllSymbols || !marketLive) symbolsToPoll.add(symbol);
         if (job.activeOrder) {
             symbolsToPoll.add(symbol);
+            if (Number(job.config?.tpGap) > 0) {
+                claimBreakoutTpPriority(positionKeyOf(symbol, job.positionSide || 'BOTH'), 12_000);
+            }
             await reconcileTrackedOrder({
                 symbol,
                 entry: job.activeOrder,
@@ -498,7 +636,8 @@ async function pollAndReconcileBreakoutJobs({ forceAllSymbols = false } = {}) {
                     price: actual.price,
                 }),
                 onMissing: async () => {
-                    finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 주문이 거래소에서 종료되었습니다`);
+                    releaseBreakoutTpPriority(positionKeyOf(symbol, job.positionSide || 'BOTH'));
+                    await finishJob(jobKey, `${symbol} ${job.config.direction} 돌파 주문이 거래소에서 종료되었습니다`);
                 },
             });
         }
@@ -575,9 +714,10 @@ export async function start(rawConfig = {}) {
         };
         jobs.set(jobKey, job);
         const modeLabel = cfg.triggerMode === 'ABOVE' ? '이상(≥)' : '이하(≤)';
+        const tpGapNote = cfg.tpGap > 0 ? ` · 익절 +${cfg.tpGap}${cfg.tpUnit === 'PCT' ? '%' : '$'}` : '';
         setJobStatus(
             symbol,
-            `${symbol} ${cfg.direction} ${cfg.targetPrice} ${modeLabel} 돌파 감시 시작 (${qtyCheck.quantity} · 이탈 ${cfg.cancelGapUsd}$ 취소)`,
+            `${symbol} ${cfg.direction} ${cfg.targetPrice} ${modeLabel} 돌파 감시 시작 (${qtyCheck.quantity} · 이탈 ${cfg.cancelGapUsd}$ 취소${tpGapNote})`,
             job,
         );
         await persistState();
@@ -611,10 +751,16 @@ export async function updateConfig(rawConfig = {}) {
             const nextCfg = {
                 ...job.config,
                 cancelGapUsd: cfgInput.cancelGapUsd,
+                tpGap: cfgInput.tpGap,
+                tpUnit: cfgInput.tpUnit,
             };
             job.config = nextCfg;
             savedConfigs[jobKey] = nextCfg;
-            setJobStatus(symbol, `${symbol} ${nextCfg.direction} 추격 중 이탈 취소폭 변경 (${nextCfg.cancelGapUsd}$)`, job);
+            const posKey = positionKeyOf(symbol, job.positionSide || 'BOTH');
+            if (Number(nextCfg.tpGap) > 0) claimBreakoutTpPriority(posKey, 12_000);
+            else releaseBreakoutTpPriority(posKey);
+            const tpTag = nextCfg.tpGap > 0 ? ` · 익절 ${nextCfg.tpGap}${nextCfg.tpUnit === 'PCT' ? '%' : '$'}` : '';
+            setJobStatus(symbol, `${symbol} ${nextCfg.direction} 추격 중 설정 변경 (이탈 ${nextCfg.cancelGapUsd}$${tpTag})`, job);
             await persistState();
             notifyUi({ force: true });
             const curTick = latestPrices.get(symbol);
@@ -660,9 +806,10 @@ export async function updateConfig(rawConfig = {}) {
         savedConfigs[jobKey] = nextCfg;
 
         const modeLabel = nextCfg.triggerMode === 'ABOVE' ? '이상(≥)' : '이하(≤)';
+        const tpGapNote = nextCfg.tpGap > 0 ? ` · 익절 ${nextCfg.tpGap}${nextCfg.tpUnit === 'PCT' ? '%' : '$'}` : '';
         setJobStatus(
             symbol,
-            `${symbol} ${nextCfg.direction} 돌파 설정 변경 (${nextCfg.targetPrice} ${modeLabel} · ${qtyCheck.quantity} · 이탈 ${nextCfg.cancelGapUsd}$)`,
+            `${symbol} ${nextCfg.direction} 돌파 설정 변경 (${nextCfg.targetPrice} ${modeLabel} · ${qtyCheck.quantity} · 이탈 ${nextCfg.cancelGapUsd}$${tpGapNote})`,
             job,
         );
         await persistState();
@@ -693,7 +840,8 @@ export async function stop({ symbol, direction = null } = {}) {
             if (job?.activeOrder) {
                 await cancelOrdersSafe(cleanSymbol, [job.activeOrder], { selfCancelingOrderIds });
             }
-            finishJob(jobKey, `${cleanSymbol} ${job?.config?.direction || ''} 돌파 감시 정지됨`.trim());
+            releaseBreakoutTpPriority(positionKeyOf(cleanSymbol, job?.positionSide || 'BOTH'));
+            await finishJob(jobKey, `${cleanSymbol} ${job?.config?.direction || ''} 돌파 감시 정지됨`.trim());
         }
         return {
             kind: 'BREAKOUT_STOPPED',

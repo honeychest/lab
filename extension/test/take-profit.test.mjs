@@ -465,6 +465,9 @@ test('목표가 초과 판정 및 LAST 복귀 시 일반 지정가/Chase 분기�
     assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200.0', chaseOnReturn: true }).action, 'TRIGGER_CHASE');
     assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49799.9', chaseOnReturn: true }).action, 'WAIT');
     assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.0', chaseOnReturn: true }).action, 'TRIGGER_CHASE');
+    // 기본값(chaseOnReturn 생략)도 항상 Chase 로 동작한다
+    assert.equal(evaluateTakeProfitReturn({ direction: 'LONG', targetPrice: '50200', lastPrice: '50200.0' }).action, 'TRIGGER_CHASE');
+    assert.equal(evaluateTakeProfitReturn({ direction: 'SHORT', targetPrice: '49800', lastPrice: '49800.0' }).action, 'TRIGGER_CHASE');
 
     // 5. buildTakeProfitPlan timeInForce: GTX 전달 및 미지원 심볼 폴백
     const gtxPlan = buildTakeProfitPlan({
@@ -494,9 +497,45 @@ test('autoRuleSchema는 글로벌 키·공통 스키마·ALT 기본 오버라이
     assert.equal(schema.GLOBAL_BTC_RULE_KEY, GLOBAL_BTC_RULE_KEY);
     assert.equal(schema.GLOBAL_ALT_RULE_KEY, GLOBAL_ALT_RULE_KEY);
     assert.equal(schema.DEFAULT_AUTO_RULE.tpDelta, '200');
-    assert.equal(schema.DEFAULT_AUTO_RULE.tpExceededChase, false);
+    assert.equal(schema.DEFAULT_AUTO_RULE.tpExceededChase, true);
     assert.equal(schema.SHARED_AUTO_KEYS.includes('tpExceededChase'), true);
     assert.equal(schema.SHARED_AUTO_KEYS.includes('slEnabled'), true);
     assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpUnit, 'PCT');
     assert.equal(schema.ALT_DEFAULT_OVERRIDES.tpDelta, '1');
+});
+
+test('planTakeProfitAdjustment는 기대 timeInForce(GTX)와 기존 GTC 주문이 다르면 교체 대상으로 판정한다', () => {
+    const gtcExisting = [{
+        symbol: 'BTCUSDC',
+        orderId: '9001',
+        clientOrderId: 'chs-tp-old',
+        side: 'SELL',
+        positionSide: 'LONG',
+        type: 'LIMIT',
+        timeInForce: 'GTC',
+        price: '50200.0',
+        origQty: '0.010',
+        executedQty: '0',
+        status: 'NEW',
+    }];
+    const replaceAdj = planTakeProfitAdjustment({
+        openOrders: gtcExisting,
+        position: { symbol: 'BTCUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.010', entryPrice: '50000' },
+        targetPrice: '50200.0',
+        rules: BTC_RULES,
+        placedOrders: { 9001: { price: '50200.0', origQty: '0.010' } },
+        expectedTimeInForce: 'GTX',
+    });
+    assert.equal(replaceAdj.action, 'REPLACE');
+    assert.equal(replaceAdj.cancelOrders.length, 1);
+
+    const keepAdj = planTakeProfitAdjustment({
+        openOrders: [{ ...gtcExisting[0], timeInForce: 'GTX' }],
+        position: { symbol: 'BTCUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.010', entryPrice: '50000' },
+        targetPrice: '50200.0',
+        rules: BTC_RULES,
+        placedOrders: { 9001: { price: '50200.0', origQty: '0.010' } },
+        expectedTimeInForce: 'GTX',
+    });
+    assert.equal(keepAdj.action, 'KEEP');
 });

@@ -6,14 +6,13 @@ import {
     cancelOrdersSafe,
     createKeyedChaseHelper,
     placeGtxCloseWithRetry,
-    syncActiveOrderEvent,
 } from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
 import {
     createActiveOrderRecord,
     createPositionTracker,
     createUiNotifier,
-    matchTrackedOrderEvent,
+    hasBreakoutTpPriority,
     runLockedPositionCommand,
 } from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
@@ -29,7 +28,7 @@ import {
     positionKeyOf,
     splitPositionKey,
 } from '../core/chase.js';
-import { createSerialQueue, pickPosition } from '../core/watch.js';
+import { createKeyedCoalescer, createSerialQueue, pickPosition } from '../core/watch.js';
 import {
     buildTakeProfitPlan,
     evaluateTakeProfitExceeded,
@@ -45,8 +44,13 @@ import {
 const STORAGE_KEY = 'autoTpConfig';
 const CANCEL_GRACE_MS = 15_000;
 const AMEND_RECHECK_MS = 2_000;
+const BACKUP_RECONCILE_MS = 5_000;
+const FULL_RECONCILE_INTERVAL_MS = 10_000;
 let config = { rules: {}, placedOrders: {} };
 let tpSequence = 0;
+let backupTimer = null;
+let backupRunning = false;
+let lastReconcileAt = 0;
 
 const store = createPersistedStore(STORAGE_KEY, {
     onLoad: (saved) => {
@@ -64,22 +68,32 @@ const store = createPersistedStore(STORAGE_KEY, {
                 if (update?.LAST === undefined) return;
                 tracker.updatePrice(symbol, update);
                 for (const [key, wait] of exceededWaits.entries()) {
-                    if (wait.symbol === symbol && !pendingWaitEvalKeys.has(key)) {
-                        pendingWaitEvalKeys.add(key);
-                        enqueue(() => evaluateExceededWait(key))
-                            .finally(() => pendingWaitEvalKeys.delete(key));
+                    if (wait.symbol === symbol) {
+                        waitEvalCoalescer.schedule(key);
                     }
                 }
             },
             onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
             onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
             onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onKeepalive: () => {
+                if (wantsPrivate() && !backupRunning) {
+                    backupRunning = true;
+                    enqueue(() => runBackupWatchdog({ forceFull: true })).finally(() => {
+                        backupRunning = false;
+                    });
+                }
+            },
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
                     return enqueue(() => reconcileActiveRules());
                 }
             },
         });
+        syncBackupTimer();
+        if (wantsPrivate()) {
+            enqueue(() => reconcileActiveRules());
+        }
     },
     getSnapshot: () => config,
 });
@@ -90,12 +104,14 @@ const tracker = createPositionTracker();
 const { positions, latestPrices } = tracker;
 const exceededWaits = new Map();
 const activeChaseOrders = new Map();
-const pendingWaitEvalKeys = new Set();
+const waitEvalCoalescer = createKeyedCoalescer(enqueue, (key) => evaluateExceededWait(key));
 const lastSynced = new Map();
 const selfCancelingOrderIds = new Set();
 const settledChaseOrders = createSettledOrderTracker(200);
 const cancelGraceTimers = new Map();
 const cancelGraceUntil = new Map();
+const breakoutDeferTimers = new Map();
+const syncRetryTimers = new Map();
 
 export function invalidateKey(key) {
     lastSynced.delete(key);
@@ -190,7 +206,7 @@ const chaseHelper = createKeyedChaseHelper({
             key,
             symbol: current.symbol,
             positionSide: current.positionSide,
-            orderId: current.orderId,
+            orderId: finalOrder?.orderId ?? current.orderId,
             status: finalOrder.status,
             price: fillPrice,
         });
@@ -218,6 +234,62 @@ function scheduleCancelGraceRecheck(key, delayMs = CANCEL_GRACE_MS) {
         cancelGraceUntil.delete(key);
         enqueue(() => reconcileActiveRules([key]));
     }, delayMs));
+}
+
+function clearSyncRetry(key) {
+    const prev = syncRetryTimers.get(key);
+    if (prev !== undefined) {
+        clearTimeout(prev);
+        syncRetryTimers.delete(key);
+    }
+}
+
+function scheduleSyncRetry(key, delayMs = 400) {
+    if (!key) return;
+    clearSyncRetry(key);
+    syncRetryTimers.set(key, setTimeout(() => {
+        syncRetryTimers.delete(key);
+        lastSynced.delete(key);
+        if ((cancelGraceUntil.get(key) || 0) > Date.now()) return;
+        enqueue(() => reconcileActiveRules([key]));
+    }, delayMs));
+}
+
+function syncBackupTimer() {
+    const needed = wantsPrivate();
+    if (needed && !backupTimer) {
+        backupTimer = setInterval(() => {
+            if (backupRunning || !wantsPrivate()) return;
+            backupRunning = true;
+            enqueue(() => runBackupWatchdog()).finally(() => {
+                backupRunning = false;
+            });
+        }, BACKUP_RECONCILE_MS);
+    } else if (!needed && backupTimer) {
+        clearInterval(backupTimer);
+        backupTimer = null;
+    }
+}
+
+function scheduleBreakoutDeferRecheck(key, delayMs = 2_000) {
+    const prev = breakoutDeferTimers.get(key);
+    if (prev !== undefined) clearTimeout(prev);
+    breakoutDeferTimers.set(key, setTimeout(() => {
+        breakoutDeferTimers.delete(key);
+        enqueue(() => reconcileActiveRules([key]));
+    }, delayMs));
+}
+
+export function onBreakoutSettled(key) {
+    if (!key) return;
+    const prev = breakoutDeferTimers.get(key);
+    if (prev !== undefined) {
+        clearTimeout(prev);
+        breakoutDeferTimers.delete(key);
+    }
+    lastSynced.delete(key);
+    if ((cancelGraceUntil.get(key) || 0) > Date.now()) return;
+    enqueue(() => reconcileActiveRules([key]));
 }
 
 function prunePlacedOrders(symbol, positionSide, openOrders) {
@@ -259,14 +331,15 @@ async function prepareTpPlanAndAdjustment({
     position,
     tpDelta,
     tpUnit = 'USD',
-    timeInForce = 'GTC',
+    timeInForce = (rules) => (rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC'),
     forceReplaceModified = false,
     includeBook = false,
+    includeTicker = true,
 }) {
     const [info, mark, ticker, openOrders, book] = await Promise.all([
         api.symbolInfo(position.symbol),
         api.markPrice(position.symbol).catch(() => null),
-        api.tickerPrice(position.symbol).catch(() => null),
+        includeTicker ? api.tickerPrice(position.symbol).catch(() => null) : Promise.resolve(null),
         api.openOrders(position.symbol),
         includeBook ? api.bookTicker(position.symbol).catch(() => null) : Promise.resolve(null),
     ]);
@@ -293,6 +366,7 @@ async function prepareTpPlanAndAdjustment({
         rules,
         placedOrders: config.placedOrders,
         forceReplaceModified,
+        expectedTimeInForce: resolvedTif,
     });
 
     const finalPlan = (adj.action !== 'REPLACE' || adj.targetQty === plan.quantity)
@@ -319,15 +393,12 @@ async function syncTakeProfitWithPosition({
     position,
     tpDelta,
     tpUnit = 'USD',
-    tpExceededChase = null,
+    tpExceededChase = true,
     forceReplaceModified = false,
-    timeInForce = 'GTC',
+    timeInForce = (rules) => (rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC'),
     manualWait = false,
 }) {
-    const resolvedRule = resolveRuleForPosition(config.rules, position)?.rule;
-    const chaseOption = tpExceededChase === null
-        ? Boolean(resolvedRule?.tpExceededChase)
-        : Boolean(tpExceededChase);
+    const chaseOption = true;
 
     const prepared = await prepareTpPlanAndAdjustment({
         position,
@@ -464,7 +535,6 @@ async function syncTakeProfitWithPosition({
             tpUnit,
         });
         notifier.notify({ force: true });
-        const modeHint = chaseOption ? 'Chase 청산' : '지정가 복귀';
         return {
             kind: 'TP_EXCEEDED_WAIT',
             key,
@@ -472,7 +542,7 @@ async function syncTakeProfitWithPosition({
             quantity: finalPlan.quantity,
             side: finalPlan.orderSide,
             lastPrice: String(lastPrice),
-            message: `${position.symbol} 현재가(${lastPrice})가 목표가(${finalPlan.price})를 초과해 보류하고 LAST 감시 중입니다 (${modeHint})`,
+            message: `${position.symbol} 현재가(${lastPrice})가 목표가(${finalPlan.price})를 초과해 보류하고 LAST 감시 중입니다 (복귀 시 GTX Chase 청산)`,
         };
     }
 
@@ -576,7 +646,7 @@ async function evaluateExceededWait(key) {
         return;
     }
 
-    const chaseOnReturn = rule?.autoTp ? Boolean(rule.tpExceededChase) : Boolean(wait.chaseOnReturn);
+    const chaseOnReturn = true;
     wait.lastPrice = latest.LAST;
     const quick = evaluateTakeProfitReturn({
         direction: wait.direction,
@@ -603,20 +673,28 @@ async function evaluateExceededWait(key) {
             const activeRule = latestResolved?.rule;
             let tpDelta;
             let tpUnit;
-            let activeChase;
+            const activeChase = true;
             if (activeRule?.autoTp) {
                 tpDelta = activeRule.tpDelta;
                 tpUnit = activeRule.tpUnit || 'USD';
-                activeChase = Boolean(activeRule.tpExceededChase);
             } else if (currentWait.manualWait) {
                 tpDelta = currentWait.tpDelta;
                 tpUnit = currentWait.tpUnit || 'USD';
-                activeChase = Boolean(currentWait.chaseOnReturn);
             } else {
                 await clearExceededWait(key);
                 notifier.notify({ force: true });
                 return;
             }
+
+            const wsLastBefore = watchService.getFreshPrice(pos.symbol, { maxAgeMs: 2_000 })?.LAST;
+            const latestBefore = latestPrices.get(pos.symbol);
+            const hasFreshWsLast = Boolean(
+                wsLastBefore || (
+                    latestBefore?.LAST &&
+                    latestBefore.lastAt &&
+                    Date.now() - latestBefore.lastAt <= 2_000
+                ),
+            );
 
             const prepared = await prepareTpPlanAndAdjustment({
                 position: pos,
@@ -624,13 +702,20 @@ async function evaluateExceededWait(key) {
                 tpUnit,
                 timeInForce: (rules) => (rules.timeInForce?.includes('GTX') ? 'GTX' : 'GTC'),
                 forceReplaceModified: false,
-                includeBook: true,
+                includeBook: false,
+                includeTicker: !hasFreshWsLast,
             });
             if (!prepared.ok) return;
 
             const { rules, ticker, book, adj, plan: finalPlan } = prepared;
             let { configDirty } = prepared;
-            const confirmLast = ticker?.price || latest.LAST;
+            const wsLastAfter = watchService.getFreshPrice(pos.symbol, { maxAgeMs: 2_000 })?.LAST;
+            const latestAfter = latestPrices.get(pos.symbol);
+            const confirmLast = wsLastAfter || (
+                (latestAfter?.LAST && latestAfter.lastAt && Date.now() - latestAfter.lastAt <= 2_000)
+                    ? latestAfter.LAST
+                    : (ticker?.price || latest.LAST)
+            );
 
             if (adj.action === 'SKIP' || adj.action === 'KEEP') {
                 await clearExceededWait(key);
@@ -743,6 +828,7 @@ async function handleAccountPositions(rawPositions) {
         if (pos.closed) {
             positions.delete(pos.key);
             clearCancelGrace(pos.key);
+            clearSyncRetry(pos.key);
             lastSynced.delete(pos.key);
             if (exceededWaits.delete(pos.key)) streamsChanged = true;
             if (activeChaseOrders.delete(pos.key)) streamsChanged = true;
@@ -763,6 +849,12 @@ async function handleAccountPositions(rawPositions) {
             lastSynced.delete(pos.key);
             continue;
         }
+        if (hasBreakoutTpPriority(pos.key)) {
+            // 돌파 체결 직후 전용 익절(chs-btp)이 우선 등록되도록 자동 합산을 잠시 대기한다.
+            lastSynced.delete(pos.key);
+            scheduleBreakoutDeferRecheck(pos.key);
+            continue;
+        }
         const unit = rule.tpUnit || 'USD';
         const prev = lastSynced.get(pos.key);
         if (
@@ -778,10 +870,15 @@ async function handleAccountPositions(rawPositions) {
             const result = await exec.operationLock.run('tp-auto', () =>
                 syncTakeProfitWithPosition({ position: pos, tpDelta: rule.tpDelta, tpUnit: unit }),
             );
+            clearSyncRetry(pos.key);
             notifier.setStatus(result.message);
         } catch (error) {
-            if (!(error instanceof MutexBusyError)) {
+            lastSynced.delete(pos.key);
+            if (error instanceof MutexBusyError) {
+                scheduleSyncRetry(pos.key, 400);
+            } else {
                 notifier.setStatus(`자동 익절 실패(${pos.symbol}): ${error.message}`);
+                scheduleSyncRetry(pos.key, 2_000);
             }
         }
     }
@@ -790,14 +887,33 @@ async function handleAccountPositions(rawPositions) {
     }
 }
 
+async function runBackupWatchdog({ forceFull = false } = {}) {
+    await ensureReady();
+    if (!wantsPrivate() || !(await hasCredentials())) return;
+    const streams = watchService.streamStates();
+    const privateLive = streams?.private?.state === 'LIVE';
+    const now = Date.now();
+    const hasActiveTargets = positions.size > 0
+        || exceededWaits.size > 0
+        || activeChaseOrders.size > 0
+        || Object.values(config.rules || {}).some((r) => Boolean(r?.autoTp));
+    if (!hasActiveTargets) return;
+
+    if (forceFull || !privateLive || activeChaseOrders.size > 0 || exceededWaits.size > 0 || (now - lastReconcileAt >= FULL_RECONCILE_INTERVAL_MS)) {
+        await reconcileActiveRules();
+    }
+}
+
 async function reconcileActiveRules(onlyKeys = null) {
     await ensureReady();
     if (!(await hasCredentials())) return;
     const hasAnyEnabled = Object.values(config.rules || {}).some((rule) => Boolean(rule?.autoTp));
     if (!hasAnyEnabled && exceededWaits.size === 0) return;
+    lastReconcileAt = Date.now();
 
-    const rawPositions = await api.positionRiskFresh();
-    for (const raw of Array.isArray(rawPositions) ? rawPositions : []) {
+    const rawPositions = await api.positionRiskFresh().catch(() => null);
+    if (!Array.isArray(rawPositions)) return;
+    for (const raw of rawPositions) {
         const pos = pickPosition([raw], raw?.symbol, raw?.positionSide);
         if (!pos) continue;
         const key = positionKeyOf(raw.symbol, pos.positionSide);
@@ -810,7 +926,7 @@ async function reconcileActiveRules(onlyKeys = null) {
         let tpDelta;
         let tpUnit;
         let manualWait = false;
-        let tpExceededChase = null;
+        let tpExceededChase = true;
         if (activeRule?.autoTp) {
             if (onlyKeys && !onlyKeys.includes(key) && !onlyKeys.includes(resolved.ruleKey)) continue;
             tpDelta = activeRule.tpDelta;
@@ -819,12 +935,16 @@ async function reconcileActiveRules(onlyKeys = null) {
             if (onlyKeys && !onlyKeys.includes(key)) continue;
             tpDelta = wait.tpDelta;
             tpUnit = wait.tpUnit || 'USD';
-            tpExceededChase = Boolean(wait.chaseOnReturn);
             manualWait = true;
         } else {
             continue;
         }
         if ((cancelGraceUntil.get(key) || 0) > Date.now()) continue;
+        if (hasBreakoutTpPriority(key)) {
+            lastSynced.delete(key);
+            scheduleBreakoutDeferRecheck(key);
+            continue;
+        }
         try {
             const result = await exec.operationLock.run('tp-auto', () =>
                 syncTakeProfitWithPosition({
@@ -835,10 +955,15 @@ async function reconcileActiveRules(onlyKeys = null) {
                     manualWait,
                 }),
             );
+            clearSyncRetry(key);
             notifier.setStatus(result.message);
         } catch (error) {
-            if (!(error instanceof MutexBusyError)) {
+            lastSynced.delete(key);
+            if (error instanceof MutexBusyError) {
+                scheduleSyncRetry(key, 400);
+            } else {
                 notifier.setStatus(`자동 익절 실패(${raw.symbol}): ${error.message}`);
+                scheduleSyncRetry(key, 2_000);
             }
         }
     }
@@ -854,26 +979,16 @@ async function handleOrderEvent(order) {
     const isTp = isManagedTakeProfitOrder(order);
     const isSl = isManagedStopLossOrder(order);
 
-    const matched = matchTrackedOrderEvent(order, activeChaseOrders.entries());
-    if (matched) {
-        const { key: chaseKey, active } = matched;
-        if (order?.p && config.placedOrders?.[orderId]) {
-            config.placedOrders[orderId].price = String(order.p);
-        }
-        if (syncActiveOrderEvent(active, order)) {
-            await settleTerminalTpChase({
-                key: chaseKey,
-                symbol,
-                positionSide,
-                orderId,
-                status,
-                price: order?.p ?? active.price,
-            });
-            return;
-        }
-        if (order?.x === 'AMENDMENT' && !hasAutoTpQtyChanged(order, config.placedOrders)) {
-            return;
-        }
+    const ev = await chaseHelper.handleOrderEvent(order, {
+        onMatch: (_chaseKey, _active, evt, resolvedId) => {
+            if (evt?.p && config.placedOrders?.[resolvedId]) {
+                config.placedOrders[resolvedId].price = String(evt.p);
+            }
+        },
+    });
+    if (ev.terminal) return;
+    if (ev.matched && order?.x === 'AMENDMENT' && !hasAutoTpQtyChanged(order, config.placedOrders)) {
+        return;
     }
 
     if (status === 'FILLED') {
@@ -967,6 +1082,7 @@ export async function setConfig({ rules } = {}) {
     }
 
     await saveConfig();
+    syncBackupTimer();
     await watchService.syncStreams();
 
     if (recheckKeys.size) {
@@ -978,7 +1094,28 @@ export async function setConfig({ rules } = {}) {
 
 export function syncSnapshotPositions(enrichedPositions) {
     const streamsChanged = tracker.syncSnapshotPositions(enrichedPositions, {
+        onPresent: (pos) => {
+            const resolved = resolveRuleForPosition(config.rules, pos);
+            const rule = resolved?.rule;
+            if (!rule?.autoTp) return;
+            if ((cancelGraceUntil.get(pos.key) || 0) > Date.now()) return;
+            if (hasBreakoutTpPriority(pos.key)) return;
+            const unit = rule.tpUnit || 'USD';
+            const prev = lastSynced.get(pos.key);
+            if (
+                !prev
+                || prev.sizeAbs !== pos.sizeAbs
+                || prev.entryPrice !== pos.entryPrice
+                || prev.tpDelta !== String(rule.tpDelta)
+                || (prev.tpUnit || 'USD') !== unit
+            ) {
+                if (!syncRetryTimers.has(pos.key)) {
+                    scheduleSyncRetry(pos.key, 150);
+                }
+            }
+        },
         onRemoved: (key) => {
+            clearSyncRetry(key);
             const waitRemoved = exceededWaits.delete(key);
             const chaseRemoved = activeChaseOrders.delete(key);
             return waitRemoved || chaseRemoved;
@@ -1019,7 +1156,7 @@ export function status() {
     };
 }
 
-export async function placeTakeProfitNow({ key, tpDelta, tpUnit = 'USD', tpExceededChase = null }) {
+export async function placeTakeProfitNow({ key, tpDelta, tpUnit = 'USD', tpExceededChase = true }) {
     return runLockedPositionCommand({
         lockName: 'tp-place',
         key,

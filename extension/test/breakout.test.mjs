@@ -6,14 +6,20 @@ import {
     adverseBreakoutDistance,
     breakoutClientOrderId,
     breakoutJobKey,
+    breakoutTpClientOrderId,
+    buildBreakoutTpOrderParams,
     canChaseBreakoutPrice,
     clampBreakoutEntryPrice,
+    computeBreakoutTpPrice,
     evaluateBreakoutTrigger,
     isManagedBreakoutOrder,
+    isManagedBreakoutTpOrder,
     normalizeBreakoutConfig,
     resolveBreakoutTriggerSide,
     shouldCancelBreakoutOrder,
 } from '../src/core/breakout.js';
+import { toSymbolRules } from '../src/core/filters.js';
+import { isManagedTakeProfitOrder, planTakeProfitAdjustment } from '../src/core/take-profit.js';
 
 test('목표가와 시작가를 비교해 상향·하향 돌파 모드를 자동 판정하고 동일 가격은 거부한다', () => {
     const above = resolveBreakoutTriggerSide({ targetPrice: 1450, startPrice: 1400 });
@@ -125,4 +131,128 @@ test('상향 저항 숏과 하향 지지 롱은 목표가보다 불리한 가격
     assert.equal(canChaseBreakoutPrice({ config: trendLong, bestSameSide: '45625.0' }), true);
     const trendShort = { triggerMode: 'BELOW', direction: 'SHORT', targetPrice: 45580 };
     assert.equal(canChaseBreakoutPrice({ config: trendShort, bestSameSide: '45575.0' }), true);
+});
+
+test('돌파 전용 익절(chs-btp) 파라미터 계산 및 기존 chs-tp 독립 유지·취소 시 합산 동작을 검증한다', () => {
+    const btcRules = toSymbolRules({
+        symbol: 'BTCUSDC',
+        status: 'TRADING',
+        orderTypes: ['LIMIT'],
+        timeInForce: ['GTC', 'GTX'],
+        filters: [
+            { filterType: 'PRICE_FILTER', tickSize: '0.1', minPrice: '1', maxPrice: '1000000' },
+            { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '1000' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+    });
+
+    const cfgUsd = normalizeBreakoutConfig({
+        symbol: 'BTCUSDC',
+        direction: 'LONG',
+        targetPrice: 46448,
+        startPrice: 46437,
+        quantity: 0.002,
+        tpGap: ' 200 ',
+        tpUnit: 'usd',
+    });
+    assert.equal(cfgUsd.tpGap, 200);
+    assert.equal(cfgUsd.tpUnit, 'USD');
+
+    const tpLong = buildBreakoutTpOrderParams({
+        symbol: 'BTCUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        quantity: '0.002',
+        fillPrice: '46460.7',
+        tpGap: cfgUsd.tpGap,
+        tpUnit: cfgUsd.tpUnit,
+        rules: btcRules,
+        clientOrderId: breakoutTpClientOrderId(1),
+    });
+    assert.equal(tpLong.ok, true);
+    assert.equal(tpLong.price, '46660.7');
+    assert.equal(tpLong.quantity, '0.002');
+    assert.equal(tpLong.params.side, 'SELL');
+    assert.equal(tpLong.params.positionSide, 'LONG');
+    assert.equal(tpLong.params.timeInForce, 'GTX');
+    assert.equal(isManagedBreakoutTpOrder({ clientOrderId: tpLong.params.newClientOrderId }), true);
+    assert.equal(isManagedTakeProfitOrder({ clientOrderId: tpLong.params.newClientOrderId }), false);
+
+    const pctPrice = computeBreakoutTpPrice({
+        direction: 'SHORT',
+        fillPrice: '50000',
+        tpGap: '1',
+        tpUnit: 'PCT',
+        rules: btcRules,
+    });
+    assert.equal(pctPrice.ok, true);
+    assert.equal(pctPrice.price, '49500.0');
+
+    // 기존 0.1 chs-tp 와 돌파 0.002 chs-btp 가 공존하면 0.1 주문은 그대로 KEEP 된다.
+    const pos = {
+        symbol: 'BTCUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        sizeAbs: '0.102',
+        entryPrice: '46414.6',
+    };
+    const placedOrders = {
+        '1001': { symbol: 'BTCUSDC', positionSide: 'LONG', price: '46614.6', origQty: '0.100' },
+    };
+    const coexist = planTakeProfitAdjustment({
+        openOrders: [
+            {
+                symbol: 'BTCUSDC',
+                orderId: '1001',
+                clientOrderId: 'chs-tp-1',
+                positionSide: 'LONG',
+                side: 'SELL',
+                price: '46614.6',
+                origQty: '0.100',
+                executedQty: '0',
+                status: 'NEW',
+            },
+            {
+                symbol: 'BTCUSDC',
+                orderId: '1002',
+                clientOrderId: tpLong.params.newClientOrderId,
+                positionSide: 'LONG',
+                side: 'SELL',
+                price: '46660.7',
+                origQty: '0.002',
+                executedQty: '0',
+                status: 'NEW',
+            },
+        ],
+        position: pos,
+        targetPrice: '46614.6',
+        rules: btcRules,
+        placedOrders,
+    });
+    assert.equal(coexist.action, 'KEEP');
+    assert.equal(coexist.targetQty, '0.100');
+
+    // 돌파 전용 익절(1002)을 취소하면 auto-tp 가 미커버 물량을 합쳐 0.102 로 재조정한다.
+    const mergedAfterCancel = planTakeProfitAdjustment({
+        openOrders: [
+            {
+                symbol: 'BTCUSDC',
+                orderId: '1001',
+                clientOrderId: 'chs-tp-1',
+                positionSide: 'LONG',
+                side: 'SELL',
+                price: '46614.6',
+                origQty: '0.100',
+                executedQty: '0',
+                status: 'NEW',
+            },
+        ],
+        position: pos,
+        targetPrice: '46614.6',
+        rules: btcRules,
+        placedOrders,
+    });
+    assert.equal(mergedAfterCancel.action, 'REPLACE');
+    assert.equal(mergedAfterCancel.targetQty, '0.102');
+    assert.deepEqual(mergedAfterCancel.cancelOrders.map((o) => o.orderId), ['1001']);
 });

@@ -15,6 +15,11 @@ import {
     quoteStrategyFor,
     remainingOrderQty,
     resolveMakerQuotePrice,
+    MANUAL_GTX_PREFIX,
+    alignOrderPrice,
+    buildManualGtxOrderParams,
+    isManagedManualGtxOrder,
+    manualGtxClientOrderId,
 } from '../src/core/order-strategy.js';
 import { formatFinalUsdTag, formatPrice, previewStopLossSlice } from '../src/content/format.js';
 import { findTpOrdersToCancelForSl } from '../src/core/stop-loss.js';
@@ -25,6 +30,7 @@ import {
     normalizeBreakoutConfig,
 } from '../src/core/breakout.js';
 import { normalizeVolConfig } from '../src/core/volume-dca.js';
+import { autoKeyCandidates, resolvePreferredAutoKey } from '../src/content/auto-rules.js';
 
 const ETH_RULES = toSymbolRules({
     symbol: 'ETHUSDC',
@@ -264,4 +270,110 @@ test('회귀: breakout 과 volume-dca 설정 정규화 및 극소 목표가 내�
     });
     assert.equal(vol.moveThreshold, 0.1);
     assert.equal(vol.flashVal, 1.25);
+});
+
+test('회귀: autoKeyCandidates 와 resolvePreferredAutoKey 는 현재 탭 코인 스코프만 표시하고 타 코인으로 튀지 않는다', () => {
+    const solLong = { key: 'SOLUSDC:LONG', symbol: 'SOLUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '1' };
+    const ethLong = { key: 'ETHUSDC:LONG', symbol: 'ETHUSDC', positionSide: 'LONG', direction: 'LONG', sizeAbs: '0.5' };
+    const ethShort = { key: 'ETHUSDC:SHORT', symbol: 'ETHUSDC', positionSide: 'SHORT', direction: 'SHORT', sizeAbs: '0.5' };
+
+    // 현재 페이지(ETHUSDC) 포지션만 후보에 포함되고 타 코인(SOLUSDC)은 섞이지 않는다.
+    const ordered = autoKeyCandidates({
+        symbol: 'ETHUSDC',
+        autoSnapshot: { positions: [solLong, ethLong] },
+    });
+    assert.deepEqual([...ordered.keys()], ['ETHUSDC:LONG']);
+
+    // 타 코인(SOLUSDC)만 보유 중이거나 현재 코인(ETHUSDC) 포지션이 청산되어도 ETHUSDC:ANY 대기를 유지한다.
+    const afterClose = resolvePreferredAutoKey({
+        symbol: 'ETHUSDC',
+        autoSelectedKey: 'ETHUSDC:LONG',
+        autoSnapshot: { positions: [solLong] },
+    });
+    assert.equal(afterClose, 'ETHUSDC:ANY');
+
+    // 이전에 다른 코인 키가 남아 있었더라도 현재 탭 코인(ETHUSDC)으로 교정된다.
+    const crossTabCorrected = resolvePreferredAutoKey({
+        symbol: 'ETHUSDC',
+        autoSelectedKey: 'SOLUSDC:LONG',
+        autoSnapshot: { positions: [solLong] },
+    });
+    assert.equal(crossTabCorrected, 'ETHUSDC:ANY');
+
+    // ETHUSDC:LONG 만 종료되고 ETHUSDC:SHORT 가 남아 있으면 같은 코인 남은 포지션을 선택한다.
+    const remainingSameCoin = resolvePreferredAutoKey({
+        symbol: 'ETHUSDC',
+        autoSelectedKey: 'ETHUSDC:LONG',
+        autoSnapshot: { positions: [solLong, ethShort] },
+    });
+    assert.equal(remainingSameCoin, 'ETHUSDC:SHORT');
+
+    // ETHUSDC:ANY 대기 상태에서 ETHUSDC 포지션이 새로 열리면 즉시 해당 포지션으로 전환한다.
+    const upgraded = resolvePreferredAutoKey({
+        symbol: 'ETHUSDC',
+        autoSelectedKey: 'ETHUSDC:ANY',
+        autoSnapshot: { positions: [solLong, ethLong] },
+    });
+    assert.equal(upgraded, 'ETHUSDC:LONG');
+});
+
+test('수동 GTX 지정가 주문은 항상 GTX 전용으로 호가·수량을 Maker 안전 정렬한다', () => {
+    const cid = manualGtxClientOrderId(1, 1797000000000);
+    assert.equal(isManagedManualGtxOrder({ clientOrderId: cid }), true);
+    assert.equal(cid.startsWith(MANUAL_GTX_PREFIX), true);
+
+    // 매수 진입: 호가단위(0.01) 내림 정렬
+    const buyAlign = alignOrderPrice({ price: '2500.129', intent: 'ENTRY', direction: 'LONG', rules: ETH_RULES });
+    assert.equal(buyAlign.ok, true);
+    assert.equal(buyAlign.price, '2500.12');
+
+    // 매도 청산(LONG CLOSE): 호가단위 올림 정렬
+    const sellAlign = alignOrderPrice({ price: '2500.121', intent: 'CLOSE', direction: 'LONG', rules: ETH_RULES });
+    assert.equal(sellAlign.ok, true);
+    assert.equal(sellAlign.price, '2500.13');
+
+    const fixedEntry = buildManualGtxOrderParams({
+        intent: 'ENTRY',
+        symbol: 'ETHUSDC',
+        positionSide: 'LONG',
+        direction: 'LONG',
+        quantity: '0.0109',
+        price: '2500.129',
+        rules: ETH_RULES,
+        clientOrderId: cid,
+    });
+    assert.equal(fixedEntry.ok, true);
+    assert.equal(fixedEntry.quantity, '0.010');
+    assert.equal(fixedEntry.price, '2500.12');
+    assert.equal(fixedEntry.orderSide, 'BUY');
+    assert.equal(fixedEntry.params.timeInForce, 'GTX');
+    assert.equal(fixedEntry.params.positionSide, 'LONG');
+
+    const oneWayClose = buildManualGtxOrderParams({
+        intent: 'CLOSE',
+        symbol: 'ETHUSDC',
+        positionSide: 'BOTH',
+        direction: 'LONG',
+        quantity: '0.010',
+        price: '2500.121',
+        rules: ETH_RULES,
+        clientOrderId: cid,
+    });
+    assert.equal(oneWayClose.ok, true);
+    assert.equal(oneWayClose.orderSide, 'SELL');
+    assert.equal(oneWayClose.params.timeInForce, 'GTX');
+    assert.equal(oneWayClose.params.reduceOnly, 'true');
+
+    // GTX 미지원 심볼이면 GTC로 다운그레이드하지 않고 거부해야 한다
+    const noGtx = buildManualGtxOrderParams({
+        intent: 'ENTRY',
+        symbol: 'ETHUSDC',
+        positionSide: 'BOTH',
+        direction: 'LONG',
+        quantity: '0.010',
+        price: '2500.00',
+        rules: { ...ETH_RULES, timeInForce: ['GTC'] },
+    });
+    assert.equal(noGtx.ok, false);
+    assert.match(noGtx.reason, /Post-Only|GTX/);
 });

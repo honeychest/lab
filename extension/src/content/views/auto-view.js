@@ -1,13 +1,14 @@
 // 자동관리 탭 뷰: 포지션 요약 · 1) 목표가 익절(TP) · 2) PnL 초과 손절(SL) · 3) 가격 돌파 진입.
 
 import { send } from '../messaging.js';
+import { isManagedBreakoutTpOrder } from '../../core/breakout.js';
 import { isManagedTakeProfitOrder } from '../../core/take-profit.js';
 import {
     autoGroupForSymbol,
     autoKeyCandidates,
-    extraStandbyKeys,
     formatRuleFlags,
     getAutoSchema,
+    resolvePreferredAutoKey,
     ruleForKey,
     standbyEntryKeys,
     updateRule,
@@ -119,7 +120,7 @@ export function buildAutoView({
     tpRow.append(presets, tpTargetText);
 
     const tpFoot = el('div', 'auto-card-head');
-    const { label: tpExceededChaseLabel, checkbox: tpExceededChaseCheck } = makeCheckLabel('초과 복귀 시 Chase 청산');
+    const tpExceededModeHint = el('span', 'auto-hint', '초과 복귀 시 GTX Chase 청산');
     const tpBtn = makeActionButton('지금 익절 주문', 'auto-btn primary');
     tpBtn.addEventListener('click', () => {
         const rule = ruleForKey(state, state.autoSelectedKey);
@@ -130,13 +131,13 @@ export function buildAutoView({
                 key: state.autoSelectedKey,
                 tpDelta: rule.tpDelta,
                 tpUnit: rule.tpUnit || 'USD',
-                tpExceededChase: Boolean(rule.tpExceededChase),
+                tpExceededChase: true,
             },
             successKinds: ['TP_PLACED', 'TP_KEPT', 'TP_EXCEEDED_WAIT'],
             failMsg: '익절 주문 처리에 실패했습니다',
         });
     });
-    tpFoot.append(tpExceededChaseLabel, tpBtn);
+    tpFoot.append(tpExceededModeHint, tpBtn);
     const tpHint = el('div', 'auto-hint', '');
     tpCard.append(tpHead, tpRow, tpFoot, tpHint);
 
@@ -198,7 +199,6 @@ export function buildAutoView({
     const loadInputsForSelected = () => {
         const rule = ruleForKey(state, state.autoSelectedKey);
         autoTpCheck.checked = Boolean(rule.autoTp);
-        tpExceededChaseCheck.checked = Boolean(rule.tpExceededChase);
         tpUnitSelect.value = rule.tpUnit || 'USD';
         tpDeltaInput.value = rule.tpDelta;
         slWatchCheck.checked = Boolean(rule.slEnabled);
@@ -340,13 +340,8 @@ export function buildAutoView({
 
     posSelect.addEventListener('change', () => {
         state.autoSelectedKey = posSelect.value;
-        savePrefs();
         loadInputsForSelected();
         sync();
-        const nextSym = String(state.autoSelectedKey || '').split(':')[0];
-        if (nextSym && !state.autoSnapshot?.marketMeta?.[nextSym]) {
-            refreshAutoSnapshot({ silent: true, keepMessage: true });
-        }
     });
 
     autoTpCheck.addEventListener('change', async () => {
@@ -370,11 +365,6 @@ export function buildAutoView({
         updateRule(state, state.autoSelectedKey, { tpUnit: tpUnitSelect.value }, savePrefs);
         syncAutoTpConfig();
         sync();
-    });
-    tpExceededChaseCheck.addEventListener('change', async () => {
-        updateRule(state, state.autoSelectedKey, { tpExceededChase: tpExceededChaseCheck.checked }, savePrefs);
-        sync();
-        await syncAutoTpConfig();
     });
     slWatchCheck.addEventListener('change', async () => {
         updateRule(state, state.autoSelectedKey, { slEnabled: slWatchCheck.checked }, savePrefs);
@@ -432,43 +422,50 @@ export function buildAutoView({
         if (state.autoSnapshot?.guard) state.globalGuard = state.autoSnapshot.guard;
         const candidates = autoKeyCandidates(state);
         const prevValue = state.autoSelectedKey;
-        posSelect.textContent = '';
         posSelect.disabled = false;
         let activeRuleCount = 0;
 
-        const appendStandbyOption = (key) => {
+        const optionSpecs = [];
+        const collectStandbySpec = (key) => {
             const r = ruleForKey(state, key);
             const { hasActive, label } = formatRuleFlags(r);
             if (hasActive) activeRuleCount += 1;
             const sym = key.split(':')[0];
-            const opt = el('option', null, `신규진입 대기 · ${sym} (롱/숏)${label}`);
-            opt.value = key;
-            if (key === state.autoSelectedKey) opt.selected = true;
-            posSelect.append(opt);
+            optionSpecs.push({ value: key, cls: '', text: `신규진입 대기 · ${sym} (롱/숏)${label}` });
         };
 
         if (candidates.size === 0) {
             const standby = standbyEntryKeys(state);
-            if (!standby.includes(state.autoSelectedKey)) state.autoSelectedKey = standby[0];
-            standby.forEach(appendStandbyOption);
+            state.autoSelectedKey = resolvePreferredAutoKey(state, candidates);
+            standby.forEach(collectStandbySpec);
         } else {
-            const extraStandby = extraStandbyKeys(state, candidates);
-            const allSelectableKeys = [...candidates.keys(), ...extraStandby];
-            if (!allSelectableKeys.includes(state.autoSelectedKey)) {
-                state.autoSelectedKey = allSelectableKeys[0];
-            }
+            state.autoSelectedKey = resolvePreferredAutoKey(state, candidates);
             for (const [key, pos] of candidates.entries()) {
                 const r = ruleForKey(state, key);
                 const { hasActive, label } = formatRuleFlags(r);
                 if (hasActive) activeRuleCount += 1;
                 const [sym, pSide] = key.split(':');
                 const sideText = pSide === 'BOTH' ? '' : ` ${pSide}`;
-                const opt = el('option', pos.direction === 'LONG' ? 'long' : 'short', `${sym}${sideText} · ${formatQuantity(pos.sizeAbs)}${label}`);
-                opt.value = key;
-                if (key === state.autoSelectedKey) opt.selected = true;
+                optionSpecs.push({
+                    value: key,
+                    cls: pos.direction === 'LONG' ? 'long' : 'short',
+                    text: `${sym}${sideText} · ${formatQuantity(pos.sizeAbs)}${label}`,
+                });
+            }
+        }
+
+        const selectSig = optionSpecs.map((o) => `${o.value}\t${o.cls}\t${o.text}`).join('\n');
+        if (posSelect._chsSig !== selectSig) {
+            posSelect._chsSig = selectSig;
+            posSelect.textContent = '';
+            for (const spec of optionSpecs) {
+                const opt = el('option', spec.cls || null, spec.text);
+                opt.value = spec.value;
+                if (spec.value === state.autoSelectedKey) opt.selected = true;
                 posSelect.append(opt);
             }
-            extraStandby.forEach(appendStandbyOption);
+        } else if (posSelect.value !== state.autoSelectedKey) {
+            posSelect.value = state.autoSelectedKey;
         }
 
         if (state.autoSelectedKey !== prevValue) {
@@ -536,13 +533,19 @@ export function buildAutoView({
                 const dec = activePos.priceDecimals ?? 2;
                 const editingTpDelta = shadow.activeElement === tpDeltaInput
                     || String(rule.tpDelta ?? '') !== String(committedRule.tpDelta ?? '');
-                tpTargetText.textContent = '';
-                tpTargetText.append(
-                    document.createTextNode('목표가: '),
-                    el('span', 'tok-pos', target.toFixed(dec)),
-                    ...(editingTpDelta ? [document.createTextNode(' (미저장)')] : []),
-                );
-            } else {
+                const targetPriceStr = target.toFixed(dec);
+                const targetSig = `${targetPriceStr}|${editingTpDelta ? '1' : '0'}`;
+                if (tpTargetText._chsSig !== targetSig) {
+                    tpTargetText._chsSig = targetSig;
+                    tpTargetText.textContent = '';
+                    tpTargetText.append(
+                        document.createTextNode('목표가: '),
+                        el('span', 'tok-pos', targetPriceStr),
+                        ...(editingTpDelta ? [document.createTextNode(' (미저장)')] : []),
+                    );
+                }
+            } else if (tpTargetText._chsSig !== '-') {
+                tpTargetText._chsSig = '-';
                 tpTargetText.textContent = '목표가: -';
             }
 
@@ -576,19 +579,22 @@ export function buildAutoView({
                 );
             }
 
-            ordersList.textContent = '';
             if (activePos.managedOrders?.length) {
+                const orderLines = activePos.managedOrders.map((o) => {
+                    const tag = isManagedBreakoutTpOrder(o) ? 'BTP' : (isManagedTakeProfitOrder(o) ? 'TP' : 'SL');
+                    return `관리중[${tag}] ${o.side} ${formatQuantity(o.origQty)} @ ${formatPrice(o.price, activePos.priceDecimals)} (${o.timeInForce})`;
+                });
+                const ordersSig = orderLines.join('\n');
                 ordersList.hidden = false;
-                for (const o of activePos.managedOrders) {
-                    const tag = isManagedTakeProfitOrder(o) ? 'TP' : 'SL';
-                    ordersList.append(
-                        setRichText(
-                            el('div'),
-                            `관리중[${tag}] ${o.side} ${formatQuantity(o.origQty)} @ ${formatPrice(o.price, activePos.priceDecimals)} (${o.timeInForce})`,
-                        ),
-                    );
+                if (ordersList._chsSig !== ordersSig) {
+                    ordersList._chsSig = ordersSig;
+                    ordersList.textContent = '';
+                    for (const line of orderLines) {
+                        ordersList.append(setRichText(el('div'), line));
+                    }
                 }
             } else {
+                ordersList._chsSig = '';
                 ordersList.hidden = true;
             }
             const tpStatus = state.autoSnapshot?.autoTpStatus;
@@ -598,14 +604,13 @@ export function buildAutoView({
                 setRichText(tpHint, `익절 Chase 중: ${tpChase.origQty} @ ${tpChase.price}`);
                 tpHint.hidden = false;
             } else if (tpWait) {
-                const modeLabel = tpWait.chaseOnReturn ? 'Chase 청산' : '지정가 복귀';
                 setRichText(
                     tpHint,
-                    `목표가(${tpWait.targetPrice}) 초과 대기중 · LAST ${tpWait.lastPrice || '-'} → 복귀 시 ${modeLabel}`,
+                    `목표가(${tpWait.targetPrice}) 초과 대기중 · LAST ${tpWait.lastPrice || '-'} → 복귀 시 GTX Chase 청산`,
                 );
                 tpHint.hidden = false;
             } else {
-                tpHint.textContent = '';
+                setRichText(tpHint, '');
                 tpHint.hidden = true;
             }
         } else {
@@ -619,12 +624,16 @@ export function buildAutoView({
             entryMetric.valEl.textContent = '-';
             pnlMetric.valEl.textContent = '-';
             pnlMetric.valEl.className = 'auto-metric-val';
-            tpTargetText.textContent = '목표가: 포지션 없음';
-            tpHint.textContent = '포지션 진입 시 자동 계산됩니다';
+            if (tpTargetText._chsSig !== 'EMPTY') {
+                tpTargetText._chsSig = 'EMPTY';
+                tpTargetText.textContent = '목표가: 포지션 없음';
+            }
+            setRichText(tpHint, '포지션 진입 시 자동 계산됩니다');
             tpHint.hidden = false;
             const slSym = String(state.autoSelectedKey || '').split(':')[0];
             const slPendingTag = computeSlPendingTag(slStatus?.globalSlLosses?.[autoGroupForSymbol(slSym)]);
             setRichText(slStatusText, `대기 규칙: 손실 ≥ ${rule.slLoss || 0}$${slPendingTag} 시 ${rule.slPct}% (${rule.slBasis})`);
+            ordersList._chsSig = '';
             ordersList.textContent = '';
             ordersList.hidden = true;
         }

@@ -22,7 +22,7 @@ export const DEFAULT_AUTO_RULE = Object.freeze({
     tpDelta: '200',
     tpUnit: 'USD',
     autoTp: false,
-    tpExceededChase: false,
+    tpExceededChase: true,
     slEnabled: false,
     slLoss: '400',
     slPct: '10',
@@ -139,7 +139,7 @@ export function evaluateTakeProfitReturn({
     lastPrice,
     bidPrice = null,
     askPrice = null,
-    chaseOnReturn = false,
+    chaseOnReturn = true,
 }) {
     const target = parsePriceOrNull(targetPrice);
     const last = parsePriceOrNull(lastPrice);
@@ -345,6 +345,7 @@ export function planTakeProfitAdjustment({
     rules,
     placedOrders = {},
     forceReplaceModified = false,
+    expectedTimeInForce = null,
 }) {
     const list = Array.isArray(openOrders) ? openOrders : [];
     const closeOrders = list.filter((order) => (
@@ -392,7 +393,8 @@ export function planTakeProfitAdjustment({
         try {
             const existingPrice = D.fromString(existing.price);
             const expectedPrice = D.fromString(targetPrice);
-            if (existingPrice === expectedPrice && remainingOrderQty(existing) === quantizedTarget) {
+            const tifMatches = !expectedTimeInForce || existing.timeInForce === expectedTimeInForce;
+            if (existingPrice === expectedPrice && remainingOrderQty(existing) === quantizedTarget && tifMatches) {
                 return {
                     action: 'KEEP',
                     order: existing,

@@ -6,6 +6,7 @@ import {
     canArm,
     buildStreamUrl,
     cancelledForGeneration,
+    createKeyedCoalescer,
     createSerialQueue,
     directionFor,
     diffSubscriptions,
@@ -661,4 +662,45 @@ test('필요한 REST 조회는 연결이 살아 있는 축을 제외한다', () 
         bookTicker: ['BTCUSDT'],
         orders: ['BTCUSDT'],
     });
+});
+
+test('createKeyedCoalescer는 동일 키 연속 호출을 1건으로 병합하고 merge 결과를 전달한다', async () => {
+    const enqueue = createSerialQueue();
+    const seen = [];
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+
+    const coalescer = createKeyedCoalescer(
+        enqueue,
+        async (key, batch) => {
+            if (key === 'BLOCK') await firstGate;
+            seen.push({ key, batch });
+        },
+        {
+            merge: (prev, price) => ({
+                last: price,
+                min: prev ? Math.min(prev.min, price) : price,
+                max: prev ? Math.max(prev.max, price) : price,
+            }),
+        },
+    );
+
+    const pBlock = coalescer.schedule('BLOCK', 100);
+    const p1 = coalescer.schedule('BTCUSDC', 105);
+    const p2 = coalescer.schedule('BTCUSDC', 98);
+    const p3 = coalescer.schedule('BTCUSDC', 101);
+    assert.ok(pBlock instanceof Promise);
+    assert.ok(p1 instanceof Promise);
+    assert.equal(p2, null);
+    assert.equal(p3, null);
+    assert.equal(coalescer.has('BTCUSDC'), true);
+
+    releaseFirst();
+    await Promise.all([pBlock, p1]);
+
+    assert.equal(coalescer.has('BTCUSDC'), false);
+    assert.deepEqual(seen, [
+        { key: 'BLOCK', batch: { last: 100, min: 100, max: 100 } },
+        { key: 'BTCUSDC', batch: { last: 101, min: 98, max: 105 } },
+    ]);
 });

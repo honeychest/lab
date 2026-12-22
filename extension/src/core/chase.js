@@ -1,11 +1,11 @@
 import { fromString, trimFractionZeros } from './decimal.js';
 
 export const DEFAULT_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 1000, maxPerMinute: 20 });
-export const CHASE_RETRY_OFFSETS = Object.freeze([0, 0, 1, 2]);
-export const CHASE_RETRY_DELAY_MS = 120;
+export const CHASE_RETRY_OFFSETS = Object.freeze([0, 2, 5, 12, 25]);
+export const CHASE_RETRY_DELAY_MS = 100;
 export const STALE_PRICE_MS = 15_000;
 export const OPEN_ORDER_STATUSES = Object.freeze(new Set(['NEW', 'PARTIALLY_FILLED']));
-export const TERMINAL_ORDER_STATUSES = Object.freeze(new Set(['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']));
+export const TERMINAL_ORDER_STATUSES = Object.freeze(new Set(['FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']));
 
 export function isTerminalOrderStatus(status) {
     return TERMINAL_ORDER_STATUSES.has(status);

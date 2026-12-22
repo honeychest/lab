@@ -23,6 +23,45 @@ export function createSerialQueue() {
     };
 }
 
+/**
+ * 키별 직렬 큐 중복 적재를 합치는 병합기(coalescer)를 생성한다.
+ * 동일 키 작업이 큐에 대기 중이면 새로 적재하지 않고 최신 payload만 합쳐 실행 시점에 전달한다.
+ */
+export function createKeyedCoalescer(enqueue, runner, { merge = null } = {}) {
+    const pendingKeys = new Set();
+    const payloads = new Map();
+
+    return {
+        schedule(key, payload = undefined) {
+            if (!key) return Promise.resolve();
+            if (payload !== undefined || merge) {
+                const prev = payloads.get(key);
+                payloads.set(key, merge ? merge(prev, payload) : payload);
+            }
+            if (pendingKeys.has(key)) return null;
+            pendingKeys.add(key);
+            return enqueue(async () => {
+                pendingKeys.delete(key);
+                const nextPayload = payloads.get(key);
+                payloads.delete(key);
+                return runner(key, nextPayload);
+            });
+        },
+        clear(key = null) {
+            if (key === null) {
+                pendingKeys.clear();
+                payloads.clear();
+                return;
+            }
+            pendingKeys.delete(key);
+            payloads.delete(key);
+        },
+        has(key) {
+            return pendingKeys.has(key);
+        },
+    };
+}
+
 const decimalText = (value) => D.trimDecimalText(value, D.SCALE);
 
 function decimalAbs(value) {

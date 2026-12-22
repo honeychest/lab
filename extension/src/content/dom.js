@@ -125,6 +125,10 @@ export function bindIdleAutoCommit(input, { delayMs = 700, idleCommit = true, on
 /** 텍스트 내 LONG/SHORT/BUY/SELL/TP/SL/PnL 토큰을 색상 span 으로 강조한다. */
 export function setRichText(node, text) {
     const str = String(text ?? '');
+    if (node._chsRichStr === str && (str === '' ? node.childNodes.length === 0 : node.childNodes.length > 0)) {
+        return node;
+    }
+    node._chsRichStr = str;
     node.textContent = '';
     if (!str) return node;
     const pattern = /(한도초과\s*≈\s*\$[\d,]+(?:\.\d+)?|≈\s*\$[\d,]+(?:\.\d+)?|PnL\s*[+-]?\d+(?:\.\d+)?\$?|\b(?:LONG|BUY|TP|LIVE|SHORT|SELL|SL|DOWN)\b|(?<=^|[\s([≤≥:])[+-]\d+(?:\.\d+)?\$)/g;
@@ -164,25 +168,24 @@ export function clamp(value, min, max) {
 }
 
 export function applyPosition(root, state) {
+    const rect = root.getBoundingClientRect();
     if (!state.position) {
-        root.style.left = '';
-        root.style.top = '';
-        root.style.right = '';
-        const rect = root.getBoundingClientRect();
-        const top = clamp(rect.top, 0, Math.max(0, innerHeight - rect.height));
-        if (top !== rect.top) root.style.top = `${top}px`;
+        if (root.style.left !== '') root.style.left = '';
+        if (root.style.right !== '') root.style.right = '';
+        const defaultTop = Math.min(56, Math.max(0, innerHeight - rect.height));
+        const nextTop = defaultTop < 56 ? `${defaultTop}px` : '';
+        if (root.style.top !== nextTop) root.style.top = nextTop;
         return;
     }
-    root.style.right = 'auto';
-    root.style.left = `${state.position.left}px`;
-    root.style.top = `${state.position.top}px`;
-    const rect = root.getBoundingClientRect();
     const maxLeft = Math.max(0, innerWidth - rect.width);
     const maxTop = Math.max(0, innerHeight - rect.height);
     const left = clamp(state.position.left, 0, maxLeft);
     const top = clamp(state.position.top, 0, maxTop);
-    if (left !== state.position.left) root.style.left = `${left}px`;
-    if (top !== state.position.top) root.style.top = `${top}px`;
+    const leftStr = `${left}px`;
+    const topStr = `${top}px`;
+    if (root.style.right !== 'auto') root.style.right = 'auto';
+    if (root.style.left !== leftStr) root.style.left = leftStr;
+    if (root.style.top !== topStr) root.style.top = topStr;
 }
 
 export function enableDrag(handle, root, state, onSave) {

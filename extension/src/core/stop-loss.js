@@ -5,6 +5,7 @@ import * as D from './decimal.js';
 import { OPEN_ORDER_STATUSES, buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
 import { pnlAt } from './watch.js';
 import {
+    BREAKOUT_TP_PREFIX,
     SL_PREFIX,
     TP_PREFIX,
     buildManagedLimitOrderParams,
@@ -150,24 +151,34 @@ export function findOpenStopLossOrders({ openOrders, symbol, positionSide }) {
     ));
 }
 
-export function findTpOrdersToCancelForSl({ openOrders, symbol, positionSide, currentSize, slQty }) {
+export function findTpOrdersToCancelForSl({
+    openOrders,
+    symbol,
+    positionSide,
+    direction = null,
+    currentSize,
+    slQty,
+}) {
     const list = Array.isArray(openOrders) ? openOrders : [];
-    const tpOrders = list.filter((order) => (
-        order?.symbol === symbol
-        && OPEN_ORDER_STATUSES.has(order?.status)
-        && hasOrderPrefix(order, TP_PREFIX)
-        && orderMatchesPositionSide(order, positionSide)
-    ));
-    if (!tpOrders.length) return [];
+    const expectedCloseSide = direction === 'LONG' ? 'SELL' : (direction === 'SHORT' ? 'BUY' : null);
+    const closeOrders = list.filter((order) => {
+        if (order?.symbol !== symbol || !OPEN_ORDER_STATUSES.has(order?.status)) return false;
+        if (isManagedStopLossOrder(order)) return false;
+        if (!orderMatchesPositionSide(order, positionSide)) return false;
+        if (hasOrderPrefix(order, TP_PREFIX) || hasOrderPrefix(order, BREAKOUT_TP_PREFIX)) return true;
+        if (!expectedCloseSide || order?.side !== expectedCloseSide) return false;
+        return Boolean(order?.reduceOnly) || positionSide === 'LONG' || positionSide === 'SHORT';
+    });
+    if (!closeOrders.length) return [];
     try {
         const cur = D.fromString(currentSize);
         const sl = D.fromString(slQty);
-        let tpSum = 0n;
-        for (const order of tpOrders) {
-            tpSum += remainingOrderQtyStrict(order);
+        let closeSum = 0n;
+        for (const order of closeOrders) {
+            closeSum += remainingOrderQtyStrict(order);
         }
-        return tpSum + sl > cur ? tpOrders : [];
+        return closeSum + sl > cur ? closeOrders : [];
     } catch {
-        return tpOrders;
+        return closeOrders;
     }
 }

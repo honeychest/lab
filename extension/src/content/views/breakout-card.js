@@ -8,6 +8,7 @@ import {
 } from '../../core/breakout.js';
 import {
     DIRECTION_OPTIONS,
+    UNIT_OPTIONS,
     formatFinalUsdTag,
 } from '../format.js';
 import {
@@ -17,6 +18,7 @@ import {
     makeAutoField,
     makeNumInput,
     makeSelectBox,
+    makeUnitCombo,
     setRichText,
 } from '../dom.js';
 
@@ -40,11 +42,16 @@ export function buildBreakoutCard({
     const brkTargetInput = makeNumInput({ value: '', step: 'any', min: '0', placeholder: '목표가' });
     const brkQtyInput = makeNumInput({ value: '0.02', step: 'any', min: '0' });
     const brkCancelGapInput = makeNumInput({ value: String(DEFAULT_CANCEL_GAP_USD), step: 'any', min: '0' });
+    const brkTpGapInput = makeNumInput({ value: '0', step: 'any', min: '0', placeholder: '0=끄기' });
+    const brkTpUnitSelect = makeSelectBox(UNIT_OPTIONS, 'USD');
+    const brkTpField = makeAutoField('체결 시 익절갭', makeUnitCombo(brkTpGapInput, brkTpUnitSelect));
+    brkTpField.classList.add('span-2');
     brkGrid.append(
         makeAutoField('방향', brkDir),
         makeAutoField('목표 돌파가', brkTargetInput, '$'),
         makeAutoField('1회 수량', brkQtyInput),
         makeAutoField('이탈 취소폭', brkCancelGapInput, '$'),
+        brkTpField,
     );
 
     const brkStatusText = el('div', 'auto-hint auto-hint-stable', '');
@@ -63,6 +70,8 @@ export function buildBreakoutCard({
             targetPrice: brkTargetInput.value,
             quantity: brkQtyInput.value,
             cancelGapUsd: brkCancelGapInput.value,
+            tpGap: brkTpGapInput.value,
+            tpUnit: brkTpUnitSelect.value,
         };
     };
 
@@ -79,10 +88,16 @@ export function buildBreakoutCard({
             brkCancelGapInput.value = draft
                 ? (src.cancelGapUsd ?? String(DEFAULT_CANCEL_GAP_USD))
                 : (src.cancelGapUsd >= 0 ? String(src.cancelGapUsd) : String(DEFAULT_CANCEL_GAP_USD));
+            brkTpGapInput.value = draft
+                ? (src.tpGap ?? '0')
+                : (src.tpGap > 0 ? String(src.tpGap) : '0');
+            brkTpUnitSelect.value = src.tpUnit === 'PCT' ? 'PCT' : 'USD';
         } else {
             brkTargetInput.value = '';
             brkQtyInput.value = '0.02';
             brkCancelGapInput.value = String(DEFAULT_CANCEL_GAP_USD);
+            brkTpGapInput.value = '0';
+            brkTpUnitSelect.value = 'USD';
         }
     };
 
@@ -120,6 +135,9 @@ export function buildBreakoutCard({
         const qtyNum = isChasing ? cfg.quantity : Number(String(brkQtyInput.value ?? '').trim());
         const rawGap = String(brkCancelGapInput.value ?? '').trim();
         const gapNum = rawGap === '' ? DEFAULT_CANCEL_GAP_USD : Number(rawGap);
+        const rawTpGap = String(brkTpGapInput.value ?? '').trim();
+        const tpGapNum = rawTpGap === '' ? 0 : Number(rawTpGap);
+        const tpUnitVal = brkTpUnitSelect.value === 'PCT' ? 'PCT' : 'USD';
 
         const revertInvalid = (input, prevVal, msg) => {
             input.value = String(prevVal);
@@ -140,11 +158,22 @@ export function buildBreakoutCard({
         if (!Number.isFinite(gapNum) || gapNum < 0) {
             return revertInvalid(brkCancelGapInput, cfg.cancelGapUsd, `이탈 취소폭은 0 이상이어야 해 이전 값(${cfg.cancelGapUsd})으로 복원했습니다`);
         }
+        if (!Number.isFinite(tpGapNum) || tpGapNum < 0) {
+            return revertInvalid(brkTpGapInput, cfg.tpGap || 0, `돌파 익절갭은 0 이상이어야 해 이전 값(${cfg.tpGap || 0})으로 복원했습니다`);
+        }
 
-        if (targetNum === cfg.targetPrice && qtyNum === cfg.quantity && gapNum === cfg.cancelGapUsd) {
+        if (
+            targetNum === cfg.targetPrice
+            && qtyNum === cfg.quantity
+            && gapNum === cfg.cancelGapUsd
+            && tpGapNum === (cfg.tpGap || 0)
+            && tpUnitVal === (cfg.tpUnit || 'USD')
+        ) {
             brkTargetInput.value = String(cfg.targetPrice);
             brkQtyInput.value = String(cfg.quantity);
             brkCancelGapInput.value = String(cfg.cancelGapUsd);
+            brkTpGapInput.value = String(cfg.tpGap || 0);
+            brkTpUnitSelect.value = cfg.tpUnit === 'PCT' ? 'PCT' : 'USD';
             delete state.breakoutDrafts[draftKey];
             syncParentView();
             return true;
@@ -203,6 +232,8 @@ export function buildBreakoutCard({
                 targetPrice: targetNum,
                 quantity: qtyNum,
                 cancelGapUsd: gapNum,
+                tpGap: tpGapNum,
+                tpUnit: tpUnitVal,
                 expectedTriggerMode,
             },
         });
@@ -251,7 +282,7 @@ export function buildBreakoutCard({
         sync();
     });
 
-    for (const ctrl of [brkTargetInput, brkQtyInput, brkCancelGapInput]) {
+    for (const ctrl of [brkTargetInput, brkQtyInput, brkCancelGapInput, brkTpGapInput]) {
         bindIdleAutoCommit(ctrl, {
             idleCommit: false,
             onInput: () => {
@@ -273,6 +304,10 @@ export function buildBreakoutCard({
             },
         });
     }
+    brkTpUnitSelect.addEventListener('change', () => {
+        saveBrkDraft();
+        void commitBreakoutConfig({ isTargetEdit: false });
+    });
 
     brkBtn.addEventListener('click', async () => {
         if (brkCommitPromise) await brkCommitPromise;
@@ -311,6 +346,10 @@ export function buildBreakoutCard({
                 const cancelVal = brkCancelGapInput.value.trim() === ''
                     ? DEFAULT_CANCEL_GAP_USD
                     : Math.max(0, Number(brkCancelGapInput.value) || 0);
+                const tpGapVal = brkTpGapInput.value.trim() === ''
+                    ? 0
+                    : Math.max(0, Number(brkTpGapInput.value) || 0);
+                const tpUnitVal = brkTpUnitSelect.value === 'PCT' ? 'PCT' : 'USD';
                 const res = await send({
                     kind: 'BREAKOUT_START',
                     config: {
@@ -319,6 +358,8 @@ export function buildBreakoutCard({
                         targetPrice: targetNum,
                         quantity: Number(brkQtyInput.value),
                         cancelGapUsd: cancelVal,
+                        tpGap: tpGapVal,
+                        tpUnit: tpUnitVal,
                         expectedTriggerMode,
                     },
                 });
@@ -350,7 +391,7 @@ export function buildBreakoutCard({
             : null;
         const brkCurrentJobs = brkStatus?.currentJobs || {};
         if (brkSym && brkStatus && state.breakoutLoadedSymbol !== brkSym) {
-            const editingBrk = [brkDir, brkTargetInput, brkQtyInput, brkCancelGapInput].includes(shadow.activeElement);
+            const editingBrk = [brkDir, brkTargetInput, brkQtyInput, brkCancelGapInput, brkTpGapInput, brkTpUnitSelect].includes(shadow.activeElement);
             if (!editingBrk) {
                 loadBrkForSymbol(brkSym, state.autoSnapshot);
                 state.breakoutLoadedSymbol = brkSym;
@@ -367,18 +408,25 @@ export function buildBreakoutCard({
         brkTargetInput.disabled = brkChasing;
         brkQtyInput.disabled = brkChasing;
         brkCancelGapInput.disabled = false;
+        brkTpGapInput.disabled = false;
+        brkTpUnitSelect.disabled = false;
         const brkCurPrice = Number(brkJob?.lastPrice || longBrk?.lastPrice || shortBrk?.lastPrice || state.autoSnapshot?.marketMeta?.[brkSym]?.lastPrice || 0);
 
         if (brkJob) {
             const cfg = brkJob.config;
             const modeText = cfg.triggerMode === 'BELOW' ? '하향(≤)' : '상향(≥)';
             const usdTag = formatFinalUsdTag(brkJob.alignedQty, cfg.targetPrice, null);
-            const editingBrk = [brkTargetInput, brkQtyInput, brkCancelGapInput].includes(shadow.activeElement);
+            const editingBrk = [brkTargetInput, brkQtyInput, brkCancelGapInput, brkTpGapInput, brkTpUnitSelect].includes(shadow.activeElement);
+            const curTpGap = Number(String(brkTpGapInput.value ?? '').trim() || 0);
+            const curTpUnit = brkTpUnitSelect.value === 'PCT' ? 'PCT' : 'USD';
             const hasUnsavedBrk = editingBrk
                 || String(brkTargetInput.value ?? '').trim() !== String(cfg.targetPrice)
                 || String(brkQtyInput.value ?? '').trim() !== String(cfg.quantity)
-                || String(brkCancelGapInput.value ?? '').trim() !== String(cfg.cancelGapUsd);
+                || String(brkCancelGapInput.value ?? '').trim() !== String(cfg.cancelGapUsd)
+                || curTpGap !== Number(cfg.tpGap || 0)
+                || curTpUnit !== (cfg.tpUnit || 'USD');
             const pendingBrkTag = hasUnsavedBrk ? ' (미저장)' : '';
+            const tpTag = cfg.tpGap > 0 ? ` · 익절 +${cfg.tpGap}${cfg.tpUnit === 'PCT' ? '%' : '$'}` : '';
             if (brkJob.activeOrder) {
                 const adverseDist = brkCurPrice > 0
                     ? adverseBreakoutDistance({ direction: cfg.direction, targetPrice: cfg.targetPrice, refPrice: brkCurPrice }).toFixed(2)
@@ -387,14 +435,14 @@ export function buildBreakoutCard({
                 brkBadge.className = 'auto-badge on';
                 setRichText(
                     brkStatusText,
-                    `추격중 ${brkJob.activeOrder.side} ${brkJob.activeOrder.origQty} @ ${brkJob.activeOrder.price} · 현재 ${brkCurPrice || '-'} (불리이탈 ${adverseDist}$/${cfg.cancelGapUsd}$)${pendingBrkTag}`,
+                    `추격중 ${brkJob.activeOrder.side} ${brkJob.activeOrder.origQty} @ ${brkJob.activeOrder.price} · 현재 ${brkCurPrice || '-'} (불리이탈 ${adverseDist}$/${cfg.cancelGapUsd}$${tpTag})${pendingBrkTag}`,
                 );
             } else {
                 brkBadge.textContent = `${bothBrkLabel}${cfg.direction} ${modeText}`;
                 brkBadge.className = 'auto-badge on';
                 setRichText(
                     brkStatusText,
-                    `현재 ${brkCurPrice || cfg.startPrice || '-'} → ${cfg.targetPrice} ${modeText} · ${cfg.direction} ${brkJob.alignedQty}${usdTag ? ` (${usdTag})` : ''} · 한도무관${pendingBrkTag}`,
+                    `현재 ${brkCurPrice || cfg.startPrice || '-'} → ${cfg.targetPrice} ${modeText} · ${cfg.direction} ${brkJob.alignedQty}${usdTag ? ` (${usdTag})` : ''} · 한도무관${tpTag}${pendingBrkTag}`,
                 );
             }
             brkBtn.textContent = `${brkSym} ${brkActiveDir} 돌파 감시 정지`;
@@ -404,6 +452,9 @@ export function buildBreakoutCard({
             const otherAnyCount = (brkStatus?.activeJobs || []).filter((j) => j.symbol !== brkSym || j.direction !== brkActiveDir).length;
             const targetNum = Number(brkTargetInput.value);
             const qtyNum = Number(brkQtyInput.value);
+            const tpGapVal = Math.max(0, Number(brkTpGapInput.value) || 0);
+            const tpUnitTag = brkTpUnitSelect.value === 'PCT' ? '%' : '$';
+            const tpTag = tpGapVal > 0 ? ` · 체결 시 익절 +${tpGapVal}${tpUnitTag}` : '';
             brkBadge.textContent = otherDir
                 ? `${otherDir} 실행중`
                 : (otherAnyCount ? `타종목 ${otherAnyCount}건` : '대기');
@@ -415,7 +466,7 @@ export function buildBreakoutCard({
                 const usdTag = formatFinalUsdTag(qtyNum, targetNum, null);
                 setRichText(
                     brkStatusText,
-                    `현재 ${brkCurPrice || '-'} → ${targetNum} ${sideGuess} · ${brkActiveDir} ${qtyNum}${usdTag ? ` (${usdTag})` : ''} · 한도무관`,
+                    `현재 ${brkCurPrice || '-'} → ${targetNum} ${sideGuess} · ${brkActiveDir} ${qtyNum}${usdTag ? ` (${usdTag})` : ''} · 한도무관${tpTag}`,
                 );
             } else {
                 const lastBrkMsg = brkStatus?.symbolLastStatus?.message;

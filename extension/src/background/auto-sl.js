@@ -7,14 +7,13 @@ import {
     cancelOrdersSafe,
     createKeyedChaseHelper,
     placeGtxCloseWithRetry,
-    syncActiveOrderEvent,
+    reconcileTrackedOrder,
 } from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
 import {
     createActiveOrderRecord,
     createPositionTracker,
     createUiNotifier,
-    matchTrackedOrderEvent,
     runLockedPositionCommand,
 } from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
@@ -23,11 +22,12 @@ import {
     STALE_PRICE_MS,
     createModifyIdGenerator,
     createSettledOrderTracker,
+    isPostOnlyRejectError,
     isTerminalOrderStatus,
     positionKeyOf,
     splitPositionKey,
 } from '../core/chase.js';
-import { createSerialQueue, pickPosition } from '../core/watch.js';
+import { createKeyedCoalescer, createSerialQueue, pickPosition } from '../core/watch.js';
 import {
     GLOBAL_ALT_RULE_KEY,
     GLOBAL_BTC_RULE_KEY,
@@ -46,9 +46,15 @@ import {
 } from '../core/stop-loss.js';
 
 const STORAGE_KEY = 'autoSlConfig';
+const BACKUP_RECONCILE_MS = 5_000;
+const FULL_RECONCILE_INTERVAL_MS = 15_000;
+const SL_CHASE_SETTINGS = Object.freeze({ minIntervalMs: 300, maxPerMinute: 60 });
 
 let config = { rules: {}, baselines: {}, lastTrigger: null };
 let slSequence = 0;
+let backupTimer = null;
+let backupRunning = false;
+let lastFullReconcileAt = 0;
 
 const store = createPersistedStore(STORAGE_KEY, {
     onLoad: (saved) => {
@@ -68,19 +74,37 @@ const store = createPersistedStore(STORAGE_KEY, {
                 for (const [key, pos] of positions.entries()) {
                     const resolved = resolveRuleForPosition(config.rules, pos);
                     if (pos.symbol === symbol && resolved?.rule?.slEnabled) {
-                        enqueue(() => evaluateKey(key));
+                        evalCoalescer.schedule(key);
                     }
                 }
             },
-            onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
+            onBook: (symbol, book) => {
+                const now = Date.now();
+                for (const active of activeOrders.values()) {
+                    if (active?.symbol === symbol) active.lastBookAt = now;
+                }
+                chaseHelper.dispatchBook(symbol, book);
+            },
             onAccount: (updates) => enqueue(() => handleAccountPositions(updates)),
             onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onKeepalive: () => {
+                if (hasWatchTarget() && !backupRunning) {
+                    backupRunning = true;
+                    enqueue(() => runBackupWatchdog({ forceFull: true })).finally(() => {
+                        backupRunning = false;
+                    });
+                }
+            },
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
                     return enqueue(() => reconcileState());
                 }
             },
         });
+        if (hasWatchTarget()) {
+            syncBackupTimer();
+            enqueue(() => reconcileState());
+        }
     },
     getSnapshot: () => config,
 });
@@ -92,6 +116,7 @@ const { positions, latestPrices } = tracker;
 const activeOrders = new Map();
 const cooldowns = new Map();
 const cooldownTimers = new Map();
+const evalCoalescer = createKeyedCoalescer(enqueue, (key) => evaluateKey(key));
 const settledOrders = createSettledOrderTracker(200);
 const selfCancelingOrderIds = new Set();
 
@@ -103,9 +128,32 @@ function saveConfig() {
     return store.persist();
 }
 
-function wantsPrivate() {
-    if (activeOrders.size > 0) return true;
+function hasEnabledRules() {
     return Object.values(config.rules || {}).some((r) => Boolean(r?.slEnabled));
+}
+
+function hasWatchTarget() {
+    return activeOrders.size > 0 || hasEnabledRules();
+}
+
+function wantsPrivate() {
+    return hasWatchTarget();
+}
+
+function syncBackupTimer() {
+    const needed = hasWatchTarget();
+    if (needed && !backupTimer) {
+        backupTimer = setInterval(() => {
+            if (backupRunning || !hasWatchTarget()) return;
+            backupRunning = true;
+            enqueue(() => runBackupWatchdog()).finally(() => {
+                backupRunning = false;
+            });
+        }, BACKUP_RECONCILE_MS);
+    } else if (!needed && backupTimer) {
+        clearInterval(backupTimer);
+        backupTimer = null;
+    }
 }
 
 const ENTRY_GRACE_MS = 2_000;
@@ -179,10 +227,11 @@ function scheduleCooldownRecheck(key, cooldownSec) {
 }
 
 function registerActiveSlOrder(key, order, fallbackSide) {
+    const now = Date.now();
     activeOrders.set(key, createActiveOrderRecord(order, {
         fallbackSide,
         fallbackPositionSide: splitPositionKey(key).positionSide,
-        extras: { key },
+        extras: { key, placedAt: now, lastBookAt: now },
     }));
 }
 
@@ -219,6 +268,7 @@ async function runStopLossOrder({ position, rule }) {
         openOrders,
         symbol: position.symbol,
         positionSide: position.positionSide,
+        direction: position.direction,
         currentSize: position.sizeAbs,
         slQty: slice.quantity,
     });
@@ -238,6 +288,7 @@ async function runStopLossOrder({ position, rule }) {
     registerActiveSlOrder(key, placed.order, placed.orderSide);
     api.clearAccountCache();
     notifier.notify({ force: true });
+    syncBackupTimer();
     await watchService.syncStreams();
 
     return {
@@ -287,6 +338,7 @@ async function settleTerminalSlOrder({
         notifier.setStatus(`${symbol} 손절 체결 완료 (${effectiveQty} @ ${fillPrice || '-'})`);
         api.clearAccountCache();
         notifier.notify({ force: true });
+        syncBackupTimer();
         await watchService.syncStreams();
         if (rule.slEnabled) {
             scheduleCooldownRecheck(key, rule.slCooldown);
@@ -296,6 +348,7 @@ async function settleTerminalSlOrder({
 
     notifier.setStatus(`${symbol} 손절 주문 종료(${status})`);
     notifier.notify({ force: true });
+    syncBackupTimer();
     await watchService.syncStreams();
     if (rule.slEnabled && status !== 'CANCELED') {
         scheduleCooldownRecheck(key, rule.slCooldown);
@@ -310,20 +363,29 @@ const chaseHelper = createKeyedChaseHelper({
     enqueue,
     chaseLockName: 'sl-chase',
     abortLockName: 'sl-abort',
+    settings: SL_CHASE_SETTINGS,
     syncStreams: () => watchService.syncStreams(),
     onChased: (_key, { current, price }) => {
+        current.lastBookAt = Date.now();
         notifier.setStatus(`${current.symbol} 손절 Chase: → ${price}`);
         notifier.notify({ force: true });
+    },
+    onMissing: async (key, current) => {
+        notifier.setStatus(`${current?.symbol || key} 손절 주문이 거래소에서 종료되었습니다`);
+        notifier.notify({ force: true });
+        syncBackupTimer();
+        await reconcileState().catch(() => {});
     },
     onTerminal: (key, current, finalOrder) => settleTerminalSlOrder({
         key,
         symbol: current.symbol,
         positionSide: current.positionSide,
         side: current.side,
-        orderId: current.orderId,
+        orderId: finalOrder?.orderId ?? current.orderId,
         status: finalOrder.status,
         price: finalOrder?.price ?? current.price,
         avgPrice: finalOrder?.avgPrice,
+        lastPrice: finalOrder?.lastPrice,
         executedQty: finalOrder?.executedQty ?? current.executedQty,
     }),
 });
@@ -369,18 +431,27 @@ async function evaluateKey(key) {
     try {
         const result = await exec.operationLock.run('sl-auto', async () => {
             if (activeOrders.has(key)) return null;
-            const freshPos = await tracker.refreshFreshPosition(key, {
-                onMissing: () => {
-                    positionOpenedAt.delete(key);
-                    setBaselineFor(key, '0');
-                },
-            });
+            const [freshPos, confirmPayload] = await Promise.all([
+                tracker.refreshFreshPosition(key, {
+                    onMissing: () => {
+                        positionOpenedAt.delete(key);
+                        setBaselineFor(key, '0');
+                    },
+                }),
+                rule.slBasis === 'LAST'
+                    ? api.tickerPrice(pos.symbol).catch(() => null)
+                    : api.markPrice(pos.symbol).catch(() => null),
+            ]);
             if (!freshPos) return null;
 
-            const confirmPrice = rule.slBasis === 'LAST'
-                ? (await api.tickerPrice(freshPos.symbol))?.price
-                : (await api.markPrice(freshPos.symbol))?.markPrice;
-            if (!confirmPrice) return null;
+            const wsFallback = (priceAt && Date.now() - priceAt <= 3_000) ? refPrice : null;
+            const confirmPrice = (rule.slBasis === 'LAST'
+                ? confirmPayload?.price
+                : confirmPayload?.markPrice) || wsFallback;
+            if (!confirmPrice) {
+                scheduleCooldownRecheck(key, 1);
+                return null;
+            }
 
             const recheck = shouldTriggerStopLoss({
                 position: freshPos,
@@ -405,6 +476,8 @@ async function evaluateKey(key) {
                 };
                 await saveConfig().catch(() => {});
                 placed.message = `${placed.message} [진입 ${freshPos.entryPrice} · ${rule.slBasis} ${confirmPrice} · PnL ${recheck.pnl}$ ≤ -${rule.slLoss}$]`;
+            } else if (placed?.kind === 'REJECTED' && !activeOrders.has(key)) {
+                scheduleCooldownRecheck(key, 1);
             }
             return placed;
         });
@@ -412,42 +485,41 @@ async function evaluateKey(key) {
             notifier.setStatus(result.message);
         }
     } catch (error) {
-        if (error instanceof MutexBusyError) {
+        if (error instanceof MutexBusyError || isPostOnlyRejectError(error)) {
+            if (isPostOnlyRejectError(error)) {
+                notifier.setStatus(`자동 손절 호가 경합(-5022, ${pos.symbol}) → 1초 후 즉시 재시도`);
+            }
             scheduleCooldownRecheck(key, 1);
         } else {
             notifier.setStatus(`자동 손절 오류(${pos.symbol}): ${error.message}`);
-            scheduleCooldownRecheck(key, Math.max(5, Number(rule.slCooldown) || 10));
+            scheduleCooldownRecheck(key, Math.min(5, Math.max(2, Number(rule.slCooldown) || 5)));
         }
     }
 }
 
 async function handleOrderEvent(order) {
+    const ev = await chaseHelper.handleOrderEvent(order);
+    if (ev.matched) return;
+
     const cid = order?.c;
     const orderId = String(order?.i ?? '');
-    const matched = matchTrackedOrderEvent(order, activeOrders.entries());
-    let matchedKey = matched?.key || null;
-    if (!matchedKey && !isManagedStopLossOrder({ c: cid })) return;
-    if (!matchedKey) {
-        matchedKey = order?.s ? positionKeyOf(order.s, order.ps || 'BOTH') : null;
-    }
+    if (!isManagedStopLossOrder({ c: cid })) return;
+    const matchedKey = order?.s ? positionKeyOf(order.s, order.ps || 'BOTH') : null;
     if (!matchedKey) return;
 
-    const active = activeOrders.get(matchedKey) || null;
     const status = order?.X;
-    if (active) syncActiveOrderEvent(active, order);
-
     if (isTerminalOrderStatus(status)) {
         await settleTerminalSlOrder({
             key: matchedKey,
-            symbol: active?.symbol || order?.s || splitPositionKey(matchedKey).symbol,
-            positionSide: active?.positionSide || order?.ps || splitPositionKey(matchedKey).positionSide || 'BOTH',
-            side: active?.side || order?.S || null,
+            symbol: order?.s || splitPositionKey(matchedKey).symbol,
+            positionSide: order?.ps || splitPositionKey(matchedKey).positionSide || 'BOTH',
+            side: order?.S || null,
             orderId,
             status,
-            price: order?.p ?? active?.price,
+            price: order?.p ?? null,
             avgPrice: order?.ap,
             lastPrice: order?.L,
-            executedQty: order?.z ?? active?.executedQty,
+            executedQty: order?.z ?? '0',
         });
     }
 }
@@ -483,6 +555,105 @@ async function handleAccountPositions(rawUpdates) {
     }
 }
 
+async function seedStalePricesViaRest(keys) {
+    const needed = new Map();
+    const now = Date.now();
+    const staleThresholdMs = Math.floor(STALE_PRICE_MS / 2);
+    for (const key of keys) {
+        const pos = positions.get(key);
+        if (!pos?.symbol) continue;
+        const rule = resolveRuleForPosition(config.rules, pos)?.rule;
+        if (!rule?.slEnabled) continue;
+        const basis = rule.slBasis === 'LAST' ? 'LAST' : 'MARK';
+        const bag = latestPrices.get(pos.symbol) || {};
+        const at = basis === 'LAST' ? bag.lastAt : bag.markAt;
+        const val = basis === 'LAST' ? bag.LAST : bag.MARK;
+        if (!val || !at || (now - at) > staleThresholdMs) {
+            if (!needed.has(pos.symbol)) needed.set(pos.symbol, new Set());
+            needed.get(pos.symbol).add(basis);
+        }
+    }
+    await Promise.all([...needed.entries()].map(async ([symbol, bases]) => {
+        const [lastRes, markRes] = await Promise.all([
+            bases.has('LAST') ? api.tickerPrice(symbol).catch(() => null) : Promise.resolve(null),
+            bases.has('MARK') ? api.markPrice(symbol).catch(() => null) : Promise.resolve(null),
+        ]);
+        const update = {};
+        if (lastRes?.price) update.LAST = lastRes.price;
+        if (markRes?.markPrice) update.MARK = markRes.markPrice;
+        if (Object.keys(update).length) tracker.updatePrice(symbol, update);
+    }));
+}
+
+async function reconcileActiveSlOrders({ publicLive = true } = {}) {
+    const now = Date.now();
+    for (const [key, entry] of [...activeOrders.entries()]) {
+        await reconcileTrackedOrder({
+            symbol: entry.symbol,
+            entry,
+            onTerminal: (cur, actual) => settleTerminalSlOrder({
+                key,
+                symbol: cur.symbol,
+                positionSide: cur.positionSide,
+                side: cur.side,
+                orderId: actual.orderId ?? cur.orderId,
+                status: actual.status,
+                price: actual.price ?? cur.price,
+                avgPrice: actual.avgPrice,
+                executedQty: actual.executedQty ?? cur.executedQty,
+            }),
+            onMissing: async (cur) => {
+                if (activeOrders.get(key)?.orderId === cur.orderId) {
+                    activeOrders.delete(key);
+                }
+                syncBackupTimer();
+                notifier.setStatus(`${cur.symbol} 손절 주문이 거래소에서 종료되었습니다`);
+                notifier.notify({ force: true });
+            },
+        });
+        const stillOpen = activeOrders.get(key);
+        if (!stillOpen) continue;
+        const staleBook = !publicLive || (now - (stillOpen.lastBookAt || stillOpen.placedAt || 0) >= 3_000);
+        if (staleBook) {
+            const book = await api.bookTicker(stillOpen.symbol).catch(() => null);
+            if (book?.bidPrice && book?.askPrice) {
+                stillOpen.lastBookAt = Date.now();
+                await chaseHelper.chaseForKey(key, { bid: book.bidPrice, ask: book.askPrice });
+            }
+        }
+    }
+}
+
+async function runBackupWatchdog({ forceFull = false } = {}) {
+    if (!hasWatchTarget() || !(await hasCredentials())) return;
+    const streams = watchService.streamStates();
+    const marketLive = streams?.market?.state === 'LIVE';
+    const privateLive = streams?.private?.state === 'LIVE';
+    const publicLive = streams?.public?.state === 'LIVE';
+    const now = Date.now();
+
+    if (activeOrders.size > 0) {
+        await reconcileActiveSlOrders({ publicLive });
+    }
+
+    const needsFull = forceFull
+        || !privateLive
+        || !marketLive
+        || (positions.size === 0 && hasEnabledRules())
+        || (now - lastFullReconcileAt >= FULL_RECONCILE_INTERVAL_MS);
+
+    if (needsFull) {
+        await reconcileState();
+        return;
+    }
+
+    const activeKeys = [...positions.keys()];
+    await seedStalePricesViaRest(activeKeys);
+    for (const key of activeKeys) {
+        await evaluateKey(key);
+    }
+}
+
 async function reconcileState() {
     await ensureReady();
     if (!(await hasCredentials())) return;
@@ -490,6 +661,7 @@ async function reconcileState() {
         .filter(([, rule]) => Boolean(rule?.slEnabled))
         .map(([key]) => key);
     if (!enabledKeys.length && activeOrders.size === 0) return;
+    lastFullReconcileAt = Date.now();
 
     const rawPositions = await api.positionRiskFresh().catch(() => null);
     const activeMatchedKeys = [];
@@ -513,6 +685,16 @@ async function reconcileState() {
                 setBaselineFor(key, '0');
             }
         }
+    } else {
+        for (const [key, pos] of positions.entries()) {
+            const resolved = resolveRuleForPosition(config.rules, pos);
+            if (resolved?.rule?.slEnabled) activeMatchedKeys.push(key);
+        }
+    }
+
+    const publicLive = watchService.streamStates()?.public?.state === 'LIVE';
+    if (activeOrders.size > 0) {
+        await reconcileActiveSlOrders({ publicLive });
     }
 
     const symbolsToCheck = [...new Set([
@@ -527,7 +709,9 @@ async function reconcileState() {
             if (!activeOrders.has(key)) registerActiveSlOrder(key, order, order.side);
         }
     }
-    await watchService.syncStreams();
+    await seedStalePricesViaRest(activeMatchedKeys);
+    syncBackupTimer();
+    await watchService.syncStreams().catch(() => {});
     for (const key of activeMatchedKeys) {
         await evaluateKey(key);
     }
@@ -548,6 +732,7 @@ export async function setConfig({ rules } = {}) {
 
     config = { ...config, rules: nextRules };
     await saveConfig();
+    syncBackupTimer();
     await watchService.syncStreams();
 
     if (newlyEnabled.length) {

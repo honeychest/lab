@@ -545,7 +545,7 @@ export function buildAccumView({
                         `예상 기준선(${ctxInt} ${ctxPreview.sampleCount}봉 ${bound} ${formatPriceHint(targetLevel)}) · 현재 ${ctxPreview.close ?? '-'} (${pass ? '진입권' : '대기'})`,
                     );
                 } else {
-                    volContextLine.textContent = `예상 기준선(${ctxInt} ${ctxBarsCount}봉) 조회 중...`;
+                    setRichText(volContextLine, `예상 기준선(${ctxInt} ${ctxBarsCount}봉) 조회 중...`);
                 }
             } else {
                 volContextLine.hidden = true;
@@ -587,7 +587,8 @@ export function buildAccumView({
         const otherVol = (volStatus?.activeJobs || []).filter((j) => j.symbol !== state.symbol || j.direction !== selectedDir);
         volOtherJobs.hidden = otherVol.length === 0;
         if (otherVol.length) {
-            volOtherJobs.textContent = `함께 감시 중: ${otherVol.map((j) => `${j.symbol} ${j.direction}(${j.executedCount}/${j.config.maxCount})`).join(', ')}`;
+            const otherText = `함께 감시 중: ${otherVol.map((j) => `${j.symbol} ${j.direction}(${j.executedCount}/${j.config.maxCount})`).join(', ')}`;
+            if (volOtherJobs.textContent !== otherText) volOtherJobs.textContent = otherText;
         }
         const scopedStatus = volJob?.lastStatusMessage
             || volStatus?.symbolLastStatus?.message

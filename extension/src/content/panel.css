@@ -396,6 +396,10 @@
     background: #12161c;
 }
 
+.auto-field.span-2 {
+    grid-column: 1 / -1;
+}
+
 .auto-field-label {
     color: #848e9c;
     font-size: 11px;
@@ -580,4 +584,135 @@
     line-height: 1.4;
     color: #cbd5e1;
     font-variant-numeric: tabular-nums;
+}
+
+.gtx-quote-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 1px solid #2b3139;
+    border-radius: 4px;
+    background: #101419;
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+}
+
+.gtx-quote-bid {
+    color: #0ecb81;
+    font-weight: 700;
+}
+
+.gtx-quote-ask {
+    color: #f6465d;
+    font-weight: 700;
+}
+
+.gtx-quote-spread {
+    color: #848e9c;
+}
+
+/* A. 지정가 GTX 카드: 차분한 스카이블루 점선 테마 */
+.gtx-card-fixed {
+    border: 1px dashed rgba(56, 189, 248, 0.55);
+    border-left: 4px solid #38bdf8;
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.08), rgba(16, 20, 25, 0.96));
+}
+
+.gtx-title-fixed {
+    color: #7dd3fc;
+}
+
+.gtx-badge-fixed {
+    border-color: rgba(56, 189, 248, 0.65);
+    background: #0c2233;
+    color: #38bdf8;
+}
+
+.gtx-fixed-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+}
+
+.gtx-fixed-price-field {
+    flex: 1 1 auto;
+}
+
+.gtx-fixed-price-field input {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 72px;
+}
+
+.gtx-fill-btn {
+    white-space: nowrap;
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+    background: #101d2b;
+}
+
+.gtx-btn-fixed {
+    padding: 7px 10px;
+    border: 1px solid #38bdf8;
+    background: #0f273c;
+    color: #bae6fd;
+    font-weight: 700;
+}
+
+/* B. 1호가 즉시 GTX 카드: 선명한 골드 고대비 테마 */
+.gtx-card-bbo {
+    border: 1px solid rgba(240, 185, 11, 0.78);
+    border-left: 4px solid #f0b90b;
+    background: linear-gradient(180deg, rgba(240, 185, 11, 0.13), rgba(22, 19, 12, 0.97));
+}
+
+.gtx-title-bbo {
+    color: #f0b90b;
+}
+
+.gtx-badge-bbo {
+    border-color: #f0b90b;
+    background: #f0b90b;
+    color: #12161c;
+    font-weight: 800;
+}
+
+.gtx-bbo-preview {
+    padding: 6px 8px;
+    border: 1px solid rgba(240, 185, 11, 0.32);
+    border-radius: 4px;
+    background: rgba(18, 22, 28, 0.85);
+    color: #fde68a;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.gtx-chase-check {
+    color: #eaecef;
+    font-size: 11px;
+}
+
+.gtx-bbo-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.gtx-btn-bbo {
+    flex: 1 1 auto;
+    padding: 8px 10px;
+    border: 1px solid #f0b90b;
+    background: #f0b90b;
+    color: #12161c;
+    font-weight: 800;
+}
+
+.gtx-stop-btn {
+    white-space: nowrap;
+    border-color: #f6465d;
+    background: #2b1216;
+    color: #f6465d;
+    font-weight: 700;
 }

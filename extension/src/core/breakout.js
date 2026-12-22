@@ -5,8 +5,10 @@ import * as D from './decimal.js';
 import { buildPrefixedOrderId, hasOrderPrefix } from './chase.js';
 import {
     BREAKOUT_PREFIX,
+    BREAKOUT_TP_PREFIX,
     alignEntryQuantity,
     buildManagedLimitOrderParams,
+    computeUnitDelta,
     directionJobKey,
     resolveMakerQuotePrice,
 } from './order-strategy.js';
@@ -23,6 +25,111 @@ export function breakoutClientOrderId(seq = 0, now = Date.now()) {
 
 export function isManagedBreakoutOrder(order) {
     return hasOrderPrefix(order, BREAKOUT_PREFIX);
+}
+
+export function breakoutTpClientOrderId(seq = 0, now = Date.now()) {
+    return buildPrefixedOrderId(BREAKOUT_TP_PREFIX, seq, now);
+}
+
+export function isManagedBreakoutTpOrder(order) {
+    return hasOrderPrefix(order, BREAKOUT_TP_PREFIX);
+}
+
+export function computeBreakoutTpPrice({ direction, fillPrice, tpGap, tpUnit = 'USD', rules }) {
+    if (!['LONG', 'SHORT'].includes(direction)) {
+        return { ok: false, reason: '방향이 올바르지 않습니다' };
+    }
+    if (!rules?.tickSize) {
+        return { ok: false, reason: '심볼 호가단위가 없습니다' };
+    }
+    let base;
+    let gap;
+    let tickSize;
+    let priceDecimals;
+    try {
+        base = D.fromString(String(fillPrice ?? '').trim());
+        gap = D.fromString(String(tpGap ?? '').trim());
+        tickSize = D.fromString(rules.tickSize);
+        priceDecimals = D.decimalsOf(rules.tickSize);
+    } catch {
+        return { ok: false, reason: '익절 기준 가격·갭 형식이 올바르지 않습니다' };
+    }
+    if (base <= 0n || gap <= 0n || tickSize <= 0n) {
+        return { ok: false, reason: '체결가와 익절 갭은 0보다 커야 합니다' };
+    }
+    const unit = String(tpUnit || '').toUpperCase() === 'PCT' ? 'PCT' : 'USD';
+    const delta = computeUnitDelta({ baseScaled: base, deltaScaled: gap, unit });
+    const rawTarget = direction === 'LONG' ? base + delta : base - delta;
+    if (rawTarget <= 0n) {
+        return { ok: false, reason: '계산된 돌파 익절 목표가가 0 이하입니다' };
+    }
+    const target = direction === 'LONG' ? D.ceilToStep(rawTarget, tickSize) : D.floorToStep(rawTarget, tickSize);
+    if (target <= 0n) {
+        return { ok: false, reason: '양자화된 돌파 익절 목표가가 0 이하입니다' };
+    }
+    return {
+        ok: true,
+        price: D.format(target, priceDecimals),
+    };
+}
+
+export function buildBreakoutTpOrderParams({
+    symbol,
+    positionSide = 'BOTH',
+    direction,
+    quantity,
+    fillPrice,
+    tpGap,
+    tpUnit = 'USD',
+    rules,
+    markPrice = null,
+    clientOrderId = null,
+}) {
+    if (!rules?.stepSize || !rules?.minQty) {
+        return { ok: false, reason: '심볼 수량 규칙이 없습니다' };
+    }
+    const priced = computeBreakoutTpPrice({ direction, fillPrice, tpGap, tpUnit, rules });
+    if (!priced.ok) return priced;
+
+    let alignedQtyStr;
+    try {
+        const rawQty = D.fromString(String(quantity ?? '').trim());
+        const stepSize = D.fromString(rules.stepSize);
+        const minQty = D.fromString(rules.minQty);
+        const qtyDecimals = D.decimalsOf(rules.stepSize);
+        const aligned = D.floorToStep(rawQty, stepSize);
+        if (aligned <= 0n || aligned < minQty) {
+            return { ok: false, reason: `청산 가능 수량(${rules.minQty}) 미만입니다` };
+        }
+        alignedQtyStr = D.format(aligned, qtyDecimals);
+    } catch {
+        return { ok: false, reason: '돌파 체결 수량을 읽을 수 없습니다' };
+    }
+
+    const built = buildManagedLimitOrderParams({
+        intent: 'CLOSE',
+        symbol,
+        positionSide,
+        direction,
+        quantity: alignedQtyStr,
+        price: priced.price,
+        rules,
+        markPrice,
+        timeInForce: 'GTX',
+        allowGtcFallback: true,
+        requireMinNotional: false,
+        reduceOnlyOnOneWay: true,
+        clientOrderId: clientOrderId || breakoutTpClientOrderId(),
+        clientOrderPrefix: BREAKOUT_TP_PREFIX,
+    });
+    if (!built.ok) return built;
+    return {
+        ok: true,
+        price: priced.price,
+        quantity: alignedQtyStr,
+        orderSide: built.orderSide,
+        params: built.params,
+    };
 }
 
 export function breakoutEntryPrice({ direction, bidPrice, askPrice, rules, tickOffset = 0 }) {
@@ -91,6 +198,12 @@ export function normalizeBreakoutConfig(raw = {}) {
         ? DEFAULT_CANCEL_GAP_USD
         : Number(rawGap);
     const cancelGapUsd = Number.isFinite(parsedGap) ? Math.max(0, parsedGap) : DEFAULT_CANCEL_GAP_USD;
+    const rawTpGap = typeof raw.tpGap === 'string' ? raw.tpGap.trim() : raw.tpGap;
+    const parsedTpGap = (rawTpGap === '' || rawTpGap === null || rawTpGap === undefined)
+        ? 0
+        : Number(rawTpGap);
+    const tpGap = Number.isFinite(parsedTpGap) && parsedTpGap > 0 ? parsedTpGap : 0;
+    const tpUnit = String(raw.tpUnit || '').toUpperCase() === 'PCT' ? 'PCT' : 'USD';
     const parsedStart = Number(raw.startPrice);
     const startPrice = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0;
     const triggerMode = raw.triggerMode === 'BELOW'
@@ -105,6 +218,8 @@ export function normalizeBreakoutConfig(raw = {}) {
         targetPrice,
         quantity,
         cancelGapUsd,
+        tpGap,
+        tpUnit,
         triggerMode,
         startPrice,
     };

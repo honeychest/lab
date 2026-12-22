@@ -103,3 +103,32 @@ test('진행 중 손절 주문과 충돌 익절 주문(chs-tp)을 정확히 찾�
     });
     assert.deepEqual(toCancel.map((o) => o.orderId), ['2']);
 });
+
+test('손절 시 돌파 전용 익절(chs-btp)과 수동 reduceOnly/청산 주문까지 수량 충돌 시 함께 정리한다', () => {
+    const orders = [
+        { symbol: 'BTCUSDC', orderId: '10', clientOrderId: 'chs-btp-1', side: 'SELL', positionSide: 'BOTH', origQty: '0.600', executedQty: '0', status: 'NEW' },
+        { symbol: 'BTCUSDC', orderId: '11', clientOrderId: 'manual-ro', side: 'SELL', positionSide: 'BOTH', reduceOnly: true, origQty: '0.400', executedQty: '0', status: 'NEW' },
+        { symbol: 'BTCUSDC', orderId: '12', clientOrderId: 'manual-entry', side: 'BUY', positionSide: 'BOTH', reduceOnly: false, origQty: '0.500', executedQty: '0', status: 'NEW' },
+    ];
+    // 0.6 + 0.4 + 0.2 = 1.2 > 1.0 이므로 청산 주문(10, 11) 모두 취소 대상, 매수 진입(12)은 보존
+    const conflict = findTpOrdersToCancelForSl({
+        openOrders: orders,
+        symbol: 'BTCUSDC',
+        positionSide: 'BOTH',
+        direction: 'LONG',
+        currentSize: '1.000',
+        slQty: '0.200',
+    });
+    assert.deepEqual(conflict.map((o) => o.orderId), ['10', '11']);
+
+    // 잔여 한도 내(0.6 + 0.2 = 0.8 <= 1.0)면 기존 익절 주문 유지
+    const noConflict = findTpOrdersToCancelForSl({
+        openOrders: [orders[0]],
+        symbol: 'BTCUSDC',
+        positionSide: 'BOTH',
+        direction: 'LONG',
+        currentSize: '1.000',
+        slQty: '0.200',
+    });
+    assert.deepEqual(noConflict, []);
+});

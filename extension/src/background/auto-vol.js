@@ -10,10 +10,9 @@ import {
     createKeyedChaseHelper,
     placeGtxWithOffsets,
     reconcileTrackedOrder,
-    syncActiveOrderEvent,
 } from './chase-runner.js';
 import { createPersistedStore } from './storage-state.js';
-import { createUiNotifier, hydrateKeyedEntries, createActiveOrderRecord, matchTrackedOrderEvent } from './strategy-runtime.js';
+import { createUiNotifier, hydrateKeyedEntries, createActiveOrderRecord } from './strategy-runtime.js';
 import { toSymbolRules } from '../core/filters.js';
 import { MutexBusyError } from '../core/mutex.js';
 import {
@@ -25,7 +24,7 @@ import {
     resolvePositionDirection,
 } from '../core/chase.js';
 import { parseAccountUpdatePositions } from '../core/take-profit.js';
-import { createSerialQueue } from '../core/watch.js';
+import { createKeyedCoalescer, createSerialQueue } from '../core/watch.js';
 import {
     DEFAULT_VOL_BASELINE_BARS,
     MAX_VOL_BASELINE_BARS,
@@ -66,6 +65,20 @@ const guardBlockedUntil = new Map();
 const orderReconcileAt = new Map();
 const positionReconcileAt = new Map();
 const notifier = createUiNotifier({ throttleMs: UI_NOTIFY_THROTTLE_MS });
+const priceCoalescer = createKeyedCoalescer(
+    enqueue,
+    (sym, batch) => handlePrice(sym, batch?.prices, batch),
+    {
+        merge: (prev, prices) => {
+            const lastPrice = Number(prices?.LAST);
+            return {
+                prices,
+                minLast: prev ? Math.min(prev.minLast, lastPrice) : lastPrice,
+                maxLast: prev ? Math.max(prev.maxLast, lastPrice) : lastPrice,
+            };
+        },
+    },
+);
 
 let savedConfigs = {};
 let orderSeq = 0;
@@ -115,9 +128,26 @@ const store = createPersistedStore(STORAGE_KEY, {
             marketStreams,
             publicStreams,
             onKline: (symbol, kline) => enqueue(() => handleKline(symbol, kline)),
-            onPrice: (symbol, prices) => enqueue(() => handlePrice(symbol, prices)),
+            onPrice: (symbol, prices) => {
+                const cleanSymbol = normalizeSymbol(symbol);
+                const lastPrice = Number(prices?.LAST);
+                if (!cleanSymbol || !(lastPrice > 0)) return;
+                orderPrices.set(cleanSymbol, lastPrice);
+                for (const job of jobs.values()) {
+                    if (!job.liveCandle) continue;
+                    const signalSym = job.config.signalSymbol || job.config.symbol;
+                    const matchesOrderSym = job.config.symbol === cleanSymbol;
+                    const matchesFlashSym = signalSym === cleanSymbol && (job.config.flashVal || 0) > 0;
+                    if (matchesOrderSym || matchesFlashSym) {
+                        priceCoalescer.schedule(cleanSymbol, prices);
+                        break;
+                    }
+                }
+            },
             onBook: (symbol, book) => chaseHelper.dispatchBook(symbol, book),
-            onOrder: (order) => enqueue(() => handleOrderEvent(order)),
+            onOrder: (order) => enqueue(() => chaseHelper.handleOrderEvent(order, {
+                onNonTerminal: () => notifyUi({ force: true }),
+            })),
             onAccount: (account) => enqueue(() => handleAccountUpdate(account)),
             onReconnect: (name) => {
                 if (name === 'private' || name === 'market') {
@@ -641,7 +671,7 @@ const chaseHelper = createKeyedChaseHelper({
         notifyUi({ force: true });
     },
     onTerminal: (jobKey, current, finalOrder) => settleTerminalVolOrder(jobKey, {
-        orderId: current.orderId,
+        orderId: finalOrder?.orderId ?? current.orderId,
         status: finalOrder.status,
         executedQty: finalOrder.executedQty ?? current.origQty,
         avgPrice: finalOrder.avgPrice,
@@ -784,11 +814,13 @@ async function reconcileSingleActiveOrder(jobKey) {
     }
 }
 
-function handlePrice(symbol, prices) {
+function handlePrice(symbol, prices, batch = null) {
     const cleanSymbol = normalizeSymbol(symbol);
     const lastPrice = Number(prices?.LAST);
     if (!cleanSymbol || !(lastPrice > 0)) return;
     orderPrices.set(cleanSymbol, lastPrice);
+    const batchHigh = batch?.maxLast > lastPrice ? batch.maxLast : lastPrice;
+    const batchLow = batch?.minLast < lastPrice ? batch.minLast : lastPrice;
     for (const [jobKey, job] of [...jobs.entries()]) {
         if (!job.liveCandle) continue;
         const signalSym = job.config.signalSymbol || job.config.symbol;
@@ -797,8 +829,8 @@ function handlePrice(symbol, prices) {
         if (!matchesOrderSym && !matchesFlashSym) continue;
         if (matchesFlashSym) {
             job.liveCandle.close = lastPrice;
-            if (lastPrice > job.liveCandle.high) job.liveCandle.high = lastPrice;
-            if (lastPrice < job.liveCandle.low) job.liveCandle.low = lastPrice;
+            if (batchHigh > job.liveCandle.high) job.liveCandle.high = batchHigh;
+            if (batchLow < job.liveCandle.low) job.liveCandle.low = batchLow;
             job.liveCandle.updatedAt = Date.now();
         }
         const result = computeJobEvaluation(job, { isClosed: false });
@@ -811,28 +843,6 @@ function handlePrice(symbol, prices) {
             void enqueue(() => placeVolEntryOrder(jobKey, job.liveCandle.openTime, triggerKind));
         }
     }
-}
-
-async function handleOrderEvent(order) {
-    const symbol = normalizeSymbol(order?.s);
-    if (!symbol) return;
-    const matched = matchTrackedOrderEvent(
-        order,
-        [...jobs.entries()].filter(([, job]) => job.config.symbol === symbol).map(([k, job]) => [k, job.activeOrder]),
-    );
-    if (!matched) return;
-    const { key: jobKey, active, orderId: id } = matched;
-    if (syncActiveOrderEvent(active, order)) {
-        await settleTerminalVolOrder(jobKey, {
-            orderId: id,
-            status: order.X,
-            executedQty: order.z ?? active.executedQty,
-            avgPrice: order.ap,
-            price: order.p ?? active.price,
-        });
-        return;
-    }
-    notifyUi({ force: true });
 }
 
 function handleAccountUpdate(account) {

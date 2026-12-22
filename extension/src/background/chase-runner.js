@@ -2,6 +2,7 @@
 
 import * as api from './binance.js';
 import * as exec from './execution.js';
+import { matchTrackedOrderEvent } from './strategy-runtime.js';
 import { MutexBusyError } from '../core/mutex.js';
 import { buildStopLossOrderParams, makerClosePrice } from '../core/stop-loss.js';
 import { shouldModify } from '../core/watch.js';
@@ -14,6 +15,7 @@ import {
     isOrderAlreadyGoneError,
     isPostOnlyRejectError,
     isTerminalOrderStatus,
+    normalizeSymbol,
 } from '../core/chase.js';
 
 function sleep(ms) {
@@ -398,9 +400,49 @@ export function createKeyedChaseHelper({
         }
     }
 
+    /** 추적 중인 주문에 대한 ORDER_TRADE_UPDATE 이벤트를 매칭·동기화·종결 정산까지 일괄 라우팅한다. */
+    async function handleOrderEvent(order, {
+        ignoreSelfCanceled = false,
+        onMatch = null,
+        onNonTerminal = null,
+    } = {}) {
+        const rawId = String(order?.i ?? order?.orderId ?? '');
+        if (ignoreSelfCanceled && rawId && selfCancelingOrderIds.has(rawId) && isTerminalOrderStatus(order?.X)) {
+            selfCancelingOrderIds.delete(rawId);
+            return { handled: true, selfCanceled: true, matched: false, terminal: true };
+        }
+        const symbol = normalizeSymbol(order?.s);
+        const candidates = symbol
+            ? [...entriesOf()].filter(([, active]) => !active?.symbol || active.symbol === symbol)
+            : [...entriesOf()];
+        const matched = matchTrackedOrderEvent(order, candidates);
+        if (!matched) {
+            return { handled: false, selfCanceled: false, matched: false, terminal: false };
+        }
+        const { key, active, orderId } = matched;
+        const resolvedId = orderId || active.orderId;
+        await onMatch?.(key, active, order, resolvedId);
+        if (syncActiveOrderEvent(active, order)) {
+            await onTerminal?.(key, active, {
+                orderId: resolvedId,
+                status: order.X,
+                executedQty: order.z ?? active.executedQty,
+                avgPrice: order.ap,
+                price: order.p ?? active.price,
+                lastPrice: order.L,
+                side: order.S ?? active.side,
+                rawOrder: order,
+            });
+            return { handled: true, selfCanceled: false, matched: true, terminal: true, key, active, orderId: resolvedId };
+        }
+        await onNonTerminal?.(key, active, order, resolvedId);
+        return { handled: true, selfCanceled: false, matched: true, terminal: false, key, active, orderId: resolvedId };
+    }
+
     return {
         chaseForKey,
         abortForKey,
         dispatchBook,
+        handleOrderEvent,
     };
 }

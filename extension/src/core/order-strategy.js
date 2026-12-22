@@ -3,12 +3,14 @@
 
 import * as D from './decimal.js';
 import { checkLevel, checkPercentPrice, checkSymbolTradable } from './filters.js';
-import { buildPrefixedOrderId, normalizeSymbol } from './chase.js';
+import { buildPrefixedOrderId, hasOrderPrefix, normalizeSymbol } from './chase.js';
 
 export const TP_PREFIX = 'chs-tp-';
 export const SL_PREFIX = 'chs-sl-';
 export const VOL_PREFIX = 'chs-vol-';
 export const BREAKOUT_PREFIX = 'chs-brk-';
+export const BREAKOUT_TP_PREFIX = 'chs-btp-';
+export const MANUAL_GTX_PREFIX = 'chs-gtx-';
 
 /**
  * 포지션 의도(ENTRY 진입 | CLOSE 청산)와 방향(LONG | SHORT)에 따른
@@ -232,5 +234,82 @@ export function buildManagedLimitOrderParams({
         ok: true,
         orderSide: strategy.orderSide,
         params,
+    };
+}
+
+export function isManagedManualGtxOrder(order) {
+    return hasOrderPrefix(order, MANUAL_GTX_PREFIX);
+}
+
+export function manualGtxClientOrderId(seq = 0, now = Date.now()) {
+    return buildPrefixedOrderId(MANUAL_GTX_PREFIX, seq, now);
+}
+
+/** 수동 GTX 지정가 가격을 심볼 호가단위(tickSize)에 맞게 Maker 안전 방향(매수 내림·매도 올림)으로 정렬한다. */
+export function alignOrderPrice({ price, intent = 'ENTRY', direction = 'LONG', rules }) {
+    const strategy = quoteStrategyFor(intent, direction);
+    if (!strategy) return { ok: false, reason: '주문 구분 또는 방향이 올바르지 않습니다' };
+    if (!rules?.tickSize) return { ok: false, reason: '심볼 호가단위가 없습니다' };
+
+    let parsed;
+    let tickSize;
+    let priceDecimals;
+    try {
+        parsed = D.fromString(String(price ?? '').trim());
+        tickSize = D.fromString(rules.tickSize);
+        priceDecimals = D.decimalsOf(rules.tickSize);
+    } catch {
+        return { ok: false, reason: '주문 가격을 읽을 수 없습니다' };
+    }
+    if (parsed <= 0n || tickSize <= 0n) return { ok: false, reason: '주문 가격은 0보다 커야 합니다' };
+
+    const aligned = strategy.roundFn(parsed, tickSize);
+    if (aligned <= 0n) return { ok: false, reason: '정렬된 가격이 0 이하입니다' };
+    return {
+        ok: true,
+        price: D.format(aligned, priceDecimals),
+    };
+}
+
+/** 수동 Post-Only(GTX 고정, GTC 폴백 불가) 주문 파라미터를 생성한다. */
+export function buildManualGtxOrderParams({
+    intent = 'ENTRY',
+    symbol,
+    positionSide = 'BOTH',
+    direction,
+    quantity,
+    price,
+    rules,
+    markPrice = null,
+    clientOrderId = null,
+}) {
+    const qtyCheck = alignEntryQuantity({ quantity, rules });
+    if (!qtyCheck.ok) return qtyCheck;
+    const priceCheck = alignOrderPrice({ price, intent, direction, rules });
+    if (!priceCheck.ok) return priceCheck;
+
+    const built = buildManagedLimitOrderParams({
+        intent,
+        symbol,
+        positionSide,
+        direction,
+        quantity: qtyCheck.quantity,
+        price: priceCheck.price,
+        rules,
+        markPrice,
+        timeInForce: 'GTX',
+        allowGtcFallback: false,
+        requireMinNotional: intent === 'ENTRY',
+        reduceOnlyOnOneWay: intent === 'CLOSE',
+        clientOrderId: clientOrderId || manualGtxClientOrderId(),
+        clientOrderPrefix: MANUAL_GTX_PREFIX,
+    });
+    if (!built.ok) return built;
+    return {
+        ok: true,
+        price: priceCheck.price,
+        quantity: qtyCheck.quantity,
+        orderSide: built.orderSide,
+        params: built.params,
     };
 }

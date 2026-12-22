@@ -7,6 +7,30 @@ import { MutexBusyError } from '../core/mutex.js';
 import { splitPositionKey } from '../core/chase.js';
 import { pickPosition } from '../core/watch.js';
 
+const breakoutTpPriorityUntil = new Map();
+
+/** 돌파 주문 체결 및 전용 익절(chs-btp) 등록 중 auto-tp 합산을 잠시 유예한다. */
+export function claimBreakoutTpPriority(key, ttlMs = 10_000) {
+    if (!key) return;
+    breakoutTpPriorityUntil.set(key, Date.now() + Math.max(500, Number(ttlMs) || 10_000));
+}
+
+export function releaseBreakoutTpPriority(key) {
+    if (!key) return;
+    breakoutTpPriorityUntil.delete(key);
+}
+
+export function hasBreakoutTpPriority(key) {
+    if (!key) return false;
+    const until = breakoutTpPriorityUntil.get(key) || 0;
+    if (until <= 0) return false;
+    if (Date.now() > until) {
+        breakoutTpPriorityUntil.delete(key);
+        return false;
+    }
+    return true;
+}
+
 /** UI 갱신 콜백, 스로틀 notifyUi, 심볼별/전역 상태 메시지를 통합 관리한다. */
 export function createUiNotifier({ throttleMs = 400 } = {}) {
     let onMutatedCallback = null;

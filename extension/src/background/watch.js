@@ -1,6 +1,7 @@
 // 전략 모듈이 공유하는 바이낸스 WebSocket 스트림 허브.
 
 import { createSerialQueue } from '../core/watch.js';
+import { normalizeSymbol } from '../core/chase.js';
 import { createStreamController } from './stream.js';
 
 const prices = new Map();
@@ -14,6 +15,20 @@ const connection = {
 
 const ALARM_NAME = 'chs-stream-keepalive';
 let alarmRegistered = false;
+let alarmListenerBound = false;
+
+function ensureAlarmListener() {
+    if (alarmListenerBound || !chrome?.alarms?.onAlarm) return;
+    chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === ALARM_NAME) {
+            enqueue(refreshStreams).catch(() => {});
+            fanOut('onKeepalive');
+        }
+    });
+    alarmListenerBound = true;
+}
+
+ensureAlarmListener();
 
 function fanOut(method, ...args) {
     for (const consumer of streamConsumers.values()) {
@@ -26,10 +41,17 @@ function fanOut(method, ...args) {
 
 const stream = createStreamController({
     onPrice: (symbol, update) => {
-        const current = prices.get(symbol) || {};
-        const next = { ...current, ...update };
-        prices.set(symbol, next);
-        fanOut('onPrice', symbol, update, next);
+        const cleanSymbol = normalizeSymbol(symbol) || symbol;
+        const current = prices.get(cleanSymbol) || {};
+        const now = Date.now();
+        const next = {
+            ...current,
+            ...update,
+            ...(update?.LAST !== undefined ? { LAST: String(update.LAST), lastAt: now } : {}),
+            ...(update?.MARK !== undefined ? { MARK: String(update.MARK), markAt: now } : {}),
+        };
+        if (cleanSymbol) prices.set(cleanSymbol, next);
+        fanOut('onPrice', cleanSymbol, update, next);
     },
     onBook: (symbol, book) => fanOut('onBook', symbol, book),
     onOrder: (order) => fanOut('onOrder', order),
@@ -52,12 +74,8 @@ const stream = createStreamController({
 
 function syncKeepaliveAlarm(active) {
     if (!chrome?.alarms) return;
+    ensureAlarmListener();
     if (active && !alarmRegistered) {
-        chrome.alarms.onAlarm?.addListener((alarm) => {
-            if (alarm?.name === ALARM_NAME) {
-                enqueue(refreshStreams).catch(() => {});
-            }
-        });
         chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
         alarmRegistered = true;
     } else if (!active && alarmRegistered) {
@@ -97,6 +115,23 @@ export async function syncStreams() {
 
 export function privateStreamState() {
     return { ...connection.private };
+}
+
+export function getFreshPrice(symbol, { maxAgeMs = 2_000 } = {}) {
+    const cleanSymbol = normalizeSymbol(symbol);
+    if (!cleanSymbol) return null;
+    const bag = prices.get(cleanSymbol);
+    if (!bag) return null;
+    const now = Date.now();
+    const limit = Math.max(0, Number(maxAgeMs) || 0);
+    const hasFreshLast = Boolean(bag.LAST && bag.lastAt && (limit === 0 || now - bag.lastAt <= limit));
+    const hasFreshMark = Boolean(bag.MARK && bag.markAt && (limit === 0 || now - bag.markAt <= limit));
+    return {
+        LAST: hasFreshLast ? bag.LAST : null,
+        MARK: hasFreshMark ? bag.MARK : null,
+        lastAt: hasFreshLast ? bag.lastAt : null,
+        markAt: hasFreshMark ? bag.markAt : null,
+    };
 }
 
 export function streamStates() {

@@ -3,6 +3,7 @@
 import * as api from './binance.js';
 import { positionKeyOf } from '../core/chase.js';
 import { toSymbolRules } from '../core/filters.js';
+import { isManagedBreakoutTpOrder } from '../core/breakout.js';
 import { isManagedStopLossOrder } from '../core/stop-loss.js';
 import { autoRuleSchema, isManagedTakeProfitOrder } from '../core/take-profit.js';
 import { isCloseOrder, pickPosition, pnlAt } from '../core/watch.js';
@@ -15,6 +16,7 @@ import * as autoTp from './auto-tp.js';
 import * as autoSl from './auto-sl.js';
 import * as autoVol from './auto-vol.js';
 import * as autoBreakout from './auto-breakout.js';
+import * as manualGtx from './manual-gtx.js';
 import * as positionGuard from './position-guard.js';
 
 const POSITION_DISPLAY_CACHE_TTL_MS = 3_000;
@@ -57,7 +59,7 @@ const invalidateSnapshots = () => {
     schedulePanelNotify('AUTO_DIRTY');
 };
 
-const AUTO_STRATEGIES = [autoTp, autoSl, autoVol, autoBreakout, positionGuard];
+const AUTO_STRATEGIES = [autoTp, autoSl, autoVol, autoBreakout, manualGtx, positionGuard];
 
 for (const strategy of AUTO_STRATEGIES) {
     strategy.setOnMutated((strategy === autoVol || strategy === positionGuard)
@@ -66,10 +68,15 @@ for (const strategy of AUTO_STRATEGIES) {
                 autoVol.clearGuardCooldowns();
             }
             schedulePanelNotify('ACCUM_DIRTY');
+            schedulePanelNotify('GTX_DIRTY');
             invalidateSnapshots();
         }
-        : invalidateSnapshots);
+        : () => {
+            schedulePanelNotify('GTX_DIRTY');
+            invalidateSnapshots();
+        });
 }
+autoBreakout.setOnSettled((posKey) => autoTp.onBreakoutSettled(posKey));
 
 async function ensureAllReady() {
     await watchService.ensureReady();
@@ -148,6 +155,14 @@ async function handle(message, _sender) {
             return autoBreakout.updateConfig(message.config || message);
         case 'BREAKOUT_STOP':
             return autoBreakout.stop(message);
+        case 'MANUAL_GTX_SNAPSHOT':
+            return buildManualGtxSnapshot(message);
+        case 'MANUAL_GTX_PLACE_FIXED':
+            return manualGtx.placeFixedOrder(message);
+        case 'MANUAL_GTX_PLACE_BBO':
+            return manualGtx.placeBboOrder(message);
+        case 'MANUAL_GTX_STOP':
+            return manualGtx.stopChase(message);
         default:
             return { kind: 'FAILED', message: `알 수 없는 요청입니다: ${message?.kind}` };
     }
@@ -294,7 +309,7 @@ async function buildAutoSnapshot(extraSymbols = [], targetSymbol = null) {
         const managedOrders = (meta.orders || [])
             .filter((order) => (
                 (pos.positionSide === 'BOTH' || order.positionSide === pos.positionSide)
-                && (isManagedTakeProfitOrder(order) || isManagedStopLossOrder(order))
+                && (isManagedTakeProfitOrder(order) || isManagedBreakoutTpOrder(order) || isManagedStopLossOrder(order))
             ))
             .map((order) => ({
                 orderId: order.orderId,
@@ -392,6 +407,20 @@ async function buildAccumSnapshot(message = {}) {
             exposureByKey: positionGuard.computeExposureMap(positions?.raw || []),
         },
         streams: watchService.streamStates(),
+    };
+}
+
+async function buildManualGtxSnapshot(message = {}) {
+    const hasKey = await hasCredentials();
+    const [gtx, positions] = await Promise.all([
+        manualGtx.snapshot(message.symbol),
+        hasKey ? displayPositions() : Promise.resolve(null),
+    ]);
+    const symbolPositions = (positions?.items || []).filter((p) => p.symbol === gtx.symbol);
+    return {
+        kind: 'MANUAL_GTX_SNAPSHOT',
+        ...gtx,
+        positions: symbolPositions,
     };
 }
 

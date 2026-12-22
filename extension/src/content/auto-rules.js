@@ -160,25 +160,31 @@ export function updateRule(state, key, patch, savePrefs) {
 }
 
 export function standbyEntryKeys(state) {
-    const keys = [];
-    if (state.symbol) keys.push(`${state.symbol}:ANY`);
-    if (!keys.includes('BTCUSDC:ANY')) keys.push('BTCUSDC:ANY');
-    return keys;
-}
-
-export function extraStandbyKeys(state, candidates) {
-    const openSymbols = new Set([...candidates.values()].map((pos) => pos.symbol));
-    if (state.symbol && !openSymbols.has(state.symbol)) {
-        return [`${state.symbol}:ANY`];
-    }
-    return [];
+    return state.symbol ? [`${state.symbol}:ANY`] : ['BTCUSDC:ANY'];
 }
 
 export function autoKeyCandidates(state) {
     const livePositions = state.autoSnapshot?.positions || [];
     const byKey = new Map();
-    for (const pos of livePositions) byKey.set(pos.key, pos);
+    const currentSym = state.symbol;
+    if (!currentSym) return byKey;
+    for (const pos of livePositions) {
+        if (pos?.symbol === currentSym) byKey.set(pos.key, pos);
+    }
     return byKey;
+}
+
+/**
+ * 자동관리 대상 선택 키를 현재 차트 코인(state.symbol) 스코프 안에서만 결정한다.
+ * 타 코인 포지션은 후보에 포함하지 않아 포지션 탭이 다른 코인으로 튀지 않는다.
+ */
+export function resolvePreferredAutoKey(state, candidates = autoKeyCandidates(state)) {
+    const standby = candidates.size === 0 ? standbyEntryKeys(state) : [];
+    const validKeys = candidates.size > 0 ? [...candidates.keys()] : standby;
+    if (validKeys.includes(state.autoSelectedKey)) {
+        return state.autoSelectedKey;
+    }
+    return validKeys[0] || (state.symbol ? `${state.symbol}:ANY` : 'BTCUSDC:ANY');
 }
 
 export function formatRuleFlags(rule) {
