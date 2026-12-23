@@ -200,8 +200,9 @@ let headerUi = null;
 
 function syncHeader() {
     const showRefresh = !state.collapsed && Boolean(state.symbol);
+    const showApiBtn = !state.collapsed;
     const showGtxToggle = Boolean(state.symbol);
-    const headerSig = `${state.collapsed ? '1' : '0'}|${showRefresh ? '1' : '0'}|${showGtxToggle ? '1' : '0'}`;
+    const headerSig = `${state.collapsed ? '1' : '0'}|${showRefresh ? '1' : '0'}|${showApiBtn ? '1' : '0'}|${showGtxToggle ? '1' : '0'}`;
     if (!headerUi || headerUi.sig !== headerSig) {
         const bar = el('div', 'header');
         const symbolSpan = el('span', 'symbol', state.symbol ?? '-');
@@ -211,6 +212,12 @@ function syncHeader() {
             gtxBtn = el('button', 'gtx-launch-btn', 'GTX');
             gtxBtn.title = '독립 GTX 미니 주문창 열기/닫기';
             gtxBtn.addEventListener('click', () => setGtxMiniOpen(!state.gtxMiniOpen));
+        }
+        let apiBtn = null;
+        if (showApiBtn) {
+            apiBtn = el('button', 'api-btn', 'API');
+            apiBtn.title = 'API 키 설정 창 열기';
+            apiBtn.addEventListener('click', () => send({ kind: 'OPEN_OPTIONS' }));
         }
         const toggle = el('button', 'toggle', state.collapsed ? '펼치기' : '접기');
         toggle.addEventListener('click', () => {
@@ -222,8 +229,10 @@ function syncHeader() {
                 else if (state.tab === 'accum' && !state.accumSnapshot) refreshAccumSnapshot();
             }
         });
-        if (gtxBtn) bar.append(symbolSpan, metaSpan, gtxBtn, toggle);
-        else bar.append(symbolSpan, metaSpan, toggle);
+        bar.append(symbolSpan, metaSpan);
+        if (gtxBtn) bar.append(gtxBtn);
+        if (apiBtn) bar.append(apiBtn);
+        bar.append(toggle);
         let refresh = null;
         if (showRefresh) {
             refresh = el('button', 'resume', '새로고침');
@@ -235,7 +244,7 @@ function syncHeader() {
             bar.append(refresh);
         }
         if (state.collapsed) enableDrag(bar, root, state, savePrefs);
-        headerUi = { sig: headerSig, bar, symbolSpan, refresh, gtxBtn };
+        headerUi = { sig: headerSig, bar, symbolSpan, refresh, gtxBtn, apiBtn };
         fill(boxes.header, bar);
     }
     headerUi.symbolSpan.textContent = state.symbol ?? '-';
@@ -636,7 +645,21 @@ function watchUrl() {
     expectedPnl.ensureStarted();
     if (chrome.storage?.onChanged) {
         chrome.storage.onChanged.addListener((changes, areaName) => {
-            if (areaName !== 'local' || !changes[PREFS_KEY]?.newValue) return;
+            if (areaName !== 'local') return;
+            if (changes.credentials) {
+                send({ kind: 'KEY_STATUS' }).then((res) => {
+                    const hasCred = res?.kind === 'READY';
+                    state.needKey = !hasCred;
+                    state.message = hasCred ? 'API 키가 갱신되었습니다' : '';
+                    render();
+                    if (hasCred && state.symbol && !state.collapsed) {
+                        if (state.tab === 'accum') refreshAccumSnapshot();
+                        else refreshAutoSnapshot();
+                    }
+                    if (hasCred && activeGtxView()) refreshGtxSnapshot({ silent: true });
+                });
+            }
+            if (!changes[PREFS_KEY]?.newValue) return;
             const nextPrefs = changes[PREFS_KEY].newValue;
             let changed = false;
             if (nextPrefs.autoRules && typeof nextPrefs.autoRules === 'object') {

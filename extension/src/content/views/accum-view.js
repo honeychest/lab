@@ -210,6 +210,9 @@ export function buildAccumView({
                     ? send({ kind: 'VOL_STOP', symbol: state.symbol, direction: selectedDir })
                     : send({ kind: 'VOL_START', config: readVolConfigPayload(), mirrorOpposite })
             ),
+            onNeedKey: () => {
+                state.message = '확장 옵션에서 API 키를 먼저 입력하세요';
+            },
             onResult: (res) => {
                 if (activeJob) {
                     state.message = res?.status?.lastStatus?.message || res?.message || `${selectedDir} 감시 정지 완료`;

@@ -10,7 +10,7 @@ import { isCloseOrder, pickPosition, pnlAt } from '../core/watch.js';
 import * as D from '../core/decimal.js';
 import { trimDecimalText } from '../core/decimal.js';
 import { validateExpectedPnlOrders } from '../core/expected-pnl-validation.js';
-import { hasCredentials, saveCredentials, clearCredentials } from './keys.js';
+import { clearCredentials, hasCredentials, loadCredentials, saveCredentials } from './keys.js';
 import {
     createTtlCache,
     extractRuleDecimals,
@@ -31,6 +31,10 @@ const autoSnapshotCache = createTtlCache({ ttlMs: SNAPSHOT_CACHE_TTL_MS });
 const symbolPriceCache = createTtlCache({ ttlMs: SNAPSHOT_CACHE_TTL_MS });
 const panelPorts = new Set();
 const dirtyTimers = new Map();
+
+chrome.action?.onClicked?.addListener(() => {
+    chrome.runtime.openOptionsPage().catch(() => {});
+});
 
 chrome.runtime.onConnect.addListener((port) => {
     if (port?.name !== 'chs-panel') return;
@@ -93,7 +97,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true; // 비동기 응답을 끝까지 유지한다.
 });
 
-async function handle(message, _sender) {
+async function handle(message, sender) {
     try {
         await ensureAllReady();
     } catch (error) {
@@ -108,14 +112,33 @@ async function handle(message, _sender) {
             };
         case 'KEY_STATUS':
             return (await hasCredentials()) ? { kind: 'READY' } : { kind: 'NEED_KEY' };
+        case 'OPTIONS_KEY_STATUS': {
+            const optionsPrefix = chrome.runtime.getURL('src/options/');
+            if (!sender?.url?.startsWith(optionsPrefix)) {
+                return { kind: 'REJECTED', message: '옵션 페이지 전용 요청입니다' };
+            }
+            const creds = await loadCredentials();
+            if (!creds?.apiKey) return { kind: 'NEED_KEY' };
+            const raw = creds.apiKey;
+            const maskedApiKey = raw.length > 10
+                ? `${raw.slice(0, 6)}••••${raw.slice(-4)}`
+                : `${raw.slice(0, 3)}••••`;
+            return { kind: 'READY', maskedApiKey };
+        }
         case 'SAVE_KEY':
             await saveCredentials(message.apiKey, message.secretKey);
+            api.clearAccountCache();
+            invalidateSnapshots();
+            await watchService.syncStreams().catch(() => {});
             return { kind: 'READY' };
         case 'OPEN_OPTIONS':
             await chrome.runtime.openOptionsPage();
             return { kind: 'OPENED' };
         case 'CLEAR_KEY':
             await clearCredentials();
+            api.clearAccountCache();
+            invalidateSnapshots();
+            await watchService.syncStreams().catch(() => {});
             return { kind: 'NEED_KEY' };
         case 'EXPECTED_PNL':
             return expectedPnl(message.orders);

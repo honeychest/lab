@@ -220,7 +220,10 @@ async function toError(response) {
             code,
         });
     }
-    return new BinanceError('REJECTED', msg || `HTTP ${response.status}`, {
+    const suffix = code === -2015
+        ? ' — [API] 버튼에서 키 오타 여부 및 바이낸스 API 설정(Enable Futures · IP 제한)을 확인하세요'
+        : '';
+    return new BinanceError('REJECTED', `${msg || `HTTP ${response.status}`}${suffix}`, {
         status: response.status,
         code,
     });

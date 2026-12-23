@@ -17,8 +17,10 @@ async function ask(message) {
 }
 
 async function refresh() {
-    const response = await ask({ kind: 'KEY_STATUS' });
-    say(response?.kind === 'READY' ? '키가 저장되어 있습니다' : '키가 없습니다');
+    const response = await ask({ kind: 'OPTIONS_KEY_STATUS' });
+    say(response?.kind === 'READY'
+        ? `키가 저장되어 있습니다 (${response.maskedApiKey || '확인됨'})`
+        : '키가 없습니다');
 }
 
 document.getElementById('save').addEventListener('click', async () => {
@@ -29,7 +31,12 @@ document.getElementById('save').addEventListener('click', async () => {
     });
     apiKeyInput.value = '';
     secretKeyInput.value = '';
-    say(response?.kind === 'READY' ? '저장했습니다' : (response?.message ?? '저장하지 못했습니다'));
+    if (response?.kind === 'READY') {
+        const preview = await ask({ kind: 'OPTIONS_KEY_STATUS' });
+        say(preview?.maskedApiKey ? `저장했습니다 (${preview.maskedApiKey})` : '저장했습니다');
+    } else {
+        say(response?.message ?? '저장하지 못했습니다');
+    }
 });
 
 document.getElementById('clear').addEventListener('click', async () => {

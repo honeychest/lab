@@ -205,11 +205,22 @@ export async function runBusyAction({
             await onResult?.(result);
         }
     } catch (error) {
-        onError?.(error);
+        if (onError) {
+            onError(error);
+        } else {
+            state.message = error?.message || '요청 처리 중 오류가 발생했습니다';
+        }
     } finally {
         state.busy = false;
     }
-    await after?.(result);
+    try {
+        await after?.(result);
+    } catch (error) {
+        if (!state.message) {
+            state.message = error?.message || '화면 갱신 중 오류가 발생했습니다';
+        }
+        onStart?.();
+    }
     return result;
 }
 
